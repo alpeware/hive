@@ -45,6 +45,9 @@
    "--state-dir"
    "--out-dir"
    "--seat-endpoints-edn"
+   "--proposal-file"
+   "--candidate-patch-cid"
+   "--candidate-telemetry-cid"
    "--blind-round1"
    "--help"])
 
@@ -59,6 +62,9 @@
        "  --state-dir <path>               Coordinator light-node state directory (for --transport live)\n"
        "  --out-dir <path>                 Output directory for trace artifacts\n"
        "  --seat-endpoints-edn <file>      EDN map of {:simon {:pubkey ...} ...} for --transport live\n"
+       "  --proposal-file <path>           Optional markdown/text file supplying the proposal text\n"
+       "  --candidate-patch-cid <cid>      Optional SHA-256 CID of real candidate patch (advisory rehearsal)\n"
+       "  --candidate-telemetry-cid <cid>  Optional SHA-256 CID of real soak telemetry artifact (advisory rehearsal)\n"
        "  --blind-round1                   Enforce strict blind Round-1 isolation\n"
        "  --help                           Print this help message\n"))
 
@@ -70,6 +76,9 @@
                :state-dir nil
                :out-dir nil
                :seat-endpoints-edn nil
+               :proposal-file nil
+               :candidate-patch-cid nil
+               :candidate-telemetry-cid nil
                :blind-round1? false
                :help? false}
          rem args]
@@ -86,6 +95,9 @@
           "--state-dir" (recur (assoc opts :state-dir (str v)) more)
           "--out-dir" (recur (assoc opts :out-dir (str v)) more)
           "--seat-endpoints-edn" (recur (assoc opts :seat-endpoints-edn (str v)) more)
+          "--proposal-file" (recur (assoc opts :proposal-file (str v)) more)
+          "--candidate-patch-cid" (recur (assoc opts :candidate-patch-cid (str v)) more)
+          "--candidate-telemetry-cid" (recur (assoc opts :candidate-telemetry-cid (str v)) more)
           "--blind-round1" (recur (assoc opts :blind-round1? true) (rest rem))
           "--help" (recur (assoc opts :help? true) (rest rem))
           (throw (ex-info (str "Unknown flag: " k) {:flag k :inventory cli-flag-inventory})))))))
@@ -480,10 +492,12 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- run-phase2-and-finalize!
-  [{:keys [st-fp1 spec seed out-dir run-id proposal-id base-repo-hash patch-doc-path transport-mode]}]
+  [{:keys [st-fp1 spec seed out-dir run-id proposal-id base-repo-hash patch-doc-path
+           transport-mode candidate-patch-cid candidate-telemetry-cid candidate-telemetry-green?]}]
   (.mkdirs (io/file out-dir))
-  (let [st-final
-        (if (= :fixed-point-1 (:status st-fp1))
+  (let [external-candidate? (boolean (or candidate-patch-cid candidate-telemetry-cid))
+        st-final
+        (if (and (not external-candidate?) (= :fixed-point-1 (:status st-fp1)))
           (let [[st-p2 _] (env/transition-to-implement st-fp1 (:sim-consent-receipt st-fp1))
                 copy-dir (str out-dir "/disposable-copy")
                 _ (bwrap/run-command-vec! ["rm" "-rf" copy-dir])
@@ -531,20 +545,25 @@
         verification (trace/verify-episode-trace-v2 trace-v2)
         jsonl (trace/export-trace-v2->jsonl trace-v2)
         out (env/outcome st-final)
-        telemetry-green? (boolean (and (= :fixed-point-2 (:status out))
-                                       (get-in out [:chaos-results :all-green?])
-                                       (:ok? verification)))
+        effective-patch-cid (or candidate-patch-cid (:patch-cid out) "none")
+        effective-telemetry-cid (or candidate-telemetry-cid (env/sha256-str (pr-str (:chaos-results out))))
+        telemetry-green? (if external-candidate?
+                           (boolean (and (true? candidate-telemetry-green?)
+                                         (:ok? verification)))
+                           (boolean (and (= :fixed-point-2 (:status out))
+                                         (get-in out [:chaos-results :all-green?])
+                                         (:ok? verification))))
         tl0 (top/init-top-loop {:repo-hash base-repo-hash
                                 :values-cid env/VALUES-DRAFT-CID})
         [tl1 _] (top/record-sim-iteration
                  tl0
                  {:proposal-cid (get-in spec [:scenario/proposal :proposal/cid])
                   :sim-trace-cid (:merkle-root trace-v2)
-                  :patch-cid (or (:patch-cid out) "none")
-                  :telemetry-cid (env/sha256-str (pr-str (:chaos-results out)))
+                  :patch-cid effective-patch-cid
+                  :telemetry-cid effective-telemetry-cid
                   :telemetry-green? telemetry-green?})
         sim-attempt-receipt (assoc (or (:sim-consent-receipt out) {:simulation? true :advisory-only true})
-                                   :patch-cid (or (:patch-cid out) "none")
+                                   :patch-cid effective-patch-cid
                                    :receipt-cid (:header-cid trace-v2))
         [tl-checked gate-effects] (top/request-pointer-promotion tl1 sim-attempt-receipt)
         gate-fail-closed? (and (= :pending-promotion (:phase tl-checked))
@@ -600,7 +619,8 @@
    `:transport :in-memory` (default, 5 independent Mealy seat agents in-process) or
    `:transport :live` (distributed Mealy seat agents over live Bitecho devnet)."
   [{:keys [seed out-dir max-review-rounds run-id proposal-id proposal-text vector-model
-           base-repo-hash patch-doc-path transport state-dir seat-endpoints blind-round1? seat-ports]
+           base-repo-hash patch-doc-path transport state-dir seat-endpoints blind-round1? seat-ports
+           candidate-patch-cid candidate-telemetry-cid]
     :or {seed 20261120
          out-dir "/tmp/hive-live-run2"
          max-review-rounds 3
@@ -612,7 +632,20 @@
          patch-doc-path "docs/twin-circle-advisory-policy.md"
          transport :in-memory
          blind-round1? false}}]
-  (let [base-spec (env/run-1-scenario-spec seed)
+  (let [patch-art (when candidate-patch-cid
+                    (fetch-verified-artifact! {:cid candidate-patch-cid :state-dir state-dir}))
+        tel-art (when candidate-telemetry-cid
+                  (fetch-verified-artifact! {:cid candidate-telemetry-cid :state-dir state-dir}))
+        tel-parsed (when tel-art
+                     (proto/parse-candidate-telemetry-green (:text tel-art)))
+        effective-proposal-text (proto/build-candidate-proposal-text
+                                 proposal-text
+                                 {:patch-cid (:cid patch-art)
+                                  :patch-text (:text patch-art)
+                                  :telemetry-cid (:cid tel-art)
+                                  :telemetry-text (:text tel-art)
+                                  :telemetry-green? (:green? tel-parsed)})
+        base-spec (env/run-1-scenario-spec seed)
         seats (mapv (fn [s]
                       (if (= :vector (:seat-id s))
                         (assoc s :model-selector vector-model)
@@ -622,8 +655,8 @@
                  (assoc :scenario/id (str "governance-closed-loop-" run-id)
                         :scenario/seats seats
                         :scenario/proposal {:proposal/id proposal-id
-                                            :proposal/cid (env/sha256-str proposal-text)
-                                            :proposal/text proposal-text})
+                                            :proposal/cid (env/sha256-str effective-proposal-text)
+                                            :proposal/text effective-proposal-text})
                  (assoc-in [:scenario/limits :max-review-rounds] max-review-rounds))
         values-art (fetch-verified-artifact! {:cid env/VALUES-DRAFT-CID :state-dir state-dir})
         seat-prompts (into {}
@@ -659,7 +692,10 @@
                                :proposal-id proposal-id
                                :base-repo-hash base-repo-hash
                                :patch-doc-path patch-doc-path
-                               :transport-mode (keyword transport)})))
+                               :transport-mode (keyword transport)
+                               :candidate-patch-cid (:cid patch-art)
+                               :candidate-telemetry-cid (:cid tel-art)
+                               :candidate-telemetry-green? (:green? tel-parsed)})))
 
 (defn run-live-run-3!
   "Executes Live 5-Seat Run-3 (Whole-Stack Top-Loop proposal anchored to
@@ -690,6 +726,9 @@
                               :blind-round1? (:blind-round1? opts)}
                        (:state-dir opts) (assoc :state-dir (:state-dir opts))
                        (:out-dir opts) (assoc :out-dir (:out-dir opts))
+                       (:proposal-file opts) (assoc :proposal-text (slurp (:proposal-file opts)))
+                       (:candidate-patch-cid opts) (assoc :candidate-patch-cid (:candidate-patch-cid opts))
+                       (:candidate-telemetry-cid opts) (assoc :candidate-telemetry-cid (:candidate-telemetry-cid opts))
                        endpoints (assoc :seat-endpoints endpoints))]
         (case (:run opts)
           "2" (run-live-run-1! run-opts)

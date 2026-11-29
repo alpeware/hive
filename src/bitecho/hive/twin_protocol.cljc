@@ -194,3 +194,66 @@
        :action/content text
        :action/protocol {:verb :consent}
        :action/raw-output text})))
+
+;; ---------------------------------------------------------------------------
+;; Pure Candidate-Rehearsal Helpers (BIP-028 Step 3 Advisory Rehearsal)
+;; ---------------------------------------------------------------------------
+
+(def ^:const MAX-CANDIDATE-EXCERPT-CHARS
+  "Maximum character length per candidate patch/telemetry excerpt so wire DMs
+   stay well below Bitecho's 16 KiB mesh envelope cap."
+  1200)
+
+(defn parse-candidate-telemetry-green
+  "Pure fail-closed parser for verified candidate soak telemetry artifacts (EDN or JSON).
+   Never defaults to `true` on missing, malformed, or ambiguous input."
+  [raw-text]
+  (let [s (str/trim (str (or raw-text "")))]
+    (if (str/blank? s)
+      {:green? false :reason :telemetry-empty}
+      (let [edn-map (try
+                      (let [v (edn/read-string s)]
+                        (when (map? v) v))
+                      (catch #?(:clj Exception :cljs :default) _ nil))
+            edn-signal (when edn-map
+                         (first (remove nil?
+                                        [(:telemetry-green? edn-map)
+                                         (:all-green? edn-map)
+                                         (:pass? edn-map)
+                                         (:ok? edn-map)
+                                         (get edn-map "telemetry_green")
+                                         (get edn-map "all_green")
+                                         (get edn-map "pass")
+                                         (get edn-map "ok")])))
+            json-false? (boolean (re-find #"\"(?:telemetry_green|all_green|pass|ok)\"\s*:\s*false\b" s))
+            json-true? (boolean (re-find #"\"(?:telemetry_green|all_green|pass|ok)\"\s*:\s*true\b" s))]
+        (cond
+          (boolean? edn-signal)
+          {:green? edn-signal
+           :reason (if edn-signal :verified-green :telemetry-reported-not-green)}
+
+          json-false?
+          {:green? false :reason :telemetry-reported-not-green}
+
+          json-true?
+          {:green? true :reason :verified-green}
+
+          :else
+          {:green? false :reason :telemetry-parse-or-missing-signal})))))
+
+(defn build-candidate-proposal-text
+  "Pure deterministic helper appending bounded candidate rehearsal artifact metadata
+   (verified patch CID + soak telemetry CID) to `base-proposal-text`.
+   Returns `base-proposal-text` unchanged when neither CID is provided."
+  [base-proposal-text {:keys [patch-cid patch-text telemetry-cid telemetry-text telemetry-green?]}]
+  (if-not (or patch-cid telemetry-cid)
+    (str (or base-proposal-text ""))
+    (str (or base-proposal-text "")
+         "\n\n=== CANDIDATE REHEARSAL ARTIFACTS (ADVISORY ONLY; SIMULATED CONSENT IS NEVER REAL CONSENT) ===\n"
+         (when patch-cid
+           (str "- Candidate Patch CID: " patch-cid "\n"
+                "- Patch Excerpt:\n" (truncate-excerpt patch-text MAX-CANDIDATE-EXCERPT-CHARS) "\n"))
+         (when telemetry-cid
+           (str "- Soak Telemetry CID: " telemetry-cid "\n"
+                "- Telemetry Green: " (if (true? telemetry-green?) "true" "false") "\n"
+                "- Telemetry Excerpt:\n" (truncate-excerpt telemetry-text MAX-CANDIDATE-EXCERPT-CHARS) "\n")))))

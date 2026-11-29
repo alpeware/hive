@@ -330,12 +330,18 @@
                                               "--state-dir" "/tmp/coord"
                                               "--out-dir" "/tmp/out"
                                               "--seat-endpoints-edn" "/tmp/seats.edn"
+                                              "--proposal-file" "/tmp/bip.md"
+                                              "--candidate-patch-cid" "aaaa1111"
+                                              "--candidate-telemetry-cid" "bbbb2222"
                                               "--blind-round1"])]
       (is (= "2" (:run parsed)))
       (is (= :live (:transport parsed)))
       (is (= "/tmp/coord" (:state-dir parsed)))
       (is (= "/tmp/out" (:out-dir parsed)))
       (is (= "/tmp/seats.edn" (:seat-endpoints-edn parsed)))
+      (is (= "/tmp/bip.md" (:proposal-file parsed)))
+      (is (= "aaaa1111" (:candidate-patch-cid parsed)))
+      (is (= "bbbb2222" (:candidate-telemetry-cid parsed)))
       (is (true? (:blind-round1? parsed))))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"Unknown flag"
@@ -425,3 +431,78 @@
               res (intel-port/generate! port {:prompt "hello"})]
           (is (= "CONSENT\nOk." (:text res)))
           (is (false? (:use-bwrap? @captured))))))))
+
+(defspec ^{:doc "Property: candidate soak telemetry parser fails closed on unstructured noise and honors explicit EDN/JSON boolean flags."}
+  prop-candidate-telemetry-parser-fail-closed 40
+  (prop/for-all [noise gen/string-ascii
+                 flag gen/boolean]
+                (let [noise-res (proto/parse-candidate-telemetry-green (str "unstructured-" noise))
+                      edn-res (proto/parse-candidate-telemetry-green (pr-str {:telemetry-green? flag :slope-ub 0.2}))
+                      json-res (proto/parse-candidate-telemetry-green (str "{\"all_green\":" (if flag "true" "false") "}"))]
+                  (and (false? (:green? noise-res))
+                       (= flag (:green? edn-res))
+                       (= flag (:green? json-res))))))
+
+(deftest candidate-rehearsal-mode-test
+  (testing "build-candidate-proposal-text bounds huge patch and telemetry excerpts while stamping CIDs"
+    (let [huge-patch (apply str (repeat 8000 "+line\n"))
+          huge-tel (apply str (repeat 8000 "sample=1\n"))
+          enriched (proto/build-candidate-proposal-text
+                    "Base BIP-028 text"
+                    {:patch-cid "p-cid-123"
+                     :patch-text huge-patch
+                     :telemetry-cid "t-cid-456"
+                     :telemetry-text huge-tel
+                     :telemetry-green? true})]
+      (is (str/includes? enriched "p-cid-123"))
+      (is (str/includes? enriched "t-cid-456"))
+      (is (str/includes? enriched "Telemetry Green: true"))
+      (is (< (count (.getBytes enriched "UTF-8")) 4000))))
+
+  (testing "candidate rehearsal wires real patch + telemetry CIDs into top-loop while keeping sim consent fail-closed"
+    (let [patch-text "diff --git a/foo.cljc b/foo.cljc\n+ok\n"
+          patch-cid (env/sha256-str patch-text)
+          green-tel (pr-str {:telemetry-green? true :slope-ub-mib-h 0.12 :unattributed-p95 0.04})
+          green-cid (env/sha256-str green-tel)
+          red-tel (pr-str {:telemetry-green? false :slope-ub-mib-h 42.0})
+          red-cid (env/sha256-str red-tel)
+          mock-port (reify intel-port/IIntelligencePort
+                      (start-session! [this _] this)
+                      (generate! [_ _] {:text "CONSENT\nAdvisory twin agrees." :model "mock" :model-ms 1.0})
+                      (stop-session! [_] nil))
+          seat-ports (into {} (map (fn [s] [s mock-port]) [:simon :axiom :nexus :vector :lumen]))
+          fake-fetch (fn [{:keys [cid]}]
+                       (cond
+                         (= cid patch-cid) {:cid patch-cid :text patch-text :bytes (count patch-text)}
+                         (= cid green-cid) {:cid green-cid :text green-tel :bytes (count green-tel)}
+                         (= cid red-cid) {:cid red-cid :text red-tel :bytes (count red-tel)}
+                         :else {:cid (or cid "stub") :text "stub-prompt" :bytes 11}))]
+      (with-redefs [twin-runner/fetch-verified-artifact! fake-fetch]
+        (let [green-res (twin-runner/run-live-run-1!
+                         {:transport :in-memory
+                          :blind-round1? true
+                          :run-id "cand-green-test"
+                          :out-dir "/tmp/hive-cand-test-green"
+                          :proposal-text "BIP-028 Phase 1"
+                          :seat-ports seat-ports
+                          :candidate-patch-cid patch-cid
+                          :candidate-telemetry-cid green-cid})
+              red-res (twin-runner/run-live-run-1!
+                       {:transport :in-memory
+                        :blind-round1? true
+                        :run-id "cand-red-test"
+                        :out-dir "/tmp/hive-cand-test-red"
+                        :proposal-text "BIP-028 Phase 1"
+                        :seat-ports seat-ports
+                        :candidate-patch-cid patch-cid
+                        :candidate-telemetry-cid red-cid})]
+          (is (= patch-cid (get-in green-res [:top-loop :pending-candidate :patch-cid])))
+          (is (= green-cid (get-in green-res [:top-loop :pending-candidate :telemetry-cid])))
+          (is (true? (get-in green-res [:top-loop :pending-candidate :telemetry-green?])))
+          (is (true? (get-in green-res [:top-loop :sim-promotion-gate-fail-closed?])))
+          (is (= :invalid-or-simulated-consent-receipt
+                 (get-in green-res [:top-loop :gate-effects 0 1 :reason])))
+          (is (= red-cid (get-in red-res [:top-loop :pending-candidate :telemetry-cid])))
+          (is (false? (get-in red-res [:top-loop :pending-candidate :telemetry-green?])))
+          (is (= :candidate-telemetry-not-green
+                 (get-in red-res [:top-loop :gate-effects 0 1 :reason]))))))))
