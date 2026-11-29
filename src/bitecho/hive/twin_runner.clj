@@ -417,7 +417,8 @@
     (try
       (let [ctx-started (step-coord-graph! ctx0 :control-in {:event/type :start})]
         (loop [ctx ctx-started
-               cycle 0]
+               cycle 0
+               inflight-started-ms (System/currentTimeMillis)]
           (let [coord-st (coord/coordinator-state-of (:graph-inst ctx))]
             (if (or (coord/terminal? coord-st) (>= cycle (long max-poll-cycles)))
               {:coordinator-state coord-st
@@ -425,12 +426,18 @@
                :coordinator-context ctx
                :cycles cycle}
               (let [prev-cur (:cursor ctx)
-                    {:keys [event cursor diagnose]} (event-src/poll-event! source prev-cur poll-timeout-ms)
-                    ctx-d (cond-> ctx diagnose (update :diagnostics-log conj diagnose))]
+                    prev-corr (get-in coord-st [:inflight :correlation-id])
+                    {:keys [event cursor diagnose timeout?]} (event-src/poll-event! source prev-cur poll-timeout-ms)
+                    ctx-d (cond-> ctx diagnose (update :diagnostics-log conj diagnose))
+                    now-ms (System/currentTimeMillis)
+                    wall-timed-out? (and (some? (:inflight coord-st))
+                                         (>= (- now-ms inflight-started-ms) (long poll-timeout-ms)))]
                 (if-not event
-                  ;; Poll timed out -> notify coordinator with :seat-timeout so generation bumps & retries loudly
+                  ;; Trigger :seat-timeout on either explicit poll timeout OR wall-clock deadline
+                  ;; (since auto-sync heartbeats every 15s return {:event nil} without :timeout? true).
                   (let [inflight (:inflight coord-st)
-                        ctx-t (if inflight
+                        fire-timeout? (and inflight (or timeout? wall-timed-out?))
+                        ctx-t (if fire-timeout?
                                 (step-coord-graph! ctx-d :control-in {:event/type :seat-timeout
                                                                       :correlation-id (:correlation-id inflight)
                                                                       :generation (:generation inflight)
@@ -439,16 +446,21 @@
                                 ctx-d)]
                     (when (> (long cursor) (long prev-cur))
                       (ingress/write-cursor! cursor-file cursor))
-                    (recur (assoc ctx-t :cursor cursor) (inc cycle)))
-                  (let [[mw' verdict] (event-src/apply-middleware (:middleware-state ctx-d) event (System/currentTimeMillis))
+                    (recur (assoc ctx-t :cursor cursor)
+                           (if fire-timeout? (inc cycle) cycle)
+                           (if fire-timeout? now-ms inflight-started-ms)))
+                  (let [[mw' verdict] (event-src/apply-middleware (:middleware-state ctx-d) event now-ms)
                         ctx-mw (cond-> (assoc ctx-d :middleware-state mw')
                                  (:diagnose verdict) (update :diagnostics-log conj (:diagnose verdict)))
                         ctx-after (if (= :accept (:action verdict))
                                     (step-coord-graph! ctx-mw :incoming-in event)
-                                    ctx-mw)]
+                                    ctx-mw)
+                        next-corr (get-in (coord/coordinator-state-of (:graph-inst ctx-after)) [:inflight :correlation-id])]
                     (when (> (long cursor) (long prev-cur))
                       (ingress/write-cursor! cursor-file cursor))
-                    (recur (assoc ctx-after :cursor cursor) (inc cycle)))))))))
+                    (recur (assoc ctx-after :cursor cursor)
+                           (inc cycle)
+                           (if (not= prev-corr next-corr) now-ms inflight-started-ms)))))))))
       (finally
         (binder/stop-device! dev)
         (event-src/close-source! source)))))

@@ -245,6 +245,30 @@
       (is (= 1 (count (:diagnostics-log after))))
       (is (= :wait-event-failed (:reason (first (:diagnostics-log after)))))))
 
+  (testing "Live smoke regression: ingress distinguishes :timeout? true from skipped non-message events"
+    (let [src-to (ingress/make-bitecho-ingress
+                  {:state-dir "/tmp/ok"
+                   :exec-fn (fn [_] {:exit 0 :out "{\"ok\":false,\"error\":\"timeout\"}" :err ""})})
+          src-sync (ingress/make-bitecho-ingress
+                    {:state-dir "/tmp/ok"
+                     :exec-fn (fn [_] {:exit 0 :out "{\"event\":\"auto-sync\",\"timestamp_ms\":12345}" :err ""})})
+          r-to (event-src/poll-event! src-to 10 1000)
+          r-sync (event-src/poll-event! src-sync 10 1000)]
+      (is (nil? (:event r-to)))
+      (is (true? (:timeout? r-to)))
+      (is (nil? (:event r-sync)))
+      (is (not (:timeout? r-sync)))
+      (is (= 12345 (:cursor r-sync)))))
+
+  (testing "Live smoke regression: message-received without msg_id/event_id gets unique session:seq id (never collides in dedup)"
+    (let [dm1 (ingress/normalize-bitecho-event
+               {:event "message-received" :session_id "sess-1" :seq 1 :from "pk-coord" :text "turn 1"})
+          dm2 (ingress/normalize-bitecho-event
+               {:event "message-received" :session_id "sess-1" :seq 2 :from "pk-coord" :text "turn 2"})]
+      (is (= "message-received:sess-1:1" (:id dm1)))
+      (is (= "message-received:sess-1:2" (:id dm2)))
+      (is (not= (:id dm1) (:id dm2)))))
+
   (testing "F7: ctl {:ok false} routes to :error-out, not :reply-out"
     (let [ctx (runner/init-agent-runtime!
                {:agent-name "a1"

@@ -50,7 +50,17 @@
   [raw-ev]
   (when (map? raw-ev)
     (let [etype (:event raw-ev)
-          eid (or (:msg_id raw-ev) (str etype ":" (:event_id raw-ev)))]
+          sid (or (:session_id raw-ev) (:session-id raw-ev))
+          sub (or (:subnet_id raw-ev) (:subnet-id raw-ev))
+          eid (or (:msg_id raw-ev)
+                  (:msg-id raw-ev)
+                  (when-let [ev-id (or (:event_id raw-ev) (:event-id raw-ev))]
+                    (str etype ":" ev-id))
+                  (when (and sid (some? (:seq raw-ev)))
+                    (str etype ":" sid ":" (:seq raw-ev)))
+                  (when (and sub (some? (:seq raw-ev)))
+                    (str etype ":" sub ":" (:seq raw-ev)))
+                  (str etype ":" (:timestamp_ms raw-ev) ":" (:from raw-ev)))]
       (case etype
         "broadcast-received"
         {:id eid
@@ -143,7 +153,7 @@
                   timeout? (and (map? parsed) (false? (:ok parsed)) (= "timeout" (:error parsed)))]
               (cond
                 timeout?
-                {:event nil :cursor cur}
+                {:event nil :cursor cur :timeout? true}
 
                 (and (map? parsed) (false? (:ok parsed)))
                 {:event nil

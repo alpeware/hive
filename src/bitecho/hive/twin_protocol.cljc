@@ -70,10 +70,23 @@
 ;; Pure Prompt Builders (Extracted from twin-runner.clj)
 ;; ---------------------------------------------------------------------------
 
+(def ^:const MAX-INBOX-EXCERPT-CHARS
+  "Maximum character length per prior-discussion excerpt so wire DMs stay well below Bitecho's 16 KiB mesh envelope cap."
+  280)
+
+(defn- truncate-excerpt
+  [s max-chars]
+  (let [clean (str/replace (str (or s "")) #"\s+" " ")]
+    (if (> (count clean) max-chars)
+      (str (subs clean 0 max-chars) "...")
+      clean)))
+
 (defn build-seat-turn-prompt
   "Pure deterministic prompt builder for a D41 seat turn.
    When `blind?` is true (e.g. blind Round 1), peer messages from `:obs/inbox`
-   are mechanically excluded (`Peer Outputs Visible: []`)."
+   are mechanically excluded (`Peer Outputs Visible: []`).
+   In Round 2+, prior discussion excerpts are bounded to `MAX-INBOX-EXCERPT-CHARS`
+   so every `HIVE-TWIN-V1` wire envelope stays well below the Bitecho mesh cap."
   ([values-text twin-prompt-text obs]
    (build-seat-turn-prompt values-text twin-prompt-text obs false))
   ([values-text twin-prompt-text obs blind?]
@@ -81,9 +94,10 @@
          rnd (:obs/round obs)
          recent (when-not blind?
                   (->> (:obs/inbox obs)
-                       (take-last 8)
+                       (take-last 5)
                        (map (fn [{:keys [from round stage content]}]
-                              (str "- [" (name from) " R" round "/" (name stage) "]: " content)))
+                              (str "- [" (name from) " R" round "/" (name stage) "]: "
+                                   (truncate-excerpt content MAX-INBOX-EXCERPT-CHARS))))
                        (str/join "\n")))]
      (str "=== SHARED VALUES (Bitecho) ===\n"
           values-text
@@ -104,12 +118,21 @@
             "Respond concisely in <= 3 sentences.")))))
 
 (defn build-amendment-prompt
-  "Pure deterministic prompt builder for the proposer's `:amendment-loop` rewrite."
+  "Pure deterministic prompt builder for the proposer's `:amendment-loop` rewrite.
+   Prioritizes `:consent-round` feedback (where paramount objections and addendum
+   flags live) and bounds excerpts to `MAX-INBOX-EXCERPT-CHARS` so the wire DM
+   always stays well below Bitecho's 16 KiB mesh envelope cap."
   [values-text proposer-prompt current-proposal recent-turns]
-  (let [feedback (->> recent-turns
+  (let [consent-turns (filter #(= :consent-round (:stage %)) recent-turns)
+        selected (if (seq consent-turns)
+                   (take-last 5 consent-turns)
+                   (take-last 5 recent-turns))
+        feedback (->> selected
                       (map (fn [{:keys [actor-id stage action]}]
                              (str "- [" (name actor-id) "/" (name stage) "]: "
-                                  (or (:action/content action) (:action/raw-output action)))))
+                                  (truncate-excerpt (or (:action/content action)
+                                                        (:action/raw-output action))
+                                                    MAX-INBOX-EXCERPT-CHARS))))
                       (str/join "\n"))]
     (str "=== SHARED VALUES (Bitecho) ===\n"
          values-text
@@ -118,20 +141,38 @@
          "\n\n=== AMENDMENT LOOP (ADVISORY SIMULATION) ===\n"
          "You are rewriting the proposal after Round feedback so it resolves EVERY paramount objection and addendum flag concretely.\n\n"
          "Previous Proposal:\n" current-proposal "\n\n"
-         "Circle Objections, Addenda & Reactions:\n" feedback "\n\n"
-         "Task: Output ONLY the complete, rewritten, self-contained proposal text (1-2 tight paragraphs, concrete and bounded: directly resolve every paramount objection and addendum flag with exact invariants, failure modes, and boundaries; affirm pure Sans-IO .cljc core + advisory-only boundary + real Stage 2 review gates). Do NOT include meta-commentary or invoke tools.")))
+         "Circle Consent Objections & Addenda:\n" feedback "\n\n"
+         "Task: Output ONLY the complete, rewritten, self-contained proposal text (<= 3000 chars, tight and concrete: directly resolve every paramount objection and addendum flag with exact invariants, failure modes, and boundaries; preserve all stated non-goals, advisory-only boundary, and real Stage 2 review gates). Do NOT include meta-commentary or invoke tools.")))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Consent Verdict Parser
 ;; ---------------------------------------------------------------------------
 
+(defn- classify-verdict-line
+  [upper-str]
+  (cond
+    (re-find #"PARAMOUNT[-_\s]OBJECTION" upper-str) :paramount-objection
+    (or (re-find #"CONSENT[-_\s]WITH[-_\s]ADDENDUM" upper-str)
+        (re-find #"CONSENT[-_\s]WITH[-_\s]FLAGS" upper-str)) :consent-with-addendum
+    (re-find #"\bCONSENT\b" upper-str) :consent
+    :else nil))
+
 (defn parse-consent-verdict
-  "Parses a twin's raw consent-round completion into a typed R-1 `:protocol-act`."
+  "Parses a twin's raw consent-round completion into a typed R-1 `:protocol-act`.
+   Inspects the first non-blank line first so body phrases like 'I see no paramount
+   objection' never override an explicit line-1 `CONSENT` or `CONSENT-WITH-ADDENDUM`."
   [actor raw-text]
   (let [text (str (or raw-text ""))
-        upper (str/upper-case text)]
-    (cond
-      (re-find #"PARAMOUNT[-_\s]OBJECTION" upper)
+        first-line (or (->> (str/split-lines text)
+                            (map str/trim)
+                            (remove str/blank?)
+                            first)
+                       "")
+        verdict (or (classify-verdict-line (str/upper-case first-line))
+                    (classify-verdict-line (str/upper-case text))
+                    :consent)]
+    (case verdict
+      :paramount-objection
       {:action/type :protocol-act
        :action/content text
        :action/protocol {:verb :paramount-objection
@@ -139,8 +180,7 @@
                          :fix "Address objection in amendment round"}
        :action/raw-output text}
 
-      (or (re-find #"CONSENT[-_\s]WITH[-_\s]ADDENDUM" upper)
-          (re-find #"CONSENT[-_\s]WITH[-_\s]FLAGS" upper))
+      :consent-with-addendum
       {:action/type :protocol-act
        :action/content text
        :action/protocol {:verb :consent-with-addendum
@@ -150,7 +190,6 @@
                                   :target-milestone "Run-1"}]}
        :action/raw-output text}
 
-      :else
       {:action/type :protocol-act
        :action/content text
        :action/protocol {:verb :consent}

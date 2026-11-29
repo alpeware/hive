@@ -378,4 +378,38 @@
           [st2 busy-outs] (coord/twin-seat-step st1 :incoming {:from "pk-coord" :text req-str})]
       (is (= :unauthorized-coordinator (:reason (first (:error unauth-outs)))))
       (is (= st1 st2))
-      (is (= :seat-busy-single-flight (:reason (first (:error busy-outs))))))))
+      (is (= :seat-busy-single-flight (:reason (first (:error busy-outs)))))))
+
+  (testing "Live smoke regression: Round 2+ build-seat-turn-prompt bounds inbox excerpts below 12 KiB"
+    (let [huge-msg (apply str (repeat 2000 "x"))
+          obs {:obs/phase :review
+               :obs/round 2
+               :obs/stage :questions
+               :obs/proposal-text "Short proposal"
+               :obs/inbox (vec (for [i (range 15)]
+                                 {:from :simon :round 1 :stage :reactions :content (str i "-" huge-msg)}))}
+          prompt (proto/build-seat-turn-prompt (apply str (repeat 3500 "v"))
+                                               (apply str (repeat 3500 "p"))
+                                               obs
+                                               false)]
+      (is (< (count (.getBytes prompt "UTF-8")) 12000))))
+
+  (testing "Smoke-004 regression: parse-consent-verdict prioritizes line 1 over body text like 'no paramount objection'"
+    (let [simon-r2 "CONSENT-WITH-ADDENDUM\n**[Twin of Simon]** Rev 2 has the right shape, so I see no paramount objection."
+          plain-consent "CONSENT\nNo paramount objection here; ready for Stage 2."
+          real-obj "PARAMOUNT-OBJECTION\nMissing fail-closed gate on pointer promotion."]
+      (is (= :consent-with-addendum (get-in (proto/parse-consent-verdict :simon simon-r2) [:action/protocol :verb])))
+      (is (= :consent (get-in (proto/parse-consent-verdict :axiom plain-consent) [:action/protocol :verb])))
+      (is (= :paramount-objection (get-in (proto/parse-consent-verdict :lumen real-obj) [:action/protocol :verb])))))
+
+  (testing "BIP-027 pre-flight regression: build-amendment-prompt bounds feedback excerpts below 14 KiB"
+    (let [huge-msg (apply str (repeat 2000 "f"))
+          turns (vec (for [i (range 20)]
+                       {:actor-id (nth [:simon :axiom :nexus :vector :lumen] (mod i 5))
+                        :stage (if (>= i 15) :consent-round :reactions)
+                        :action {:action/content (str "turn-" i "-" huge-msg)}}))
+          prompt (proto/build-amendment-prompt (apply str (repeat 3900 "v"))
+                                               (apply str (repeat 2800 "p"))
+                                               (apply str (repeat 4500 "b"))
+                                               turns)]
+      (is (< (count (.getBytes prompt "UTF-8")) 14000)))))
