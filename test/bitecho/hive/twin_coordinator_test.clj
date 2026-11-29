@@ -20,7 +20,8 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [mealy.graph.runtime :as runtime]
-            [mealy.intelligence.port :as intel-port]))
+            [mealy.intelligence.port :as intel-port]
+            [mealy.sandbox.bwrap :as bwrap]))
 
 ;; ---------------------------------------------------------------------------
 ;; Generators
@@ -412,4 +413,15 @@
                                                (apply str (repeat 2800 "p"))
                                                (apply str (repeat 4500 "b"))
                                                turns)]
-      (is (< (count (.getBytes prompt "UTF-8")) 14000)))))
+      (is (< (count (.getBytes prompt "UTF-8")) 14000))))
+
+  (testing "BIP-028 in-memory regression: make-bwrap-agy-seat-port disables bwrap when exp-ctx/node-ctx are absent"
+    (let [captured (atom nil)]
+      (with-redefs [bwrap/bwrap-available? (constantly true)
+                    bwrap/invoke-agy-turn! (fn [opts]
+                                             (reset! captured opts)
+                                             {:ok? true :stdout "CONSENT\nOk." :stderr ""})]
+        (let [port (twin-runner/make-bwrap-agy-seat-port {:model-selector "test-model"})
+              res (intel-port/generate! port {:prompt "hello"})]
+          (is (= "CONSENT\nOk." (:text res)))
+          (is (false? (:use-bwrap? @captured))))))))

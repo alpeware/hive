@@ -157,23 +157,33 @@
 
 (defn make-bwrap-agy-seat-port
   "Creates an `IIntelligencePort` backed by `bwrap/invoke-agy-turn!` for a given
-   model selector so the in-memory Mealy shell can run either mock or live frontier models."
-  [{:keys [model-selector timeout-ms] :or {timeout-ms 90000}}]
-  (reify intel-port/IIntelligencePort
-    (start-session! [this _] this)
-    (generate! [_ req]
-      (let [t0 (System/nanoTime)
-            res (bwrap/invoke-agy-turn! {:model-selector model-selector
-                                         :prompt (:prompt req)
-                                         :timeout-ms timeout-ms
-                                         :use-bwrap? (bwrap/bwrap-available?)})
-            ms (/ (- (System/nanoTime) t0) 1e6)]
-        (if (:ok? res)
-          {:text (:stdout res) :model model-selector :model-ms ms}
-          {:text (str "CONSENT-WITH-ADDENDUM: [harness-timeout-or-error: " (:stderr res) "]")
-           :model model-selector
-           :model-ms ms})))
-    (stop-session! [_] nil)))
+   model selector so the in-memory Mealy shell can run either mock or live frontier models.
+   Only enables `bwrap` sandboxing when both `:exp-ctx` and `:node-ctx` are supplied
+   (and `bwrap` is installed), avoiding NPE in `mealy.sandbox.policy/build-bwrap-command`."
+  [{:keys [model-selector timeout-ms exp-ctx node-ctx dir use-bwrap?]
+    :or {timeout-ms 120000}}]
+  (let [effective-bwrap? (boolean (and (if (some? use-bwrap?) use-bwrap? true)
+                                       exp-ctx
+                                       node-ctx
+                                       (bwrap/bwrap-available?)))]
+    (reify intel-port/IIntelligencePort
+      (start-session! [this _] this)
+      (generate! [_ req]
+        (let [t0 (System/nanoTime)
+              res (bwrap/invoke-agy-turn! {:model-selector model-selector
+                                           :prompt (:prompt req)
+                                           :timeout-ms timeout-ms
+                                           :use-bwrap? effective-bwrap?
+                                           :exp-ctx exp-ctx
+                                           :node-ctx node-ctx
+                                           :dir dir})
+              ms (/ (- (System/nanoTime) t0) 1e6)]
+          (if (:ok? res)
+            {:text (:stdout res) :model model-selector :model-ms ms}
+            {:text (str "CONSENT-WITH-ADDENDUM: [harness-timeout-or-error: " (:stderr res) "]")
+             :model model-selector
+             :model-ms ms})))
+      (stop-session! [_] nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; Boundary Shell 1: In-Memory Multi-Agent Mealy Shell
