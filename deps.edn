@@ -40,6 +40,7 @@
                   :main-opts ["-m" "bitecho.hive.test-runner"]}
            :trace-viz {:main-opts ["-m" "bitecho.hive.trace-viz"]}
            :query {:main-opts ["-m" "bitecho.hive.query-cli"]}
+           :preflight-cap {:main-opts ["-m" "bitecho.hive.preflight-worker"]}
            :agent {:main-opts ["-m" "bitecho.hive.agent-runner"]}
            :lint {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.01.19"}
                                  org.clojure/test.check {:mvn/version "1.1.1"}}
