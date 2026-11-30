@@ -258,4 +258,24 @@
       (is (= :db-capacity-exceeded (:error cap-res)))
       (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
                             #"Unknown query clause"
-                            (q/parse-query [:find '?e :wher ['?e :k '?v]]))))))
+                            (q/parse-query [:find '?e :wher ['?e :k '?v]])))))
+
+  (testing "Axiom L5 & L6 regressions: not-join scopes to explicit join-vars; unbound [?e ?a ?v] fails closed without :allow-full-scan? true"
+    (let [db (build-sample-trace-db)
+          ;; ?t is bound to a :simon turn on ep-1, while not-join [?e] checks whether ?e has ANY :lumen turn!
+          ;; With plain not, ?t would remain bound to :simon and fail to match :lumen; with real not-join [?e], ?t is fresh inside!
+          nj-res (q/q db {:find '[?ep-id]
+                          :where '[[?t :entity/type :trace/turn]
+                                   [?t :trace/episode-ref ?e]
+                                   [?e :episode/id ?ep-id]
+                                   (not-join [?e]
+                                             [?t :trace/episode-ref ?e]
+                                             [?t :trace/actor :lumen])]})
+          unbound-err (q/q db {:find '[?e ?a ?v] :where '[[?e ?a ?v]]})
+          unbound-ok (q/q db {:find '[?e ?a ?v] :where '[[?e ?a ?v]]} {:allow-full-scan? true})]
+      (is (true? (:ok? nj-res)))
+      (is (= [["ep-1"]] (:results nj-res))
+          "not-join [?e] MUST scope subquery to join-vars only (keeping ep-1, excluding ep-2)")
+      (is (false? (:ok? unbound-err)))
+      (is (= :unbound-full-scan-rejected (:error unbound-err)))
+      (is (true? (:ok? unbound-ok))))))

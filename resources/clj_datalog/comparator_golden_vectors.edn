@@ -6,6 +6,7 @@
  {:label "bool-true" :val true}
  {:label "num-min-safe" :val -9007199254740992}
  {:label "num-neg-1.5" :val -1.5}
+ {:label "num-neg-zero" :val -0.0 :canonical-equal-to 0}
  {:label "num-zero" :val 0}
  {:label "num-one" :val 1}
  {:label "num-1.5" :val 1.5}

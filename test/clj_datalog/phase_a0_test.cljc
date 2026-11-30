@@ -8,6 +8,8 @@
             [clj-datalog.compare :as cmp]
             [clj-datalog.index :as idx]
             [clj-datalog.trace-loader :as loader]
+            #?(:clj [clojure.edn :as edn])
+            #?(:clj [clojure.java.io :as io])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -81,7 +83,19 @@
       (doseq [i (range (dec (count golden-ordered-values)))]
         (is (neg? (cmp/compare-values (nth golden-ordered-values i)
                                       (nth golden-ordered-values (inc i))))
-            (str "Expected strict < at index " i))))))
+            (str "Expected strict < at index " i))))
+    #?(:clj
+       (let [fixture (edn/read-string (slurp (io/resource "clj_datalog/comparator_golden_vectors.edn")))
+             strict-vals (->> fixture
+                              (remove :canonical-equal-to)
+                              (mapv (fn [entry]
+                                      (if (contains? entry :bytes)
+                                        (make-bytes (:bytes entry))
+                                        (:val entry)))))]
+         (is (= (count golden-ordered-values) (count strict-vals))
+             "Axiom L1: JVM golden-vector EDN resource MUST stay in exact sync with cross-platform test vector")
+         (is (some #(= "num-neg-zero" (:label %)) fixture)
+             "Axiom L1: golden-vector EDN fixture MUST include -0.0")))))
 
 (def ^:private gen-mixed-value
   (gen/one-of [(gen/return nil)
@@ -171,4 +185,19 @@
       (is (= 1 (count (idx/avet-lookup db :entity/type :trace/episode))))
       (is (= 2 (count (idx/avet-lookup db :entity/type :trace/turn))))
       (is (= 1 (count (idx/avet-lookup db :trace/verb :paramount-objection))))
-      (is (= 2 (count (idx/avet-lookup db :trace/episode-ref [:bitecho/cid "hcid-1"])))))))
+      (is (= 2 (count (idx/avet-lookup db :trace/episode-ref [:bitecho/cid "hcid-1"]))))))
+
+  (testing "Axiom L2: UTF-8 byte cap (not char count), :max-shred-depth 8, and :max-datoms-per-blob 4096"
+    (let [db0 (idx/init-db {})
+          ;; 6000 3-byte UTF-8 chars = 18,000 UTF-8 bytes (> 16,384 bytes despite < 16,384 chars!)
+          utf8-over (apply str (repeat 6000 "\uE000"))
+          r-utf8 (idx/assert-datom db0 [:bitecho/cid "e1"] :a utf8-over [:stream 1 1 "s"])
+          ;; Depth 9 nested vector (> :max-shred-depth 8)
+          deep-vec [[[[[[[[[1]]]]]]]]]
+          r-deep (idx/assert-datom db0 [:bitecho/cid "e1"] :a deep-vec [:stream 1 1 "s"])
+          ;; Map with 4097 keys (> :max-datoms-per-blob 4096)
+          huge-map (into {} (map (fn [i] [(keyword (str "k" i)) i]) (range 4097)))
+          r-blob (idx/transact-map db0 [:bitecho/cid "e1"] huge-map [:stream 1 1 "s"])]
+      (is (= :projection-blob-rejected (:error r-utf8)))
+      (is (= :projection-blob-rejected (:error r-deep)))
+      (is (= :projection-blob-rejected (:error (first (:rejected r-blob))))))))

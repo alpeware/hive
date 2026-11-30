@@ -19,8 +19,16 @@
   (* 128 1024 1024))
 
 (def ^:const DEFAULT-MAX-STRING-BYTES
-  "Default maximum UTF-8 string length per projected datom value."
+  "Default maximum UTF-8 byte length per projected datom value (`HIVE-BIP-002` §1.2)."
   16384)
+
+(def ^:const DEFAULT-MAX-SHRED-DEPTH
+  "Maximum nested vector recursion depth during projection (`HIVE-BIP-002` §1.2, Axiom L2)."
+  8)
+
+(def ^:const DEFAULT-MAX-DATOMS-PER-BLOB
+  "Maximum datoms permitted in a single projected map/blob (`HIVE-BIP-002` §1.2, Axiom L2)."
+  4096)
 
 (def ^:private MIN-SENTINEL nil)
 (def ^:private MAX-SENTINEL cmp/MAX-SENTINEL)
@@ -75,33 +83,44 @@
     (vector? v) (reduce + 16 (map estimate-value-bytes v))
     :else 32))
 
+(defn- utf8-byte-length
+  [^String s]
+  #?(:clj (alength (.getBytes s java.nio.charset.StandardCharsets/UTF_8))
+     :cljs (.-byteLength (.encode (js/TextEncoder.) s))))
+
 (defn- sanitize-value
-  [v]
-  (cond
-    (number? v)
-    (cmp/canonicalize-number v)
+  ([v] (sanitize-value v 0))
+  ([v depth]
+   (cond
+     (> (long depth) DEFAULT-MAX-SHRED-DEPTH)
+     {:ok? false :error :projection-blob-rejected}
 
-    (string? v)
-    (if (> (count v) DEFAULT-MAX-STRING-BYTES)
-      {:ok? false :error :projection-blob-rejected}
-      {:ok? true :value v})
+     (number? v)
+     (cmp/canonicalize-number v)
 
-    (cmp/bytes? v)
-    {:ok? true :value (cmp/copy-bytes v)}
+     (string? v)
+     (if (> (utf8-byte-length v) DEFAULT-MAX-STRING-BYTES)
+       {:ok? false :error :projection-blob-rejected}
+       {:ok? true :value v})
 
-    (vector? v)
-    (reduce (fn [acc item]
-              (if-not (:ok? acc)
-                (reduced acc)
-                (let [r (sanitize-value item)]
-                  (if (:ok? r)
-                    (update acc :value conj (:value r))
-                    (reduced r)))))
-            {:ok? true :value []}
-            v)
+     (cmp/bytes? v)
+     {:ok? true :value (cmp/copy-bytes v)}
 
-    :else
-    {:ok? true :value v}))
+     (vector? v)
+     (if (>= (long depth) DEFAULT-MAX-SHRED-DEPTH)
+       {:ok? false :error :projection-blob-rejected}
+       (reduce (fn [acc item]
+                 (if-not (:ok? acc)
+                   (reduced acc)
+                   (let [r (sanitize-value item (inc (long depth)))]
+                     (if (:ok? r)
+                       (update acc :value conj (:value r))
+                       (reduced r)))))
+               {:ok? true :value []}
+               v))
+
+     :else
+     {:ok? true :value v})))
 
 (defn- insert-datom-raw
   [db [e a v tx :as datom]]
@@ -195,13 +214,17 @@
              {:ok? true :db (insert-datom-raw db [e a v' tx])})))))))
 
 (defn transact-map
-  "Projects a flat entity attribute map `{a v ...}` for entity `e` at causal `tx`."
+  "Projects a flat entity attribute map `{a v ...}` for entity `e` at causal `tx`.
+   Enforces `DEFAULT-MAX-DATOMS-PER-BLOB` (4,096) loudly (Axiom L2)."
   [db e attr-map tx]
-  (reduce (fn [{:keys [db rejected]} [a v]]
-            (if (nil? v)
-              {:db db :rejected rejected}
-              (let [r (assert-datom db e a v tx)]
-                {:db (:db r)
-                 :rejected (if (:ok? r) rejected (conj rejected {:attr a :error (:error r)}))})))
-          {:db db :rejected []}
-          attr-map))
+  (if (> (count attr-map) DEFAULT-MAX-DATOMS-PER-BLOB)
+    {:db (update-in db [:diagnostics :projection-blob-rejected] (fnil inc 0))
+     :rejected [{:attr :* :error :projection-blob-rejected :count (count attr-map)}]}
+    (reduce (fn [{:keys [db rejected]} [a v]]
+              (if (nil? v)
+                {:db db :rejected rejected}
+                (let [r (assert-datom db e a v tx)]
+                  {:db (:db r)
+                   :rejected (if (:ok? r) rejected (conj rejected {:attr a :error (:error r)}))})))
+            {:db db :rejected []}
+            attr-map)))

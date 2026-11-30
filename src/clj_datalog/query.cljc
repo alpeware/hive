@@ -183,6 +183,9 @@
       (let [ev (cond (lvar? pe) (get env pe) (wildcard? pe) nil :else pe)
             av (cond (lvar? pa) (get env pa) (wildcard? pa) nil :else pa)
             vv (cond (lvar? pv) (get env pv) (wildcard? pv) nil :else pv)
+            _ (when (and (nil? ev) (nil? av) (nil? vv) (not (:allow-full-scan? opts)))
+                (throw (ex-info "Unbound [?e ?a ?v] full scan requires :allow-full-scan? true"
+                                {:error :unbound-full-scan-rejected :clause clause})))
             datoms (match-pattern-datoms db ev av vv)]
         (tick-scan! budget-atom (count datoms) now-ms-fn t0-ms opts)
         (doseq [[de da dv _tx] datoms]
@@ -249,10 +252,13 @@
     (reduce (fn [rel nc]
               (if (empty? rel)
                 rel
-                (let [sub-clauses (if (= 'not-join (first nc)) (vec (drop 2 nc)) (vec (rest nc)))]
+                (let [is-join? (= 'not-join (first nc))
+                      join-vars (when is-join? (vec (second nc)))
+                      sub-clauses (if is-join? (vec (drop 2 nc)) (vec (rest nc)))]
                   (filterv (fn [env]
                              (tick-step! budget-atom now-ms-fn t0-ms opts)
-                             (empty? (eval-clauses db [env] sub-clauses budget-atom now-ms-fn t0-ms opts)))
+                             (let [sub-env (if is-join? (select-keys env join-vars) env)]
+                               (empty? (eval-clauses db [sub-env] sub-clauses budget-atom now-ms-fn t0-ms opts))))
                            rel))))
             rel-after-preds
             not-clauses)))
@@ -366,7 +372,8 @@
                    :max-datoms-scanned (long (or (:max-datoms-scanned opts) DEFAULT-MAX-SCANNED))
                    :max-intermediate-tuples (long (or (:max-intermediate-tuples opts) DEFAULT-MAX-INTERMEDIATE))
                    :max-result-rows (long (or (:max-result-rows opts) DEFAULT-MAX-RESULT-ROWS))
-                   :timeout-ms (long (or (:timeout-ms opts) DEFAULT-TIMEOUT-MS))}
+                   :timeout-ms (long (or (:timeout-ms opts) DEFAULT-TIMEOUT-MS))
+                   :allow-full-scan? (boolean (:allow-full-scan? opts))}
          budget-atom (atom {:steps 0 :scanned 0})
          prelim-basis (compute-basis db budget-atom 0)]
      (if (and (false? (:complete-history? prelim-basis))
