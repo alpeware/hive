@@ -3,8 +3,7 @@
    adapter specified in `HIVE-BIP-002` §1.3) implementing `clj-datalog.storage/ILogStorage`
    against a live Bitecho devnet light-node daemon (`ctl artifact-get`) with optional
    binary-safe SHA-256-verified HTTPS fallback (`https://ns1.bitecho.org/artifact/v1/blob/<cid>`)."
-  (:require [bitecho.hive.bindings :as bindings]
-            [clj-datalog.storage :as storage]
+  (:require [clj-datalog.storage :as storage]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
@@ -13,6 +12,16 @@
            (java.nio.charset StandardCharsets)
            (java.nio.file Files)
            (java.security MessageDigest)))
+
+(defn- resolve-node-bin
+  [override]
+  (or override (System/getenv "BITECHO_NODE_BIN") "node"))
+
+(defn- resolve-light-node-js
+  [override]
+  (or override
+      (System/getenv "BITECHO_LIGHT_NODE_JS")
+      (str (System/getProperty "user.home") "/.local/share/bitecho/bitecho-light-node.cjs")))
 
 (defn sha256-bytes
   "Returns lowercase 64-hex SHA-256 digest of byte array `bs`."
@@ -43,8 +52,8 @@
 
 (defn- run-ctl-json
   [{:keys [node-bin light-node-js state-dir exec-fn]} & args]
-  (let [cmd (into [(bindings/resolve-node-bin node-bin)
-                   (bindings/resolve-light-node-js light-node-js)
+  (let [cmd (into [(resolve-node-bin node-bin)
+                   (resolve-light-node-js light-node-js)
                    "ctl" "--state-dir" (str state-dir)]
                   (map str args))
         {:keys [exit out err]} ((or exec-fn default-exec-fn) cmd)]
