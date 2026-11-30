@@ -26,6 +26,52 @@
   [tree]
   (long (or (:count tree) 0)))
 
+(defn from-sorted-vec
+  "O(N) bottom-up bulk-loader building a canonical balanced persistent B-tree from a
+   strictly ascending vector `sorted-ks` with zero key comparisons or node splits."
+  [sorted-ks]
+  (let [v (vec sorted-ks)
+        n (count v)]
+    (cond
+      (zero? n) (empty-tree)
+      (<= n MAX-KEYS) {:root {:leaf? true :keys v} :count n}
+      :else
+      ;; Partition into alternating [leaf pivot leaf pivot ... leaf]
+      (let [leaves-and-pivots
+            (loop [i 0
+                   acc (transient [])]
+              (let [rem-n (- n i)]
+                (if (<= rem-n MAX-KEYS)
+                  (persistent! (conj! acc {:leaf? true :keys (subvec v i n)}))
+                  (let [leaf {:leaf? true :keys (subvec v i (+ i MID-IDX))}
+                        piv (nth v (+ i MID-IDX))]
+                    (recur (+ i MID-IDX 1) (-> acc (conj! leaf) (conj! piv)))))))]
+        ;; Repeatedly fold alternating [node pivot node ...] into internal nodes
+        (loop [level leaves-and-pivots]
+          (if (= 1 (count level))
+            {:root (first level) :count n}
+            (let [m (count level)
+                  next-level
+                  (loop [j 0
+                         acc (transient [])]
+                    ;; Each internal node takes up to MAX-KEYS pivots (i.e. 2*MAX-KEYS + 1 items)
+                    (let [rem-m (- m j)
+                          max-items (inc (* 2 MAX-KEYS))]
+                      (if (<= rem-m max-items)
+                        (let [ks (vec (for [k (range (inc j) m 2)] (nth level k)))
+                              cs (vec (for [k (range j m 2)] (nth level k)))]
+                          (persistent! (conj! acc {:leaf? false :keys ks :children cs})))
+                        (let [take-pivots MID-IDX
+                              end-idx (+ j (* 2 take-pivots) 1)
+                              ks (vec (for [k (range (inc j) end-idx 2)] (nth level k)))
+                              cs (vec (for [k (range j end-idx 2)] (nth level k)))
+                              up-piv (nth level end-idx)]
+                          (recur (inc end-idx)
+                                 (-> acc
+                                     (conj! {:leaf? false :keys ks :children cs})
+                                     (conj! up-piv)))))))]
+              (recur next-level))))))))
+
 (defn- binary-search
   "Returns `[found? idx]` in sorted vector `ks` using `cmp-fn`."
   [ks k cmp-fn]
