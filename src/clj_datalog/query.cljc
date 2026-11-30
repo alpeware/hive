@@ -7,6 +7,7 @@
   (:require [clj-datalog.btree :as btree]
             [clj-datalog.compare :as cmp]
             [clj-datalog.index :as idx]
+            [clj-datalog.rules :as rules]
             [clojure.string :as str]))
 
 (def ^:const DEFAULT-MAX-STEPS
@@ -56,16 +57,20 @@
   (= x '_))
 
 (defn- validate-where-clause!
-  "Validates structured `:where` clauses (e.g. `not` / `not-join` arity and var-vector)
-   so malformed queries fail closed with an explicit error (Axiom L5)."
+  "Recursively validates structured `:where` clauses (e.g. `not` / `not-join` arity and
+   var-vector, including nested bodies — closes Axiom seq 833 LOW) so malformed queries
+   fail closed with an explicit error."
   [c]
   (when (seq? c)
     (let [op (first c)]
       (cond
         (= op 'not)
-        (when (< (count c) 2)
-          (throw (ex-info "Invalid (not ...) clause: requires at least one body clause"
-                          {:error :invalid-not-clause :clause c})))
+        (do
+          (when (< (count c) 2)
+            (throw (ex-info "Invalid (not ...) clause: requires at least one body clause"
+                            {:error :invalid-not-clause :clause c})))
+          (doseq [sc (rest c)]
+            (validate-where-clause! sc)))
 
         (= op 'not-join)
         (let [jvars (second c)]
@@ -74,7 +79,9 @@
                     (empty? jvars)
                     (not (every? lvar? jvars)))
             (throw (ex-info "Invalid (not-join [?v ...] clause+) syntax: requires non-empty logic-var vector and >= 1 body clause"
-                            {:error :invalid-not-join :clause c}))))))))
+                            {:error :invalid-not-join :clause c})))
+          (doseq [sc (drop 2 c)]
+            (validate-where-clause! sc)))))))
 
 (defn parse-query
   "Normalizes vector (`[:find ... :where ...]`) or map query specs into `{:find :in :where}`.
@@ -245,48 +252,123 @@
   [c]
   (cond
     (and (seq? c) (contains? #{'not 'not-join} (first c))) :not
+    (and (seq? c) (symbol? (first c))) :rule
     (and (vector? c) (= 1 (count c)) (seq? (first c))) :pred
     (vector? c) :data
     :else :unknown))
 
+(defn- eval-rule-call-clause
+  "Joins current `rel` against derived relation `rel-idx` (`{:all #{...} :by-first {...}}`)
+   for rule invocation `(rule-name arg1 arg2 ...)`, using O(1) `:by-first` lookup when `arg1` is bound."
+  [rel rule-clause rel-map delta-override-map budget-atom now-ms-fn t0-ms opts]
+  (let [rname (first rule-clause)
+        args (vec (rest rule-clause))
+        rel-idx (or (when delta-override-map (get delta-override-map rname))
+                    (get rel-map rname))
+        _ (when-not rel-idx
+            (throw (ex-info (str "Unknown rule predicate: " rname)
+                            {:error :unknown-rule :rule rname})))
+        first-arg (first args)
+        out (volatile! (transient []))]
+    (doseq [env rel]
+      (tick-step! budget-atom now-ms-fn t0-ms opts)
+      (let [first-bound (cond
+                          (wildcard? first-arg) ::unbound
+                          (lvar? first-arg) (if (contains? env first-arg) (get env first-arg) ::unbound)
+                          :else first-arg)
+            candidates (if (= ::unbound first-bound)
+                         (:all rel-idx)
+                         (get-in rel-idx [:by-first first-bound] []))]
+        (tick-scan! budget-atom (count candidates) now-ms-fn t0-ms opts)
+        (doseq [tup candidates]
+          (tick-step! budget-atom now-ms-fn t0-ms opts)
+          (when (= (count tup) (count args))
+            (when-let [env' (loop [i 0
+                                   e env]
+                              (if (= i (count args))
+                                e
+                                (if-let [e' (bind-term e (nth args i) (nth tup i))]
+                                  (recur (inc i) e')
+                                  nil)))]
+              (let [t (vswap! out conj! env')]
+                (when (> (count t) (:max-intermediate-tuples opts))
+                  (throw (ex-info "Intermediate tuple budget exceeded"
+                                  {:error :query-budget-exceeded
+                                   :budget :max-intermediate-tuples
+                                   :steps (:steps @budget-atom)
+                                   :scanned (:scanned @budget-atom)
+                                   :elapsed-ms (- (long (now-ms-fn)) t0-ms)})))))))))
+    (persistent! @out)))
+
 (defn- eval-clauses
-  [db init-rel clauses budget-atom now-ms-fn t0-ms opts]
-  (let [data-clauses (filterv #(= :data (clause-kind %)) clauses)
-        pred-clauses (filterv #(= :pred (clause-kind %)) clauses)
-        not-clauses (filterv #(= :not (clause-kind %)) clauses)
-        ;; Greedy selectivity-ordered data joins
-        rel-after-data
-        (loop [rem-data data-clauses
-               rel init-rel
-               bound (set (keys (first init-rel)))]
-          (if (or (empty? rem-data) (empty? rel))
-            rel
-            (let [ordered (sort-by #(pattern-selectivity % bound) rem-data)
-                  next-c (first ordered)
-                  rest-c (vec (rest ordered))
-                  rel' (eval-data-clause db rel next-c budget-atom now-ms-fn t0-ms opts)
-                  new-bound (into bound (filter lvar? next-c))]
-              (recur rest-c rel' new-bound))))
-        rel-after-preds
-        (reduce (fn [rel pc]
-                  (if (empty? rel)
-                    rel
-                    (eval-pred-clause rel (first pc) budget-atom now-ms-fn t0-ms opts)))
-                rel-after-data
-                pred-clauses)]
-    (reduce (fn [rel nc]
-              (if (empty? rel)
-                rel
-                (let [is-join? (= 'not-join (first nc))
-                      join-vars (when is-join? (vec (second nc)))
-                      sub-clauses (if is-join? (vec (drop 2 nc)) (vec (rest nc)))]
-                  (filterv (fn [env]
-                             (tick-step! budget-atom now-ms-fn t0-ms opts)
-                             (let [sub-env (if is-join? (select-keys env join-vars) env)]
-                               (empty? (eval-clauses db [sub-env] sub-clauses budget-atom now-ms-fn t0-ms opts))))
-                           rel))))
-            rel-after-preds
-            not-clauses)))
+  ([db init-rel clauses budget-atom now-ms-fn t0-ms opts]
+   (eval-clauses db init-rel clauses nil nil budget-atom now-ms-fn t0-ms opts))
+  ([db init-rel clauses rel-map delta-override budget-atom now-ms-fn t0-ms opts]
+   (let [delta-pos (:clause-idx delta-override)
+         delta-clause (when (some? delta-pos) (nth clauses delta-pos))
+         ;; If semi-naive delta-override is active, seed with the delta rule call FIRST so
+         ;; subsequent EAVT/AVET data joins are O(1) indexed lookups!
+         [seed-rel seed-bound remaining-clauses]
+         (if delta-clause
+           (let [r0 (eval-rule-call-clause init-rel delta-clause rel-map (:delta-map delta-override)
+                                           budget-atom now-ms-fn t0-ms opts)
+                 b0 (into (set (keys (first init-rel))) (filter lvar? (rest delta-clause)))
+                 rem-cs (vec (keep-indexed (fn [i c] (when (not= i delta-pos) c)) clauses))]
+             [r0 b0 rem-cs])
+           [init-rel (set (keys (first init-rel))) clauses])
+         data-clauses (filterv #(= :data (clause-kind %)) remaining-clauses)
+         rule-clauses (filterv #(= :rule (clause-kind %)) remaining-clauses)
+         pred-clauses (filterv #(= :pred (clause-kind %)) remaining-clauses)
+         not-clauses (filterv #(= :not (clause-kind %)) remaining-clauses)
+         ;; Greedy selectivity-ordered data joins
+         [rel-after-data bound-after-data]
+         (loop [rem-data data-clauses
+                rel seed-rel
+                bound seed-bound]
+           (if (or (empty? rem-data) (empty? rel))
+             [rel bound]
+             (let [ordered (sort-by #(pattern-selectivity % bound) rem-data)
+                   next-c (first ordered)
+                   rest-c (vec (rest ordered))
+                   rel' (eval-data-clause db rel next-c budget-atom now-ms-fn t0-ms opts)
+                   new-bound (into bound (filter lvar? next-c))]
+               (recur rest-c rel' new-bound))))
+         ;; Evaluate remaining positive rule calls (preferring those with bound first arg)
+         rel-after-rules
+         (loop [rem-rules rule-clauses
+                rel rel-after-data
+                bound bound-after-data]
+           (if (or (empty? rem-rules) (empty? rel))
+             rel
+             (let [ordered (sort-by (fn [rc]
+                                      (let [a0 (second rc)]
+                                        (if (or (not (lvar? a0)) (contains? bound a0)) 0 1)))
+                                    rem-rules)
+                   next-r (first ordered)
+                   rest-r (vec (rest ordered))
+                   rel' (eval-rule-call-clause rel next-r rel-map nil budget-atom now-ms-fn t0-ms opts)
+                   new-bound (into bound (filter lvar? (rest next-r)))]
+               (recur rest-r rel' new-bound))))
+         rel-after-preds
+         (reduce (fn [rel pc]
+                   (if (empty? rel)
+                     rel
+                     (eval-pred-clause rel (first pc) budget-atom now-ms-fn t0-ms opts)))
+                 rel-after-rules
+                 pred-clauses)]
+     (reduce (fn [rel nc]
+               (if (empty? rel)
+                 rel
+                 (let [is-join? (= 'not-join (first nc))
+                       join-vars (when is-join? (vec (second nc)))
+                       sub-clauses (if is-join? (vec (drop 2 nc)) (vec (rest nc)))]
+                   (filterv (fn [env]
+                              (tick-step! budget-atom now-ms-fn t0-ms opts)
+                              (let [sub-env (if is-join? (select-keys env join-vars) env)]
+                                (empty? (eval-clauses db [sub-env] sub-clauses rel-map nil budget-atom now-ms-fn t0-ms opts))))
+                            rel))))
+             rel-after-preds
+             not-clauses))))
 
 (defn- has-closed-world-op?
   [parsed]
@@ -367,26 +449,32 @@
       (vec (distinct (map (fn [env] (mapv #(get env %) find-spec)) rel))))))
 
 (defn- bind-in-params
+  "Extracts rule specs (`%`) and binds scalar/collection `:in` parameters into initial relation."
   [in-spec inputs]
   (let [non-db-params (vec (remove #(= '$ %) in-spec))]
-    (reduce (fn [rel [param val-in]]
+    (reduce (fn [{:keys [rel rules]} [param val-in]]
               (cond
+                (= '% param)
+                {:rel rel :rules val-in}
+
                 (lvar? param)
-                (mapv #(assoc % param val-in) rel)
+                {:rel (mapv #(assoc % param val-in) rel) :rules rules}
 
                 (and (vector? param) (= 2 (count param)) (= '... (second param)))
                 (let [v (first param)]
-                  (vec (for [env rel
-                             x val-in]
-                         (assoc env v x))))
+                  {:rel (vec (for [env rel
+                                   x val-in]
+                               (assoc env v x)))
+                   :rules rules})
 
-                :else rel))
-            [{}]
+                :else {:rel rel :rules rules}))
+            {:rel [{}] :rules nil}
             (map vector non-db-params inputs))))
 
 (defn q
   "Pure Sans-IO Datalog query evaluator returning `{:ok? true :results ... :basis ...}`
-   or `{:ok? false :error ... :basis ...}`."
+   or `{:ok? false :error ... :basis ...}`.
+   Supports Datomic-style stratified recursive rules via `:in $ %` or `:rules` option (`HIVE-BIP-002-B` §2.1)."
   ([db query-spec]
    (q db query-spec {}))
   ([db query-spec opts]
@@ -397,38 +485,58 @@
                    :max-datoms-scanned (long (or (:max-datoms-scanned opts) DEFAULT-MAX-SCANNED))
                    :max-intermediate-tuples (long (or (:max-intermediate-tuples opts) DEFAULT-MAX-INTERMEDIATE))
                    :max-result-rows (long (or (:max-result-rows opts) DEFAULT-MAX-RESULT-ROWS))
+                   :max-fixpoint-iterations (long (or (:max-fixpoint-iterations opts) rules/DEFAULT-MAX-FIXPOINT-ITERATIONS))
+                   :max-derived-tuples (long (or (:max-derived-tuples opts) rules/DEFAULT-MAX-DERIVED-TUPLES))
                    :timeout-ms (long (or (:timeout-ms opts) DEFAULT-TIMEOUT-MS))
                    :allow-full-scan? (boolean (:allow-full-scan? opts))}
          budget-atom (atom {:steps 0 :scanned 0})
          prelim-basis (compute-basis db budget-atom 0)]
-     (if (and (false? (:complete-history? prelim-basis))
-              (has-closed-world-op? parsed)
-              (not (:allow-partial? opts)))
-       {:ok? false
-        :error :incomplete-log-for-closed-world-query
-        :basis prelim-basis}
-       (try
-         (let [init-rel (bind-in-params (:in parsed) (:inputs opts))
-               rel (eval-clauses db init-rel (:where parsed) budget-atom now-ms-fn t0-ms eff-opts)
-               results (project-find (:find parsed) rel)
-               elapsed (- (long (now-ms-fn)) t0-ms)
-               basis (compute-basis db budget-atom elapsed)]
-           (if (and (coll? results) (> (count results) (:max-result-rows eff-opts)))
-             {:ok? false
-              :error :query-budget-exceeded
-              :budget :max-result-rows
-              :basis basis}
-             (cond-> {:ok? true
-                      :results results
-                      :basis basis}
-               (false? (:complete-history? basis)) (assoc :partial-result? true))))
-         (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) ex
-           (let [d (ex-data ex)
-                 elapsed (- (long (now-ms-fn)) t0-ms)]
-             (merge {:ok? false
-                     :error (or (:error d) :query-failed)
-                     :basis (compute-basis db budget-atom elapsed)}
-                    d))))))))
+     (try
+       (let [{:keys [rel rules]} (bind-in-params (:in parsed) (:inputs opts))
+             raw-rules (or rules (:rules opts))
+             parsed-rules (when raw-rules (rules/parse-rules raw-rules))
+             strata (when parsed-rules (rules/stratify-rules parsed-rules))
+             needs-complete? (or (has-closed-world-op? parsed)
+                                 (boolean (and parsed-rules (rules/rules-have-negation? parsed-rules))))]
+         (if (and (false? (:complete-history? prelim-basis))
+                  needs-complete?
+                  (not (:allow-partial? opts)))
+           {:ok? false
+            :error :incomplete-log-for-closed-world-query
+            :basis prelim-basis}
+           (let [derived-map (if parsed-rules
+                               (rules/eval-strata
+                                parsed-rules
+                                strata
+                                (fn [body-clauses rel-map delta-override]
+                                  (eval-clauses db [{}] body-clauses rel-map delta-override
+                                                budget-atom now-ms-fn t0-ms eff-opts))
+                                eff-opts)
+                               nil)
+                 out-rel (eval-clauses db rel (:where parsed) derived-map nil
+                                       budget-atom now-ms-fn t0-ms eff-opts)
+                 results (project-find (:find parsed) out-rel)
+                 elapsed (- (long (now-ms-fn)) t0-ms)
+                 basis (compute-basis db budget-atom elapsed)]
+             (if (and (coll? results) (> (count results) (:max-result-rows eff-opts)))
+               {:ok? false
+                :error :query-budget-exceeded
+                :budget :max-result-rows
+                :basis basis}
+               (cond-> {:ok? true
+                        :results results
+                        :basis basis}
+                 (or (false? (:complete-history? basis))
+                     (and (true? (:allow-partial? opts))
+                          (false? (:complete-history? prelim-basis))))
+                 (assoc :partial-result? true))))))
+       (catch #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo) ex
+         (let [d (ex-data ex)
+               elapsed (- (long (now-ms-fn)) t0-ms)]
+           (merge {:ok? false
+                   :error (or (:error d) :query-failed)
+                   :basis (compute-basis db budget-atom elapsed)}
+                  d)))))))
 
 (defn pull
   "Pure `pull` API returning a map of requested `attrs` for entity `eid`."
