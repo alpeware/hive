@@ -93,6 +93,13 @@
                                          :codec :fressian
                                          :expected-plaintext-sha256 (cp/canonical-sha256 v1-bytes)
                                          :expected-schema (:schema db)})
+          ;; F5 + L2: genuine v1 EDN-encoded checkpoint text fails closed to genesis replay
+          v1-edn-bytes #?(:clj (.getBytes "{:checkpoint/version 1 :checkpoint/codec :edn :checkpoint/datoms []}" "UTF-8")
+                          :cljs (.encode (js/TextEncoder.) "{:checkpoint/version 1 :checkpoint/codec :edn :checkpoint/datoms []}"))
+          v1-edn-res (cp/restore-checkpoint {:canonical-bytes v1-edn-bytes
+                                             :codec :fressian
+                                             :expected-plaintext-sha256 (cp/canonical-sha256 v1-edn-bytes)
+                                             :expected-schema (:schema db)})
           ;; B1 L1: unsorted datoms rejected before bulk-load
           unsorted-m (assoc (:manifest enc) :checkpoint/datoms (vec (reverse (:checkpoint/datoms (:manifest enc)))))
           unsorted-bytes (fressian/encode-canonical unsorted-m)
@@ -116,6 +123,8 @@
           gap-res (cp/verify-delta-compatibility db "s1" [{:seq 4 :cid "c4"}])]
       (is (= :unsupported-checkpoint-version (:error v1-res)))
       (is (= :genesis-replay (get-in v1-res [:diagnose :fallback])))
+      (is (false? (:ok? v1-edn-res)))
+      (is (= :genesis-replay (get-in v1-edn-res [:diagnose :fallback])))
       (is (= :checkpoint-corrupt-datoms (:error unsorted-res)))
       (is (= :genesis-replay (get-in unsorted-res [:diagnose :fallback])))
       (is (= :checkpoint-decompressed-size-exceeded (:error cap-res)))

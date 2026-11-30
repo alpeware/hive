@@ -13,15 +13,29 @@
            (java.nio.file Files)
            (java.security MessageDigest)))
 
+(defn- non-blank
+  [s]
+  (when (some? s)
+    (let [t (str/trim (str s))]
+      (when-not (str/blank? t) t))))
+
 (defn- resolve-node-bin
   [override]
-  (or override (System/getenv "BITECHO_NODE_BIN") "node"))
+  (or (non-blank override)
+      (non-blank (System/getenv "BITECHO_NODE_BIN"))
+      "node"))
 
 (defn- resolve-light-node-js
   [override]
-  (or override
-      (System/getenv "BITECHO_LIGHT_NODE_JS")
-      (str (System/getProperty "user.home") "/.local/share/bitecho/bitecho-light-node.cjs")))
+  (or (non-blank override)
+      (non-blank (System/getenv "BITECHO_LIGHT_NODE_JS"))
+      (let [sibling "../bitecho/dist/bitecho-light-node.cjs"
+            installed (str (System/getProperty "user.home") "/.local/share/bitecho/bitecho-light-node.cjs")]
+        (if (.isFile (io/file sibling))
+          sibling
+          (if (.isFile (io/file installed))
+            installed
+            sibling)))))
 
 (defn sha256-bytes
   "Returns lowercase 64-hex SHA-256 digest of byte array `bs`."

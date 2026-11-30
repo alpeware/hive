@@ -6,6 +6,7 @@
    - Key/nonce length validation & classified AEAD error diagnostics (closes B1 L4)."
   (:require [bitecho.hive.checkpoint-shell :as cpsh]
             [clj-datalog.btree :as btree]
+            [clj-datalog.compare :as cmp]
             [clj-datalog.index :as idx]
             [clojure.test :refer [deftest is testing]]))
 
@@ -45,6 +46,17 @@
                                           :expected-schema (:schema db)
                                           :pointer {:target (:ciphertext-cid pub) :sig "valid-sig"}
                                           :verify-pointer-fn (fn [p] (= "valid-sig" (:sig p)))})
+          ;; L3 (restored): invalid pointer signature -> fails closed BEFORE decrypt
+          bad-sig (cpsh/unseal-checkpoint {:ciphertext-bytes (:ciphertext-bytes pub)
+                                           :expected-cid (:ciphertext-cid pub)
+                                           :nonce-bytes (:nonce-bytes pub)
+                                           :aad-map (:aad-map pub)
+                                           :plaintext-sha256 (:plaintext-sha256 pub)
+                                           :codec :fressian+lz4
+                                           :key-bytes k
+                                           :expected-schema (:schema db)
+                                           :pointer {:target (:ciphertext-cid pub) :sig "forged"}
+                                           :verify-pointer-fn (fn [p] (= "valid-sig" (:sig p)))})
           ;; L3: pointer :target != expected-cid -> fails closed BEFORE decrypt
           bad-target (cpsh/unseal-checkpoint {:ciphertext-bytes (:ciphertext-bytes pub)
                                               :expected-cid (:ciphertext-cid pub)
@@ -82,6 +94,10 @@
                                            :verify-pointer-fn (fn [p] (= "valid-sig" (:sig p)))})]
       (is (true? (:ok? loaded)))
       (is (= (count (btree/to-vec (:eavt db))) (count (btree/to-vec (:eavt (:db loaded))))))
+      (is (zero? (cmp/compare-values (idx/lookup-val db [:bitecho/cid "e1"] :trace/raw)
+                                     (idx/lookup-val (:db loaded) [:bitecho/cid "e1"] :trace/raw)))
+          "Shell-level native byte-array roundtrip MUST match via compare-values")
+      (is (= :invalid-pointer-signature (:error bad-sig)))
       (is (= :pointer-target-mismatch (:error bad-target)))
       (is (= :missing-expected-cid (:error nil-cid)))
       (is (= :invalid-key-length (:error bad-key-seal)))
