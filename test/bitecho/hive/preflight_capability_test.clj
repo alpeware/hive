@@ -24,13 +24,23 @@
           bad-rounds (cap/validate-preflight-request {:proposal-cid sample-cid :run-id "ws2-run-1" :max-review-rounds 4})
           bad-adv (cap/validate-preflight-request {:proposal-cid sample-cid :run-id "ws2-run-1" :advisory-only? false})
           bad-cid (cap/validate-preflight-request {:proposal-cid "not-a-cid" :run-id "ws2-run-1"})
-          bad-slug (cap/validate-preflight-request {:proposal-cid sample-cid :run-id "../escape"})]
+          bad-slug (cap/validate-preflight-request {:proposal-cid sample-cid :run-id "../escape"})
+          bad-dot (cap/validate-preflight-request {:proposal-cid sample-cid :run-id "."})
+          bad-dotdot (cap/validate-preflight-request {:proposal-cid sample-cid :run-id ".."})
+          bad-embed-dotdot (cap/validate-preflight-request {:proposal-cid sample-cid :run-id "a..b"})
+          r1 (cap/build-preflight-receipt {:ok? true :run-id "det-1" :proposal-cid sample-cid :status :fixed-point-2 :rounds 2 :turns 43})
+          r2 (cap/build-preflight-receipt {:ok? true :run-id "det-1" :proposal-cid sample-cid :status :fixed-point-2 :rounds 2 :turns 43})]
       (is (true? (:ok? ok)))
       (is (true? (get-in ok [:request :advisory-only?])))
       (is (= :invalid-max-review-rounds (:error bad-rounds)))
       (is (= :advisory-only-invariant-violated (:error bad-adv)))
       (is (= :invalid-proposal-cid (:error bad-cid)))
-      (is (= :invalid-run-id (:error bad-slug))))))
+      (is (= :invalid-run-id (:error bad-slug)))
+      (is (= :invalid-run-id (:error bad-dot)))
+      (is (= :invalid-run-id (:error bad-dotdot)))
+      (is (= :invalid-run-id (:error bad-embed-dotdot)))
+      (is (= (:receipt-sha256 r1) (:receipt-sha256 r2))
+          "Axiom L8: identical receipt inputs MUST produce identical canonical :receipt-sha256"))))
 
 (deftest prop-worker-lifecycle-concurrency-and-stale-gen-test
   (testing "Generative (Rules 1/4/5): concurrency <= 1, stale/busy/invalid all emit counted :diagnose, receipts always :advisory-only? true"
@@ -137,4 +147,34 @@
       (is (false? @bad-called) "Runner MUST NOT be invoked on :cid-mismatch")
       (is (false? (:ok? bad-receipt)))
       (is (= :cid-mismatch (:error bad-receipt)))
-      (is (true? (:advisory-only? bad-receipt))))))
+      (is (true? (:advisory-only? bad-receipt)))))
+
+  (testing "Axiom M1: cross-process file lock fails closed with :worker-busy when lock is already held"
+    (let [lock-f (java.io.File/createTempFile "hive-preflight-lock-test-" ".lock")
+          raf (java.io.RandomAccessFile. lock-f "rw")
+          ch (.getChannel raf)
+          held-lock (.tryLock ch)
+          prop-bytes (.getBytes "# Locked Test" "UTF-8")
+          prop-cid (devnet/sha256-bytes prop-bytes)
+          mock-store (reify storage/ILogStorage
+                       (get-blob-by-cid [_ _] {:ok? true :cid prop-cid :bytes prop-bytes})
+                       (resolve-pointer [_ _ _] {:ok? false :error :unused})
+                       (read-log-range [_ _ _ _] {:ok? false :error :unused}))
+          runner-called (atom false)]
+      (try
+        (is (some? held-lock))
+        (let [busy-res (worker/execute-preflight-capability!
+                        {:request {:proposal-cid prop-cid :run-id "lock-test-1"}
+                         :storage-adapter mock-store
+                         :lock-path (.getAbsolutePath lock-f)
+                         :runner-fn (fn [_] (reset! runner-called true) {})
+                         :publish-fn (fn [_ _ _] {:ok? true :cid sample-cid})})]
+          (is (false? @runner-called) "Runner MUST NOT run when OS file lock is held")
+          (is (false? (:ok? busy-res)))
+          (is (= :worker-busy (:error busy-res)))
+          (is (true? (:advisory-only? busy-res))))
+        (finally
+          (try (.release held-lock) (catch Exception _ nil))
+          (try (.close ch) (catch Exception _ nil))
+          (try (.close raf) (catch Exception _ nil))
+          (.delete lock-f))))))

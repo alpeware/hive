@@ -53,10 +53,12 @@
   (boolean (and (string? s) (re-matches #"[0-9a-fA-F]{64}" s))))
 
 (defn- valid-run-id?
+  "Accepts safe slug run-ids starting with alphanumeric, max 80 chars, with no '..' path traversal (Axiom M2)."
   [s]
   (boolean (and (string? s)
                 (<= 1 (count s) 80)
-                (re-matches #"[a-zA-Z0-9._-]+" s))))
+                (re-matches #"[a-zA-Z0-9][a-zA-Z0-9._-]*" s)
+                (not (str/includes? s "..")))))
 
 (defn validate-preflight-request
   "Validates and normalizes a `hive.twin-preflight.v1` request map.
@@ -189,10 +191,10 @@
           (let [req (:active-request state)
                 res (:result event)
                 receipt (build-preflight-receipt
-                         (merge {:ok? true
+                         (merge res
+                                {:ok? true
                                  :proposal-cid (:proposal-cid req)
-                                 :run-id (:run-id req)}
-                                res))]
+                                 :run-id (:run-id req)}))]
             [(assoc state
                     :phase :idle
                     :active-request nil
