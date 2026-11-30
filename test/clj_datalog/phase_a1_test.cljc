@@ -278,4 +278,18 @@
           "not-join [?e] MUST scope subquery to join-vars only (keeping ep-1, excluding ep-2)")
       (is (false? (:ok? unbound-err)))
       (is (= :unbound-full-scan-rejected (:error unbound-err)))
-      (is (true? (:ok? unbound-ok))))))
+      (is (true? (:ok? unbound-ok))))
+
+    (testing "Axiom L5 (seq 827) regression: parse-query validates not / not-join arity and var-vector"
+      (doseq [bad-clause ['(not-join)
+                          '(not-join [])
+                          '(not-join [?e])
+                          '(not-join [123] [?e :a ?v])
+                          '(not-join ?e [?e :a ?v])]]
+        (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
+                              #"Invalid \(not-join"
+                              (q/parse-query {:find '[?e] :where ['[?e :a ?v] bad-clause]}))
+            (str "Expected parse-query to reject malformed not-join: " bad-clause)))
+      (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
+                            #"Invalid \(not"
+                            (q/parse-query {:find '[?e] :where ['[?e :a ?v] '(not)]}))))))

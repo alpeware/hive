@@ -1,7 +1,8 @@
 (ns bitecho.hive.devnet-storage
-  "Boundary I/O Adapter implementing `clj-datalog.storage/ILogStorage` against a
-   live Bitecho devnet light-node daemon (`ctl artifact-get`) with optional
-   SHA-256-verified HTTPS fallback (`https://ns1.bitecho.org/artifact/v1/blob/<cid>`)."
+  "Boundary I/O Adapter (`BitechoDevnetStorage`, implementing the `BitechoTraceStorage`
+   adapter specified in `HIVE-BIP-002` §1.3) implementing `clj-datalog.storage/ILogStorage`
+   against a live Bitecho devnet light-node daemon (`ctl artifact-get`) with optional
+   binary-safe SHA-256-verified HTTPS fallback (`https://ns1.bitecho.org/artifact/v1/blob/<cid>`)."
   (:require [bitecho.hive.bindings :as bindings]
             [clj-datalog.storage :as storage]
             [clojure.data.json :as json]
@@ -62,16 +63,36 @@
                    (mapv #(json/read-str % :key-fn keyword)))
         entries (->> turns
                      (map-indexed (fn [idx t]
-                                    (let [s (long (or (:turn_seq t) (inc idx)))]
-                                      {:seq s
-                                       :cid (str ep-id ":t" s)
-                                       :turn t})))
+                                    (let [raw-seq (:turn_seq t)]
+                                      (when-not (integer? raw-seq)
+                                        (throw (ex-info "Trace turn missing required integer :turn_seq"
+                                                        {:error :missing-turn-seq :stream-id ep-id :index idx})))
+                                      (let [s (long raw-seq)]
+                                        {:seq s
+                                         :cid (str ep-id ":t" s)
+                                         :turn t}))))
                      (filter (fn [{:keys [seq]}]
                                (and (>= seq (long from-seq))
                                     (<= seq (long to-seq)))))
                      vec)]
     {:entries entries
      :turns turns}))
+
+(defn- fetch-https-bytes
+  "Binary-safe, timeout-bounded HTTPS fallback via `curl -sSf --max-time <sec> --output <tmp>`."
+  [exec-fn url timeout-sec]
+  (let [^File tmp (File/createTempFile "hive-devnet-https-" ".bin")]
+    (try
+      (let [r ((or exec-fn default-exec-fn)
+               ["curl" "-sSf" "--max-time" (str (long timeout-sec)) "--output" (.getAbsolutePath tmp) url])]
+        (when (zero? (long (or (:exit r) -1)))
+          (cond
+            (and (.isFile tmp) (pos? (.length tmp))) (Files/readAllBytes (.toPath tmp))
+            (bytes? (:bytes r)) (:bytes r)
+            (some? (:out r)) (.getBytes (str (:out r)) StandardCharsets/UTF_8)
+            :else nil)))
+      (finally
+        (try (io/delete-file tmp true) (catch Exception _ nil))))))
 
 (defn- ctl-artifact-get-bytes
   "Invokes `ctl artifact-get ... --out <tmp>` so multi-megabyte blobs never truncate
@@ -93,9 +114,11 @@
         (try (io/delete-file tmp true) (catch Exception _ nil))))))
 
 (defn make-devnet-storage
-  "Constructs a live devnet `ILogStorage` adapter backed by `bitecho-light-node.cjs ctl`."
-  [{:keys [state-dir node-bin light-node-js exec-fn allow-https-fallback?]
-    :or {allow-https-fallback? true}}]
+  "Constructs a live devnet `ILogStorage` adapter (`BitechoDevnetStorage` / BIP §1.3
+   `BitechoTraceStorage`) backed by `bitecho-light-node.cjs ctl`."
+  [{:keys [state-dir node-bin light-node-js exec-fn allow-https-fallback? fetch-timeout-sec]
+    :or {allow-https-fallback? true
+         fetch-timeout-sec 30}}]
   (let [eff-state-dir (or state-dir (str (System/getProperty "user.home") "/.bitecho/light-node"))
         cfg {:state-dir eff-state-dir
              :node-bin node-bin
@@ -108,10 +131,9 @@
               ctl-res (ctl-artifact-get-bytes cfg "--cid" expected)
               raw-bytes (or (when (:ok? ctl-res) (:bytes ctl-res))
                             (when allow-https-fallback?
-                              (let [url (str "https://ns1.bitecho.org/artifact/v1/blob/" expected)
-                                    r ((or exec-fn default-exec-fn) ["curl" "-sSf" url])]
-                                (when (zero? (long (or (:exit r) -1)))
-                                  (.getBytes (str (:out r)) StandardCharsets/UTF_8)))))]
+                              (fetch-https-bytes exec-fn
+                                                 (str "https://ns1.bitecho.org/artifact/v1/blob/" expected)
+                                                 fetch-timeout-sec)))]
           (if-not raw-bytes
             {:ok? false :error :not-found :cid expected}
             (let [actual (sha256-bytes raw-bytes)]
@@ -127,19 +149,22 @@
                   ptr (:pointer d)
                   target-cid (or (:target ptr) (:cid d))
                   bs (:bytes res)]
-              (when (and bs target-cid)
-                (let [actual (sha256-bytes bs)]
-                  (when (not= actual (str/lower-case (str target-cid)))
-                    (throw (ex-info "Devnet pointer blob SHA-256 mismatch"
-                                    {:error :cid-mismatch :expected target-cid :actual actual})))))
-              (when bs
-                (swap! pointer-cache assoc (str subnet ":" path) {:cid target-cid :bytes bs}))
-              {:ok? true
-               :target-cid target-cid
-               :seq (long (or (:seq ptr) (:seq d) 1))
-               :authority (or (:authority ptr) (:authority d))
-               :sig (:sig ptr)
-               :bytes bs}))))
+              (if (str/blank? (str target-cid))
+                {:ok? false :error :missing-pointer-target :subnet subnet :path path :detail d}
+                (do
+                  (when bs
+                    (let [actual (sha256-bytes bs)]
+                      (when (not= actual (str/lower-case (str target-cid)))
+                        (throw (ex-info "Devnet pointer blob SHA-256 mismatch"
+                                        {:error :cid-mismatch :expected target-cid :actual actual})))))
+                  (when bs
+                    (swap! pointer-cache assoc (str subnet ":" path) {:cid target-cid :bytes bs}))
+                  {:ok? true
+                   :target-cid target-cid
+                   :seq (long (or (:seq ptr) (:seq d) 1))
+                   :authority (or (:authority ptr) (:authority d))
+                   :sig (:sig ptr)
+                   :bytes bs}))))))
 
       (read-log-range [this stream-id from-seq to-seq]
         (let [idx-colon (str/index-of (str stream-id) ":")
@@ -164,3 +189,7 @@
                :to-seq (long to-seq)
                :complete-prefix? (<= (long from-seq) 1)
                :merkle-root (storage/compute-rfc6962-root cids)})))))))
+
+(def make-trace-storage
+  "Alias for `make-devnet-storage` matching the `BitechoTraceStorage` name in `HIVE-BIP-002` §1.3."
+  make-devnet-storage)

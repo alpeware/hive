@@ -55,36 +55,61 @@
   [x]
   (= x '_))
 
+(defn- validate-where-clause!
+  "Validates structured `:where` clauses (e.g. `not` / `not-join` arity and var-vector)
+   so malformed queries fail closed with an explicit error (Axiom L5)."
+  [c]
+  (when (seq? c)
+    (let [op (first c)]
+      (cond
+        (= op 'not)
+        (when (< (count c) 2)
+          (throw (ex-info "Invalid (not ...) clause: requires at least one body clause"
+                          {:error :invalid-not-clause :clause c})))
+
+        (= op 'not-join)
+        (let [jvars (second c)]
+          (when (or (< (count c) 3)
+                    (not (vector? jvars))
+                    (empty? jvars)
+                    (not (every? lvar? jvars)))
+            (throw (ex-info "Invalid (not-join [?v ...] clause+) syntax: requires non-empty logic-var vector and >= 1 body clause"
+                            {:error :invalid-not-join :clause c}))))))))
+
 (defn parse-query
   "Normalizes vector (`[:find ... :where ...]`) or map query specs into `{:find :in :where}`.
-   Fails closed on unknown top-level clause keywords (Axiom L4)."
+   Fails closed on unknown top-level clause keywords (Axiom L4) and malformed `not`/`not-join` (Axiom L5)."
   [qspec]
-  (if (map? qspec)
-    (do
-      (when-let [bad (first (remove #{:find :in :where} (keys qspec)))]
-        (throw (ex-info (str "Unknown query clause: " bad)
-                        {:error :invalid-query-clause :clause bad})))
-      qspec)
-    (loop [rem qspec
-           cur-k nil
-           acc {:find [] :in [] :where []}]
-      (if (empty? rem)
-        acc
-        (let [x (first rem)]
-          (cond
-            (contains? #{:find :in :where} x)
-            (recur (rest rem) x acc)
+  (let [parsed
+        (if (map? qspec)
+          (do
+            (when-let [bad (first (remove #{:find :in :where} (keys qspec)))]
+              (throw (ex-info (str "Unknown query clause: " bad)
+                              {:error :invalid-query-clause :clause bad})))
+            qspec)
+          (loop [rem qspec
+                 cur-k nil
+                 acc {:find [] :in [] :where []}]
+            (if (empty? rem)
+              acc
+              (let [x (first rem)]
+                (cond
+                  (contains? #{:find :in :where} x)
+                  (recur (rest rem) x acc)
 
-            (keyword? x)
-            (throw (ex-info (str "Unknown query clause: " x)
-                            {:error :invalid-query-clause :clause x}))
+                  (keyword? x)
+                  (throw (ex-info (str "Unknown query clause: " x)
+                                  {:error :invalid-query-clause :clause x}))
 
-            (nil? cur-k)
-            (throw (ex-info (str "Missing leading query clause keyword before: " x)
-                            {:error :invalid-query-clause :token x}))
+                  (nil? cur-k)
+                  (throw (ex-info (str "Missing leading query clause keyword before: " x)
+                                  {:error :invalid-query-clause :token x}))
 
-            :else
-            (recur (rest rem) cur-k (update acc cur-k conj x))))))))
+                  :else
+                  (recur (rest rem) cur-k (update acc cur-k conj x)))))))]
+    (doseq [c (:where parsed)]
+      (validate-where-clause! c))
+    parsed))
 
 (defn- check-budget!
   [budget-atom now-ms-fn t0-ms opts]

@@ -64,4 +64,50 @@
       (is (true? (:ok? ptr)))
       (is (= cid (:target-cid ptr)))
       (is (true? (:ok? rng)))
-      (is (= 1 (count (:entries rng)))))))
+      (is (= 1 (count (:entries rng))))))
+
+  (testing "Axiom L1/L2/L3/L4 regressions: nil target-cid fails closed, binary-safe curl --output + --max-time, missing :turn_seq rejected, make-trace-storage alias"
+    (is (= devnet/make-devnet-storage devnet/make-trace-storage)
+        "Axiom L4: make-trace-storage alias matches BIP §1.3 BitechoTraceStorage")
+    ;; L1: resolve-pointer with neither :target nor :cid MUST fail closed
+    (let [nil-target-exec (fn [_cmd] {:exit 0 :out (json/write-str {:ok true :pointer {}}) :err ""})
+          store-l1 (devnet/make-trace-storage {:state-dir "/tmp/mock" :exec-fn nil-target-exec :allow-https-fallback? false})
+          res-l1 (storage/resolve-pointer store-l1 "bitecho.org/dev" "traces/empty.jsonl")]
+      (is (false? (:ok? res-l1)))
+      (is (= :missing-pointer-target (:error res-l1))))
+    ;; L2: binary-safe HTTPS fallback using curl --max-time and --output <tmp> with non-UTF-8 bytes
+    (let [raw-bin (byte-array [(unchecked-byte 0xFF) (unchecked-byte 0xFE) (unchecked-byte 0x00) (unchecked-byte 0x80)])
+          bin-cid (devnet/sha256-bytes raw-bin)
+          seen-curl-cmd (atom nil)
+          bin-exec (fn [cmd]
+                     (if (= "curl" (first cmd))
+                       (let [out-idx (.indexOf ^java.util.List cmd "--output")
+                             out-path (nth cmd (inc out-idx))]
+                         (reset! seen-curl-cmd cmd)
+                         (java.nio.file.Files/write (.toPath (java.io.File. ^String out-path)) raw-bin
+                                                    (into-array java.nio.file.OpenOption []))
+                         {:exit 0 :out "" :err ""})
+                       {:exit 1 :out "" :err "ctl miss"}))
+          store-l2 (devnet/make-devnet-storage {:state-dir "/tmp/mock"
+                                                :exec-fn bin-exec
+                                                :allow-https-fallback? true
+                                                :fetch-timeout-sec 15})
+          res-l2 (storage/get-blob-by-cid store-l2 bin-cid)]
+      (is (true? (:ok? res-l2)))
+      (is (= bin-cid (:cid res-l2)))
+      (is (some #{"--max-time"} @seen-curl-cmd))
+      (is (some #{"15"} @seen-curl-cmd))
+      (is (some #{"--output"} @seen-curl-cmd)))
+    ;; L3: read-log-range rejects turns missing :turn_seq instead of synthesizing (inc idx)
+    (let [bad-jsonl "{\"episode_id\":\"ep-bad\",\"round\":1}\n"
+          bad-hex (apply str (map #(format "%02x" (bit-and (int %) 0xFF)) (.getBytes bad-jsonl "UTF-8")))
+          bad-cid (devnet/sha256-utf8 bad-jsonl)
+          bad-exec (fn [_cmd]
+                     {:exit 0
+                      :out (json/write-str {:ok true :cid bad-cid :hex bad-hex
+                                            :pointer {:target bad-cid :seq 1}})
+                      :err ""})
+          store-l3 (devnet/make-devnet-storage {:state-dir "/tmp/mock" :exec-fn bad-exec :allow-https-fallback? false})]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"missing required integer :turn_seq"
+                            (storage/read-log-range store-l3 "bitecho.org/dev:traces/bad.jsonl" 1 10))))))

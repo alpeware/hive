@@ -98,10 +98,15 @@
                    (mapv #(json/read-str % :key-fn keyword)))
         first-t (first lines)
         ep-id (str (or (:episode_id first-t) label))
-        entries (mapv (fn [t]
-                        {:seq (long (or (:turn_seq t) 0))
-                         :cid (str ep-id ":t" (long (or (:turn_seq t) 0)))})
-                      lines)
+        entries (vec (map-indexed (fn [idx t]
+                                    (let [raw-seq (:turn_seq t)]
+                                      (when-not (integer? raw-seq)
+                                        (throw (ex-info "Trace turn missing required integer :turn_seq"
+                                                        {:error :missing-turn-seq :episode-id ep-id :index idx})))
+                                      (let [s (long raw-seq)]
+                                        {:seq s
+                                         :cid (str ep-id ":t" s)})))
+                                  lines))
         computed-root (storage/compute-rfc6962-root (mapv :cid entries))
         store (storage/make-in-memory-storage
                {:pointers {["hive/scenarios" ep-id] {:target-cid computed-root

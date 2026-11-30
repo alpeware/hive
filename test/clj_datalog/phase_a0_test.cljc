@@ -7,6 +7,7 @@
   (:require [clj-datalog.btree :as btree]
             [clj-datalog.compare :as cmp]
             [clj-datalog.index :as idx]
+            [clj-datalog.storage :as storage]
             [clj-datalog.trace-loader :as loader]
             #?(:clj [clojure.edn :as edn])
             #?(:clj [clojure.java.io :as io])
@@ -201,3 +202,18 @@
       (is (= :projection-blob-rejected (:error r-utf8)))
       (is (= :projection-blob-rejected (:error r-deep)))
       (is (= :projection-blob-rejected (:error (first (:rejected r-blob))))))))
+
+(deftest sha256-known-answer-vectors-test
+  (testing "Axiom M1: FIPS 180-4 SHA-256 known-answer vectors verified on both JVM and pure-JS CLJS"
+    (is (= "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+           (storage/sha256-hex ""))
+        "SHA-256(\"\") MUST match FIPS 180-4 empty-string vector")
+    (is (= "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+           (storage/sha256-hex "abc"))
+        "SHA-256(\"abc\") MUST match FIPS 180-4 single-block vector")
+    (is (= "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+           (storage/sha256-hex "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+        "SHA-256(448-bit boundary) MUST match FIPS 180-4 multi-block vector")
+    (is (= (storage/sha256-hex (make-bytes [0x00 0x61 0x62 0x63]))
+           (storage/compute-rfc6962-root ["abc"]))
+        "RFC 6962 single-leaf root MUST equal SHA-256(0x00 || leaf-bytes)")))

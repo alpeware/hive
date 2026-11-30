@@ -119,6 +119,16 @@
                          (.charAt hex-chars (bit-and b 15)))))
            acc)))))
 
+(defn sha256-hex
+  "Cross-platform FIPS 180-4 SHA-256 returning lowercase 64-hex digest.
+   Accepts a UTF-8 string or raw byte array (`byte[]` on JVM, `js/Uint8Array` on CLJS)."
+  [input]
+  (let [bs (if (string? input)
+             #?(:clj (.getBytes ^String input java.nio.charset.StandardCharsets/UTF_8)
+                :cljs (.encode (js/TextEncoder.) input))
+             input)]
+    (bytes->hex (sha256-bytes bs))))
+
 (defn- concat-prefixed
   [prefix-byte & byte-chunks]
   #?(:clj
