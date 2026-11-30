@@ -238,4 +238,24 @@
                                (and stale-diags
                                     (>= (:generation state) 1)
                                     (contains? (:diagnostics state) :dropped)))))]
-      (is (:pass? res) (pr-str res)))))
+      (is (:pass? res) (pr-str res))))
+
+  (testing "Axiom M1/M3/L3/L4/L8 regressions: unverified shell basis fails closed, :max-index-bytes-est enforced, non-numeric sum/avg & unknown query clauses rejected"
+    (let [sh0 (sh/init-shell-state {:schema {:k {:db/cardinality :db.cardinality/many}}})
+          [sh1 _] (sh/transition sh0 {:event/type :range-loaded
+                                      :generation 1
+                                      :stream-id "s1"
+                                      :entries [{:e [:bitecho/cid "x"] :attrs {:k "not-a-num"} :tx [:stream 1 1 "s1"]}]})
+          unverified-agg (q/q (:db sh1) {:find '[(count ?e)] :where '[[?e :k ?v]]})
+          non-num-sum (q/q (:db sh1) {:find '[(sum ?v)] :where '[[?e :k ?v]]} {:allow-partial? true})
+          [sh-reset _] (sh/transition sh1 {:event/type :reset})
+          tiny-db (idx/init-db {:max-datoms 1000 :max-index-bytes-est 100})
+          cap-res (idx/assert-datom tiny-db [:bitecho/cid "e1"] :a "value" [:stream 1 1 "s1"])]
+      (is (false? (:ok? unverified-agg)))
+      (is (= :incomplete-log-for-closed-world-query (:error unverified-agg)))
+      (is (= :non-numeric-aggregate-value (:error non-num-sum)))
+      (is (= {:k {:db/cardinality :db.cardinality/many}} (:schema (:db sh-reset))))
+      (is (= :db-capacity-exceeded (:error cap-res)))
+      (is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs ExceptionInfo)
+                            #"Unknown query clause"
+                            (q/parse-query [:find '?e :wher ['?e :k '?v]]))))))

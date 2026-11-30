@@ -15,31 +15,72 @@
   (read-log-range [this stream-id from-seq to-seq]
     "Returns `{:ok? true :entries [...] :from-seq n0 :to-seq n1 :complete-prefix? bool :merkle-root hex-or-nil}` or `{:ok? false :error ...}`."))
 
-(defn- sha256-hex
-  "Cross-platform SHA-256 lowercase hex digest over a UTF-8 string."
-  [^String s]
+(defn- sha256-bytes
+  "Cross-platform SHA-256 returning raw 32-byte digest (`byte[]` on JVM, `Uint8Array` on CLJS)."
+  [bs]
   #?(:clj
-     (let [md (java.security.MessageDigest/getInstance "SHA-256")
-           bs (.digest md (.getBytes s java.nio.charset.StandardCharsets/UTF_8))
-           sb (StringBuilder. (* 2 (alength bs)))]
-       (dotimes [i (alength bs)]
-         (.append sb (format "%02x" (bit-and (int (aget bs i)) 0xFF))))
+     (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+       (.digest md ^bytes bs))
+     :cljs
+     (let [crypto (js/require "crypto")
+           buf (-> (.createHash crypto "sha256")
+                   (.update (js/Buffer.from bs))
+                   (.digest))]
+       (let [u8 (js/Uint8Array. (.-byteLength buf))]
+         (.set u8 buf)
+         u8))))
+
+(defn- bytes->hex
+  [bs]
+  #?(:clj
+     (let [^bytes arr bs
+           sb (StringBuilder. (* 2 (alength arr)))]
+       (dotimes [i (alength arr)]
+         (.append sb (format "%02x" (bit-and (int (aget arr i)) 0xFF))))
        (.toString sb))
      :cljs
-     (let [crypto (js/require "crypto")]
-       (-> (.createHash crypto "sha256")
-           (.update s "utf8")
-           (.digest "hex")
-           str/lower-case))))
+     (str/lower-case (.toString (js/Buffer.from bs) "hex"))))
+
+(defn- concat-prefixed
+  [prefix-byte & byte-chunks]
+  #?(:clj
+     (let [total (reduce + 1 (map #(alength ^bytes %) byte-chunks))
+           out (byte-array total)]
+       (aset-byte out 0 (unchecked-byte prefix-byte))
+       (loop [off 1
+              rem byte-chunks]
+         (when (seq rem)
+           (let [^bytes c (first rem)
+                 n (alength c)]
+             (System/arraycopy c 0 out off n)
+             (recur (+ off n) (rest rem)))))
+       out)
+     :cljs
+     (let [total (reduce + 1 (map #(.-byteLength %) byte-chunks))
+           out (js/Uint8Array. total)]
+       (aset out 0 prefix-byte)
+       (loop [off 1
+              rem byte-chunks]
+         (when (seq rem)
+           (let [c (first rem)
+                 n (.-byteLength c)]
+             (.set out c off)
+             (recur (+ off n) (rest rem)))))
+       out)))
+
+(defn- str->utf8
+  [^String s]
+  #?(:clj (.getBytes s java.nio.charset.StandardCharsets/UTF_8)
+     :cljs (.encode (js/TextEncoder.) s)))
 
 (defn compute-rfc6962-root
-  "Pure RFC 6962 binary Merkle tree root over an ordered sequence of leaf CID strings.
-   Empty leaf sequence returns the empty-tree SHA-256 digest."
+  "Pure byte-level RFC 6962 binary Merkle tree root over an ordered sequence of leaf CID strings.
+   Leaves hash `0x00 || UTF-8(cid)`; internal nodes hash `0x01 || left-32-bytes || right-32-bytes`."
   [leaf-cids]
   (if (empty? leaf-cids)
-    (sha256-hex "")
-    (let [hash-leaf (fn [cid] (sha256-hex (str "\u0000" cid)))
-          hash-node (fn [l r] (sha256-hex (str "\u0001" l r)))
+    (bytes->hex (sha256-bytes (str->utf8 "")))
+    (let [hash-leaf (fn [cid] (sha256-bytes (concat-prefixed 0x00 (str->utf8 (str cid)))))
+          hash-node (fn [l r] (sha256-bytes (concat-prefixed 0x01 l r)))
           largest-pow2-less-than (fn [n]
                                    (loop [p 1]
                                      (if (< (* 2 p) n)
@@ -52,7 +93,7 @@
                     (let [k (largest-pow2-less-than n)]
                       (hash-node (mth (subvec leaves 0 k))
                                  (mth (subvec leaves k n)))))))]
-        (mth (vec leaf-cids))))))
+        (bytes->hex (mth (vec leaf-cids)))))))
 
 (defn make-in-memory-storage
   "Constructs a deterministic `ILogStorage` adapter backed by plain maps for tests."

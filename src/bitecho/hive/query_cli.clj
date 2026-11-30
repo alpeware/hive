@@ -74,7 +74,9 @@
     (vec (distinct (concat trace-files dir-files)))))
 
 (defn load-trace-files-into-db
-  "Loads Trace v2 JSONL files into a fresh `clj-datalog` DB with verified stream metadata."
+  "Loads Trace v2 JSONL files into a fresh `clj-datalog` DB, verifying genesis
+   contiguity (`turn_seq` 1..N with zero gaps) and RFC 6962 Merkle root via
+   `clj-datalog.storage/verify-stream-basis` (Axiom M1)."
   [paths]
   (reduce (fn [db path]
             (let [lines (->> (str/split-lines (slurp path))
@@ -82,15 +84,27 @@
                              (mapv #(json/read-str % :key-fn keyword)))
                   first-t (first lines)
                   ep-id (str (or (:episode_id first-t) (.getName (io/file path))))
-                  mroot (or (:merkle_root first-t)
-                            (storage/compute-rfc6962-root (mapv #(str ep-id ":" (:turn_seq %)) lines)))
+                  entries (mapv (fn [t]
+                                  {:seq (long (or (:turn_seq t) 0))
+                                   :cid (str ep-id ":t" (long (or (:turn_seq t) 0)))})
+                                lines)
+                  computed-root (storage/compute-rfc6962-root (mapv :cid entries))
+                  store (storage/make-in-memory-storage
+                         {:pointers {["hive/scenarios" ep-id] {:target-cid computed-root
+                                                               :seq (count entries)
+                                                               :authority "local-trace"
+                                                               :sig "local"}}
+                          :streams {ep-id entries}})
+                  basis (storage/verify-stream-basis store "hive/scenarios" ep-id ep-id
+                                                     1 (max 1 (count entries)))
+                  mroot (or (:merkle_root first-t) (:merkle-root basis))
                   res (loader/load-trace-records db ep-id mroot lines)]
               (assoc-in (:db res) [:streams ep-id]
-                        {:seq-range [1 (count lines)]
+                        {:seq-range (or (:seq-range basis) [0 0])
                          :head-cid mroot
-                         :genesis-contiguous? true
+                         :genesis-contiguous? (boolean (and (:ok? basis) (:genesis-contiguous? basis)))
                          :merkle-root mroot
-                         :missing-cids []})))
+                         :missing-cids (or (:missing-cids basis) [])})))
           (idx/init-db {})
           paths))
 

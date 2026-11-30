@@ -56,18 +56,34 @@
   (= x '_))
 
 (defn parse-query
-  "Normalizes vector (`[:find ... :where ...]`) or map query specs into `{:find :in :where}`."
+  "Normalizes vector (`[:find ... :where ...]`) or map query specs into `{:find :in :where}`.
+   Fails closed on unknown top-level clause keywords (Axiom L4)."
   [qspec]
   (if (map? qspec)
-    qspec
+    (do
+      (when-let [bad (first (remove #{:find :in :where} (keys qspec)))]
+        (throw (ex-info (str "Unknown query clause: " bad)
+                        {:error :invalid-query-clause :clause bad})))
+      qspec)
     (loop [rem qspec
            cur-k nil
            acc {:find [] :in [] :where []}]
       (if (empty? rem)
         acc
         (let [x (first rem)]
-          (if (contains? #{:find :in :where} x)
+          (cond
+            (contains? #{:find :in :where} x)
             (recur (rest rem) x acc)
+
+            (keyword? x)
+            (throw (ex-info (str "Unknown query clause: " x)
+                            {:error :invalid-query-clause :clause x}))
+
+            (nil? cur-k)
+            (throw (ex-info (str "Missing leading query clause keyword before: " x)
+                            {:error :invalid-query-clause :token x}))
+
+            :else
             (recur (rest rem) cur-k (update acc cur-k conj x))))))))
 
 (defn- check-budget!
@@ -251,13 +267,14 @@
 (defn- compute-basis
   [db budget-atom elapsed-ms]
   (let [streams (:streams db)
-        all-complete? (if (empty? streams)
-                        true
-                        (every? (fn [[_ s]]
-                                  (and (true? (:genesis-contiguous? s))
-                                       (empty? (:missing-cids s))
-                                       (some? (:merkle-root s))))
-                                streams))
+        all-complete? (cond
+                        (and (empty? streams) (pos? (idx/datom-count db))) false
+                        (empty? streams) true
+                        :else (every? (fn [[_ s]]
+                                        (and (true? (:genesis-contiguous? s))
+                                             (empty? (:missing-cids s))
+                                             (some? (:merkle-root s))))
+                                      streams))
         missing (vec (mapcat :missing-cids (vals streams)))]
     {:streams streams
      :complete-history? all-complete?
@@ -272,8 +289,16 @@
     count (count vals-seq)
     min (when (seq vals-seq) (first (sort cmp/compare-values vals-seq)))
     max (when (seq vals-seq) (last (sort cmp/compare-values vals-seq)))
-    sum (reduce + 0 vals-seq)
-    avg (when (seq vals-seq) (/ (double (reduce + 0 vals-seq)) (double (count vals-seq))))))
+    sum (do
+          (when-not (every? number? vals-seq)
+            (throw (ex-info "Non-numeric value in sum aggregate"
+                            {:error :non-numeric-aggregate-value :aggregate :sum})))
+          (reduce + 0 vals-seq))
+    avg (when (seq vals-seq)
+          (when-not (every? number? vals-seq)
+            (throw (ex-info "Non-numeric value in avg aggregate"
+                            {:error :non-numeric-aggregate-value :aggregate :avg})))
+          (/ (double (reduce + 0 vals-seq)) (double (count vals-seq))))))
 
 (defn- project-find
   [find-spec rel]

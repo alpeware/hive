@@ -50,21 +50,39 @@
           [(-> state
                (assoc :phase :idle
                       :generation next-gen
-                      :db (idx/init-db {:max-datoms (:max-datoms (:db state))
+                      :db (idx/init-db {:schema (:schema (:db state))
+                                        :max-datoms (:max-datoms (:db state))
                                         :max-index-bytes-est (:max-index-bytes-est (:db state))})
                       :mounted-streams #{}
                       :last-error nil))
            [[:emit {:event :datalog-reset :generation next-gen}]]])
 
         :range-loaded
-        (let [db' (reduce (fn [d {:keys [e attrs tx]}]
-                            (:db (idx/transact-map d e attrs tx)))
-                          (:db state)
-                          (:entries event))]
-          [(assoc state :phase :ready :db db' :last-error nil)
-           [[:emit {:event :datalog-ready
-                    :stream-id (:stream-id event)
-                    :datom-count (idx/datom-count db')}]]])
+        (let [sid (:stream-id event)
+              {:keys [db rejected]}
+              (reduce (fn [{:keys [db rejected]} {:keys [e attrs tx]}]
+                        (let [r (idx/transact-map db e attrs tx)]
+                          {:db (:db r)
+                           :rejected (into rejected (:rejected r))}))
+                      {:db (:db state) :rejected []}
+                      (:entries event))
+              basis-meta (if-let [b (:verified-basis event)]
+                           (select-keys b [:seq-range :head-cid :genesis-contiguous? :merkle-root :missing-cids])
+                           {:seq-range [0 0]
+                            :head-cid nil
+                            :genesis-contiguous? false
+                            :merkle-root nil
+                            :missing-cids []})
+              db' (assoc-in db [:streams sid] basis-meta)
+              st1 (assoc state :phase :ready :db db' :last-error nil)
+              [st2 diag-effs] (if (seq rejected)
+                                (record-diagnose st1 :projection-rejected {:stream-id sid :count (count rejected)})
+                                [st1 []])]
+          [st2 (into [[:emit {:event :datalog-ready
+                              :stream-id sid
+                              :datom-count (idx/datom-count db')
+                              :genesis-contiguous? (boolean (:genesis-contiguous? basis-meta))}]]
+                     diag-effs)])
 
         :adapter-error
         (let [err (:error event)

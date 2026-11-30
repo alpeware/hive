@@ -172,6 +172,11 @@
       :error :db-capacity-exceeded
       :db (update-in db [:diagnostics :db-capacity-exceeded] (fnil inc 0))}
 
+     (>= (:index-bytes-est (db-memory-attribution db)) (:max-index-bytes-est db))
+     {:ok? false
+      :error :db-capacity-exceeded
+      :db (update-in db [:diagnostics :db-capacity-exceeded] (fnil inc 0))}
+
      :else
      (let [sv (sanitize-value v)]
        (if-not (:ok? sv)
