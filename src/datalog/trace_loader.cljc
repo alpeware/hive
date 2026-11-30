@@ -1,10 +1,10 @@
-(ns clj-datalog.trace-loader
+(ns datalog.trace-loader
   "Pure Sans-IO `.cljc` Two-Entity Hive Trace v2 Projector (`HIVE-BIP-002` §4).
 
    Projects each Hive Trace v2 episode into two explicit, joinable entity types:
    1. `:trace/episode` (`e = [:bitecho/cid <header-cid>]`)
    2. `:trace/turn` (`e = [:bitecho/cid <turn-id>]`) linked via `:trace/episode-ref`."
-  (:require [clj-datalog.index :as idx]))
+  (:require [datalog.index :as idx]))
 
 (defn- kw-or-nil
   [x]

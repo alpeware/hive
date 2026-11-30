@@ -1,13 +1,13 @@
 (ns bitecho.hive.devnet-storage
   "Boundary I/O Adapter (`BitechoDevnetStorage`, implementing the `BitechoTraceStorage`
-   adapter specified in `HIVE-BIP-002` §1.3) implementing `clj-datalog.storage/ILogStorage`
+   adapter specified in `HIVE-BIP-002` §1.3) implementing `datalog.storage/ILogStorage`
    against a live Bitecho devnet light-node daemon (`ctl artifact-get`) with optional
    binary-safe SHA-256-verified HTTPS fallback (`https://ns1.bitecho.org/artifact/v1/blob/<cid>`)."
-  (:require [clj-datalog.storage :as storage]
-            [clojure.data.json :as json]
+  (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [datalog.storage :as storage])
   (:import (java.io File)
            (java.nio.charset StandardCharsets)
            (java.nio.file Files)

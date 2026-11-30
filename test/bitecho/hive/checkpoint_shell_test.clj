@@ -5,10 +5,10 @@
    - Signed Pointer verification AND pointer `:target` == `expected-cid` binding (closes B1 L3)
    - Key/nonce length validation & classified AEAD error diagnostics (closes B1 L4)."
   (:require [bitecho.hive.checkpoint-shell :as cpsh]
-            [clj-datalog.btree :as btree]
-            [clj-datalog.compare :as cmp]
-            [clj-datalog.index :as idx]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]]
+            [datalog.btree :as btree]
+            [datalog.compare :as cmp]
+            [datalog.index :as idx]))
 
 (defn- test-key-bytes
   ^bytes []

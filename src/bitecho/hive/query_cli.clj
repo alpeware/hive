@@ -4,14 +4,14 @@
    query with pure injected `:now-ms-fn` and hard budgets, and prints EDN results + `:basis`."
   (:gen-class)
   (:require [bitecho.hive.devnet-storage :as devnet]
-            [clj-datalog.index :as idx]
-            [clj-datalog.query :as q]
-            [clj-datalog.storage :as storage]
-            [clj-datalog.trace-loader :as loader]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [datalog.index :as idx]
+            [datalog.query :as q]
+            [datalog.storage :as storage]
+            [datalog.trace-loader :as loader])
   (:import (java.nio.charset StandardCharsets)))
 
 (def cli-flag-inventory
@@ -128,7 +128,7 @@
 (defn load-trace-files-into-db
   "Loads Trace v2 JSONL files into a fresh `clj-datalog` DB, verifying genesis
    contiguity (`turn_seq` 1..N with zero gaps) and RFC 6962 Merkle root via
-   `clj-datalog.storage/verify-stream-basis` (Axiom M1)."
+   `datalog.storage/verify-stream-basis` (Axiom M1)."
   [paths]
   (reduce (fn [db path]
             (load-jsonl-text-into-db db (.getName (io/file path)) (slurp path)))

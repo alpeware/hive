@@ -7,7 +7,7 @@
    - Rolodex strictly preserves BIP-016 grow-only revocation semantics: once
      `:rolodex/revoked? true` is asserted for a peer, NO subsequent LWW write can
      un-revoke it (attempts emit a counted `:diagnose` and are rejected)."
-  (:require [clj-datalog.index :as idx]))
+  (:require [datalog.index :as idx]))
 
 (def memento-rolodex-schema
   "Recommended `clj-datalog` schema for Memento & Rolodex multi-valued attributes."

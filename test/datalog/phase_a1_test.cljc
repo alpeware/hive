@@ -1,21 +1,21 @@
-(ns clj-datalog.phase-a1-test
+(ns datalog.phase-a1-test
   "Strict-TDD cross-platform (.cljc) tests for HIVE-BIP-002 Phase A1:
    1. 3-method `ILogStorage` protocol + `InMemoryLogStorage` + core-verified genesis-contiguous RFC 6962 `:basis`
-   2. Query engine (`clj-datalog.query`): `:find` (rel/scalar/coll), `:in`, hash joins, closed predicates,
+   2. Query engine (`datalog.query`): `:find` (rel/scalar/coll), `:in`, hash joins, closed predicates,
       aggregates (`count`/`min`/`max`/`avg`/`sum`), stratified `not`/`not-join`, `pull`, single-stream `as-of`/`since`
    3. Hard pure Sans-IO budgets (`:max-steps`, `:max-datoms-scanned`, `:max-intermediate-tuples`, `:max-result-rows`,
       shell-injected `:now-ms` `:timeout-ms` with `:elapsed-ms` derived from `:now-ms` deltas)
    4. Fail-closed partial-log closed-world guard (`not`, `count`, `sum`, `avg`, `min`, `max`)
    5. Generative `test.check` join oracle equivalence + model-based `:shell/datalog` stale-gen & fault-injection sequences."
-  (:require [clj-datalog.index :as idx]
-            [clj-datalog.query :as q]
-            [clj-datalog.shell :as sh]
-            [clj-datalog.storage :as storage]
-            [clj-datalog.trace-loader :as loader]
-            [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            [datalog.index :as idx]
+            [datalog.query :as q]
+            [datalog.shell :as sh]
+            [datalog.storage :as storage]
+            [datalog.trace-loader :as loader]))
 
 (defn- build-sample-trace-db
   []

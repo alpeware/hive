@@ -1,14 +1,14 @@
 (ns bitecho.hive.checkpoint-shell
   "Boundary I/O & Crypto Shell for `HIVE-BIP-002-B` Phase B1 E2EE Checkpoints (v2 `clj-fressian`):
-   - Delegates canonical binary serialization + pure `.cljc` LZ4 compression to `clj-datalog.checkpoint`
+   - Delegates canonical binary serialization + pure `.cljc` LZ4 compression to `datalog.checkpoint`
      (`alpeware/clj-fressian`), eliminating JVM-only pinned gzip
    - AES-256-GCM AEAD encryption binding canonical Fressian AAD (`cp/encode-aad-bytes`)
    - Signed Pointer verification AND `(= (:target pointer) expected-cid)` binding before decrypt (closes B1 L3)
    - Strict key/nonce length validation & classified AEAD error diagnostics (closes B1 L4)
    - Post-decrypt `expected-aad-map` cross-check inside `cp/restore-checkpoint`."
   (:require [bitecho.hive.devnet-storage :as devnet]
-            [clj-datalog.checkpoint :as cp]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [datalog.checkpoint :as cp])
   (:import (java.security SecureRandom)
            (javax.crypto AEADBadTagException Cipher)
            (javax.crypto.spec GCMParameterSpec SecretKeySpec)))
@@ -37,7 +37,7 @@
   (and (bytes? bs) (= (alength ^bytes bs) (long expected-len))))
 
 (defn seal-checkpoint
-  "Encodes `db` via pure `clj-datalog.checkpoint/encode-checkpoint` (v2 canonical Fressian + LZ4)
+  "Encodes `db` via pure `datalog.checkpoint/encode-checkpoint` (v2 canonical Fressian + LZ4)
    and encrypts with AES-256-GCM binding `cp/encode-aad-bytes`.
    Validates 32-byte key & 12-byte nonce loudly (closes B1 L4)."
   [db {:keys [key-bytes nonce-bytes codec] :or {codec :fressian+lz4}}]
@@ -87,7 +87,7 @@
   "Verifies signed Pointer + `(= (:target pointer) expected-cid)` (closes B1 L3) ->
    verifies `SHA-256(ciphertext) == expected-cid` -> validates key/nonce lengths (closes B1 L4) ->
    decrypts AES-256-GCM with canonical Fressian AAD -> restores & cross-checks AAD via pure
-   `clj-datalog.checkpoint/restore-checkpoint`. Fails closed with counted `:diagnose`."
+   `datalog.checkpoint/restore-checkpoint`. Fails closed with counted `:diagnose`."
   [{:keys [ciphertext-bytes expected-cid nonce-bytes aad-map plaintext-sha256
            codec key-bytes expected-schema db-opts pointer verify-pointer-fn
            max-decompressed-bytes]

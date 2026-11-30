@@ -3,10 +3,10 @@
    for `bitecho.hive.query-cli` (`clojure -M:query`)."
   (:require [bitecho.hive.devnet-storage :as devnet]
             [bitecho.hive.query-cli :as qcli]
-            [clj-datalog.storage :as storage]
             [clojure.data.json :as json]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]]
+            [datalog.storage :as storage]))
 
 (deftest query-cli-flag-inventory-test
   (testing "Rule 6: every flag in query-cli/cli-flag-inventory is documented in help-text and parsed"

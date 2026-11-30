@@ -5,9 +5,9 @@
    - Enforces non-overridable `:advisory-only? true` invariant
    - Single-authority generation-tagged lifecycle reducer enforcing concurrency cap = 1
      with counted `:diagnose` effects on busy rejections, invalid inputs, and stale callbacks
-   - Builds deterministic canonical receipts (via `alpeware/clj-fressian` + `clj-datalog.storage/sha256-hex`)."
-  (:require [clj-datalog.storage :as storage]
-            [clojure.string :as str]
+   - Builds deterministic canonical receipts (via `alpeware/clj-fressian` + `datalog.storage/sha256-hex`)."
+  (:require [clojure.string :as str]
+            [datalog.storage :as storage]
             [fressian.core :as fressian]))
 
 (def ^:const CAPABILITY-ID

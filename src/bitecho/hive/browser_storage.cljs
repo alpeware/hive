@@ -1,17 +1,17 @@
 (ns bitecho.hive.browser-storage
   "Browser & Light-Node CLJS Boundary Adapters (`HIVE-BIP-002-B` §2.4):
    - Zero Node-only APIs (`js/require`, `js/Buffer` strictly absent — Browser & Node safe!)
-   - Pure FIPS 180-4 SHA-256 verification via `clj-datalog.storage/sha256-hex`
+   - Pure FIPS 180-4 SHA-256 verification via `datalog.storage/sha256-hex`
    - Single-authority generation-tagged `:shell/datalog` mount ignoring stale async
      callbacks (`gen < current`) with counted `:diagnose` events (AGENTS.md Rules 4 & 5)."
-  (:require [clj-datalog.shell :as dshell]
-            [clj-datalog.storage :as storage]
-            [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [datalog.shell :as dshell]
+            [datalog.storage :as storage]))
 
 (defn make-browser-indexeddb-storage
   "Constructs a Browser-safe `ILogStorage` adapter backed by an in-memory/IndexedDB
    cache atom and an injected `fetch-blob-fn` / `resolve-pointer-fn` / `read-range-fn`.
-   Every blob is SHA-256 verified via pure-JS `clj-datalog.storage/sha256-hex`."
+   Every blob is SHA-256 verified via pure-JS `datalog.storage/sha256-hex`."
   [{:keys [cache-atom fetch-blob-fn resolve-pointer-fn read-range-fn]}]
   (let [cache (or cache-atom (atom {:blobs {} :pointers {} :streams {}}))]
     (reify storage/ILogStorage

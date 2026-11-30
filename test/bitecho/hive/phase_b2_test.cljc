@@ -6,13 +6,13 @@
    4. CLJS Browser IndexedDB `ILogStorage` adapter (SHA-256 verified, zero Node APIs) + stale-gen shell."
   (:require #?(:cljs [bitecho.hive.browser-storage :as bstore])
             [bitecho.hive.memento-rolodex :as mr]
-            [clj-datalog.index :as idx]
-            [clj-datalog.query :as q]
-            #?(:cljs [clj-datalog.storage :as storage])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            [datalog.index :as idx]
+            [datalog.query :as q]
+            #?(:cljs [datalog.storage :as storage])))
 
 (deftest memento-multi-hop-recall-and-pull-test
   (testing "HIVE-BIP-002-B §2.4: Memento shell-decrypted entries support multi-hop B0 recall + pull"

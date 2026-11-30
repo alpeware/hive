@@ -8,12 +8,12 @@
   (:require [bitecho.hive.devnet-storage :as devnet]
             [bitecho.hive.preflight-capability :as cap]
             [bitecho.hive.preflight-worker :as worker]
-            [clj-datalog.storage :as storage]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
-            [clojure.test.check.properties :as prop]))
+            [clojure.test.check.properties :as prop]
+            [datalog.storage :as storage]))
 
 (def ^:private sample-cid
   "9cd8501260383b3e2bd1c03a98ddfc2b4c6899aa0c1e6968b6473602d2a43ab0")
@@ -177,4 +177,45 @@
           (try (.release held-lock) (catch Exception _ nil))
           (try (.close ch) (catch Exception _ nil))
           (try (.close raf) (catch Exception _ nil))
-          (.delete lock-f))))))
+          (.delete lock-f))))
+
+    (testing "Axiom L10: free lock acquires cleanly and sequential invocation re-acquires after release"
+      (let [lock-f (java.io.File/createTempFile "hive-preflight-seq-lock-" ".lock")
+            prop-bytes (.getBytes "# Sequential Lock Test" "UTF-8")
+            prop-cid (devnet/sha256-bytes prop-bytes)
+            mock-store (reify storage/ILogStorage
+                         (get-blob-by-cid [_ _] {:ok? true :cid prop-cid :bytes prop-bytes})
+                         (resolve-pointer [_ _ _] {:ok? false :error :unused})
+                         (read-log-range [_ _ _ _] {:ok? false :error :unused}))
+            run-once (fn [run-id]
+                       (worker/execute-preflight-capability!
+                        {:request {:proposal-cid prop-cid :run-id run-id}
+                         :storage-adapter mock-store
+                         :lock-path (.getAbsolutePath lock-f)
+                         :runner-fn (fn [_] {:status :fixed-point-2 :rounds-executed 1 :total-turns 5
+                                             :merkle-root sample-cid :trace-path "/tmp/t" :summary-path "/tmp/s"})
+                         :publish-fn (fn [_ _ _] {:ok? true :cid sample-cid})}))]
+        (try
+          (let [r1 (run-once "seq-lock-1")
+                r2 (run-once "seq-lock-2")]
+            (is (true? (:ok? r1)))
+            (is (true? (:ok? r2))))
+          (finally
+            (.delete lock-f)))))
+
+    (testing "Rule 5: publish failure preserves underlying artifact-put detail in receipt"
+      (let [prop-bytes (.getBytes "# Publish Fail Test" "UTF-8")
+            prop-cid (devnet/sha256-bytes prop-bytes)
+            mock-store (reify storage/ILogStorage
+                         (get-blob-by-cid [_ _] {:ok? true :cid prop-cid :bytes prop-bytes})
+                         (resolve-pointer [_ _ _] {:ok? false :error :unused})
+                         (read-log-range [_ _ _ _] {:ok? false :error :unused}))
+            res (worker/execute-preflight-capability!
+                 {:request {:proposal-cid prop-cid :run-id "pub-fail-1"}
+                  :storage-adapter mock-store
+                  :runner-fn (fn [_] {:status :fixed-point-2 :rounds-executed 1 :total-turns 5
+                                      :merkle-root sample-cid :trace-path "/tmp/t" :summary-path "/tmp/s"})
+                  :publish-fn (fn [_ _ _] {:ok? false :error :artifact-put-failed :detail {:status 403}})})]
+        (is (false? (:ok? res)))
+        (is (= :artifact-publish-failed (:error res)))
+        (is (= 403 (get-in res [:publish-detail :trace :detail :status])))))))

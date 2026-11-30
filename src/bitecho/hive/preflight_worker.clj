@@ -8,11 +8,11 @@
   (:require [bitecho.hive.devnet-storage :as devnet]
             [bitecho.hive.preflight-capability :as cap]
             [bitecho.hive.twin-runner :as tr]
-            [clj-datalog.storage :as storage]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [datalog.storage :as storage])
   (:import (java.io RandomAccessFile)
            (java.nio.charset StandardCharsets)))
 
@@ -95,25 +95,28 @@
 
 (defn- try-acquire-process-lock!
   "Attempts a non-blocking OS file lock (`FileChannel/tryLock`) on `lock-path` to enforce
-   concurrency cap = 1 across separate CLI invocations (Axiom M1).
-   Returns `{:ok? true :release! fn}` or `{:ok? false :error :worker-busy}`."
+   concurrency cap = 1 across separate CLI invocations (Axiom M1 + L9 guarded open).
+   Returns `{:ok? true :release! fn}` or `{:ok? false :error :worker-busy|:lock-open-failed}`."
   [lock-path]
-  (let [f (io/file lock-path)]
-    (when-let [parent (.getParentFile f)]
-      (.mkdirs parent))
-    (let [raf (RandomAccessFile. f "rw")
-          ch (.getChannel raf)
-          lock (try (.tryLock ch) (catch Exception _ nil))]
-      (if lock
-        {:ok? true
-         :release! (fn []
-                     (try (.release lock) (catch Exception _ nil))
-                     (try (.close ch) (catch Exception _ nil))
-                     (try (.close raf) (catch Exception _ nil)))}
-        (do
-          (try (.close ch) (catch Exception _ nil))
-          (try (.close raf) (catch Exception _ nil))
-          {:ok? false :error :worker-busy})))))
+  (try
+    (let [f (io/file lock-path)]
+      (when-let [parent (.getParentFile f)]
+        (.mkdirs parent))
+      (let [raf (RandomAccessFile. f "rw")
+            ch (.getChannel raf)
+            lock (try (.tryLock ch) (catch Exception _ nil))]
+        (if lock
+          {:ok? true
+           :release! (fn []
+                       (try (.release lock) (catch Exception _ nil))
+                       (try (.close ch) (catch Exception _ nil))
+                       (try (.close raf) (catch Exception _ nil)))}
+          (do
+            (try (.close ch) (catch Exception _ nil))
+            (try (.close raf) (catch Exception _ nil))
+            {:ok? false :error :worker-busy}))))
+    (catch Exception e
+      {:ok? false :error :lock-open-failed :message (.getMessage e)})))
 
 (defn execute-preflight-capability!
   "Executes a single validated `hive.twin-preflight.v1` request through the single-authority
@@ -148,7 +151,7 @@
                         (some (fn [[etype payload]] (when (= :emit etype) payload)) @effs-box)))
             lock-res (when lock-path (try-acquire-process-lock! lock-path))]
         (if (and lock-path (not (:ok? lock-res)))
-          (finish! {:event/type :preflight-failed :generation gen :error :worker-busy})
+          (finish! {:event/type :preflight-failed :generation gen :error (or (:error lock-res) :worker-busy)})
           (try
             (let [blob (storage/get-blob-by-cid store (:proposal-cid norm-req))]
               (if-not (:ok? blob)
@@ -181,9 +184,10 @@
                                        :merkle-root (:merkle-root run-res)
                                        :trace-cid (:cid pub-trace)
                                        :summary-cid (:cid pub-sum)}})
-                    (finish! {:event/type :preflight-failed
-                              :generation gen
-                              :error :artifact-publish-failed})))))
+                    (let [fail-rec (finish! {:event/type :preflight-failed
+                                             :generation gen
+                                             :error :artifact-publish-failed})]
+                      (assoc fail-rec :publish-detail {:trace pub-trace :summary pub-sum}))))))
             (catch Exception e
               (finish! {:event/type :preflight-failed :generation gen :error (or (:error (ex-data e)) (.getMessage e))}))
             (finally
