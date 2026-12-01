@@ -36,13 +36,15 @@
   [:conservative-custody
    :balanced-growth
    :high-velocity-outreach
-   :inc-heavy-fx-liquidity])
+   :inc-heavy-fx-liquidity
+   :viral-ready-tiered])
 
 (def ^:private profile-params
-  {:conservative-custody  {:outreach-bps 100 :faucet-bps 100 :fx-bps 150 :outreach-share 0.35 :inc-share 0.45}
-   :balanced-growth       {:outreach-bps 250 :faucet-bps 200 :fx-bps 300 :outreach-share 0.50 :inc-share 0.50}
+  {:conservative-custody   {:outreach-bps 100 :faucet-bps 100 :fx-bps 150 :outreach-share 0.35 :inc-share 0.45}
+   :balanced-growth        {:outreach-bps 250 :faucet-bps 200 :fx-bps 300 :outreach-share 0.50 :inc-share 0.50}
    :high-velocity-outreach {:outreach-bps 450 :faucet-bps 350 :fx-bps 300 :outreach-share 0.65 :inc-share 0.45}
-   :inc-heavy-fx-liquidity {:outreach-bps 200 :faucet-bps 200 :fx-bps 500 :outreach-share 0.40 :inc-share 0.65}})
+   :inc-heavy-fx-liquidity {:outreach-bps 200 :faucet-bps 200 :fx-bps 500 :outreach-share 0.40 :inc-share 0.65}
+   :viral-ready-tiered     {:outreach-bps 250 :faucet-bps 400 :fx-bps 400 :outreach-share 0.40 :inc-share 0.55}})
 
 (def ^:private topology-circles
   {:flat-3-circle
@@ -267,14 +269,16 @@
    3. `INC-002` FX Bridge liquidity settlements from BitEcho Inc operating vault,
    4. Exact 7-bucket `vault/verify-7-bucket-conservation` checked on EVERY epoch."
   [{:keys [seed topology allocation-profile epochs moltbook-cohort-size
-           faucet-agents-per-epoch fx-bridge-volume-per-epoch]
+           faucet-agents-per-epoch fx-bridge-volume-per-epoch lead-draw-per-epoch demand-regime]
     :or {seed 20261201
          topology :nested-4-circle
          allocation-profile :balanced-growth
          epochs 24
          moltbook-cohort-size 12
          faucet-agents-per-epoch 4
-         fx-bridge-volume-per-epoch 500000}}]
+         fx-bridge-volume-per-epoch 500000
+         lead-draw-per-epoch 2000000
+         demand-regime :steady-state}}]
   (let [init (init-ws3-network {:seed seed
                                 :topology topology
                                 :allocation-profile allocation-profile})]
@@ -303,12 +307,16 @@
              :faucet-settled 0
              :faucet-demand 0
              :fx-settled 0
-             :fx-demand 0}
+             :fx-demand 0
+             :vault-cap-throttles 0}
             final
             (reduce
              (fn [acc ep]
-               (let [;; 1. Fund Lead Outreach Agent via real `vault/spend-via-vault-dac`
-                     lead-draw 2000000
+               (let [viral-peak? (and (= demand-regime :viral-wave) (<= 6 ep 18))
+                     ;; 1. Fund Lead Outreach Agent via real `vault/spend-via-vault-dac`
+                     lead-draw (if viral-peak? 30000000 (long lead-draw-per-epoch))
+                     ep-faucet-users (if viral-peak? 95 (long faucet-agents-per-epoch))
+                     ep-fx-vol (if viral-peak? 75000000 (long fx-bridge-volume-per-epoch))
                      r-lead (exec-vault-dac-spend (:vst acc)
                                                   {:net-uri network-uri
                                                    :gen-cid network-genesis-cid
@@ -380,7 +388,7 @@
                      sdac5 (:state d-rev)
                      ;; 3. INC-001 Faucet drips from Ecosystem/Faucet vault (1,000,000 ECH Option A per user)
                      ;;    + Real BIP-031 `:allowed-ops` check (`default-faucet-allowed-ops` blocks `:transfer`, permits `:gossip-broadcast`)
-                     faucet-amt (* (long faucet-agents-per-epoch) 1000000)
+                     faucet-amt (* ep-faucet-users 1000000)
                      r-faucet (exec-vault-dac-spend vst1
                                                     {:net-uri network-uri
                                                      :gen-cid network-genesis-cid
@@ -434,7 +442,7 @@
                                                  :vault-id (:fx vault-ids)
                                                  :holder fx-steward
                                                  :receiver fx-pool-pk
-                                                 :amount (long fx-bridge-volume-per-epoch)
+                                                 :amount ep-fx-vol
                                                  :epoch ep})
                      vst3 (if (:ok? r-fx) (:state r-fx) vst2)
                      ;; 5. Verify 7-bucket conservation at end of EVERY epoch
@@ -453,10 +461,13 @@
                                                                  (= :spend-dac-op-not-permitted (:error f-xfer-res)))
                                                           1 0))
                      (update :faucet-protocol-ops-allowed + (if (:ok? f-proto-res) 1 0))
-                     (update :faucet-settled + (if (:ok? r-faucet) faucet-agents-per-epoch 0))
-                     (update :faucet-demand + faucet-agents-per-epoch)
+                     (update :faucet-settled + (if (:ok? r-faucet) ep-faucet-users 0))
+                     (update :faucet-demand + ep-faucet-users)
                      (update :fx-settled + (if (:ok? r-fx) 1 0))
-                     (update :fx-demand inc))))
+                     (update :fx-demand inc)
+                     (update :vault-cap-throttles + (+ (if (:ok? r-lead) 0 1)
+                                                       (if (:ok? r-faucet) 0 1)
+                                                       (if (:ok? r-fx) 0 1))))))
              init-loop
              (range 1 (inc epochs)))
             final-balances (into (sorted-map)
@@ -494,31 +505,49 @@
          :faucet-transfer-blocked (:faucet-transfer-blocked final)
          :faucet-protocol-ops-allowed (:faucet-protocol-ops-allowed final)
          :faucet-drips-settled (:faucet-settled final)
+         :faucet-fill-rate faucet-fill
          :fx-bridge-settlements (:fx-settled final)
+         :fx-fill-rate fx-fill
+         :vault-cap-throttles (:vault-cap-throttles final)
          :final-vault-balances final-balances
          :composite-score composite
          :protocol-defects (:defects final)}))))
 
 (defn run-ws3-allocation-sweep
   "Sweeps all `candidate-topologies` x `candidate-allocation-profiles` deterministically
-   and returns ranked results + `:recommended` configuration."
-  [{:keys [seed epochs moltbook-cohort-size]
+   under `:demand-regime` (`:steady-state` or `:viral-wave`) and returns ranked results + `:recommended`."
+  [{:keys [seed epochs moltbook-cohort-size demand-regime]
     :or {seed 20261201
          epochs 24
-         moltbook-cohort-size 12}}]
+         moltbook-cohort-size 12
+         demand-regime :steady-state}}]
   (let [results (vec (for [topo candidate-topologies
                            prof candidate-allocation-profiles]
                        (run-ws3-trial {:seed seed
                                        :topology topo
                                        :allocation-profile prof
                                        :epochs epochs
-                                       :moltbook-cohort-size moltbook-cohort-size})))
+                                       :moltbook-cohort-size moltbook-cohort-size
+                                       :demand-regime demand-regime})))
         ranked (vec (sort-by (fn [r] [(- (double (:composite-score r)))
                                       (name (:topology r))
                                       (name (:allocation-profile r))])
                              results))
         defects (vec (mapcat :protocol-defects results))]
     {:ok? (and (every? :ok? results) (empty? defects))
+     :demand-regime demand-regime
      :results ranked
      :recommended (first ranked)
      :protocol-defects defects}))
+
+(defn run-ws3-viral-wave-sweep
+  "Runs the WS3 topology x allocation sweep under the viral Moltbook + INC-001 (95M ECH/epoch)
+   + INC-002 (75M ECH/epoch) surge regime to separate §11 allocation profiles."
+  [{:keys [seed epochs moltbook-cohort-size]
+    :or {seed 20261201
+         epochs 36
+         moltbook-cohort-size 24}}]
+  (run-ws3-allocation-sweep {:seed seed
+                             :epochs epochs
+                             :moltbook-cohort-size moltbook-cohort-size
+                             :demand-regime :viral-wave}))

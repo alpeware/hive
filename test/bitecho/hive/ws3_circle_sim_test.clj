@@ -63,7 +63,21 @@
              (count (:results sweep))))
       (is (every? :conservation-ok-all-epochs? (:results sweep)))
       (is (some? (:recommended sweep)))
-      (is (number? (get-in sweep [:recommended :composite-score]))))))
+      (is (number? (get-in sweep [:recommended :composite-score])))))
+
+  (testing "Viral-wave stress regime cleanly separates §11 allocation profiles while preserving 7-bucket conservation"
+    (let [vw (ws3/run-ws3-viral-wave-sweep {:seed 20261201 :epochs 24 :moltbook-cohort-size 12})
+          by-prof (into {} (for [r (:results vw)
+                                 :when (= :nested-4-circle (:topology r))]
+                             [(:allocation-profile r) r]))]
+      (is (true? (:ok? vw)) (pr-str (:protocol-defects vw)))
+      (is (empty? (:protocol-defects vw)))
+      (is (every? :conservation-ok-all-epochs? (:results vw)))
+      (is (pos? (:vault-cap-throttles (:conservative-custody by-prof)))
+          ":conservative-custody MUST throttle under viral-wave surge")
+      (is (> (:composite-score (:viral-ready-tiered by-prof))
+             (:composite-score (:conservative-custody by-prof)))
+          ":viral-ready-tiered MUST outperform :conservative-custody under viral-wave surge"))))
 
 (deftest prop-ws3-conservation-and-determinism-test
   (testing "Generative invariant: across random seeds, topologies, and allocation profiles, 7-bucket conservation and bit-identical determinism hold with zero protocol defects"
