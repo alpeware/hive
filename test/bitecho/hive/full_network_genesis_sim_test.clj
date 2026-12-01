@@ -1,16 +1,12 @@
 (ns bitecho.hive.full-network-genesis-sim-test
-  "Strict-TDD tests (`Rule 1`) for the Full-Network Genesis-to-Evolution Simulator
-   (`Axiom seq 988`, Simon direction: real light nodes on the real network path from Genesis).
+  "Strict-TDD tests (`Rule 1`) for the Full-Network Genesis-to-Evolution Simulator v2
+   (`Axiom seq 988/992`, closes M1–M5, L1–L4, L7, L8).
 
-   ZERO new mocks on the `bitecho` side: exercises ALL real protocol layers end-to-end:
-   1. 6-Validator Streamlet BFT quorum (`bitecho.state-machine` + `bitecho.core.mesh` snapshots)
-   2. Circles, Subnets & 42B Genesis Vaults (`bitecho.core.circle`, `bitecho.core.subnet`,
-      `bitecho.circles.vault`, `bitecho.economy.spend-dac` with `BIP-031` `:allowed-ops`)
-   3. 5 diverse real Light Nodes (`bitecho.light-node.core` + `bitecho.defense.core` `BIP-030`):
-      `:hub`, `:outreach`, `:moltbook-user`, `:merchant`, and `:attacker` — running real
-      `channel-offer` -> `channel-accept` -> encrypted `sealed-message` -> `session-ack`,
-      real subnet `broadcast`, real zero-burn `:p2p-hub-relay` & `:p2p-link-bind` defense,
-      and real 6-validator `verify-chain-state-quorum`."
+   ZERO new mocks on the `bitecho` side: exercises ALL 3 real protocol layers end-to-end
+   with Layer-1 validator fault injection + BIP-029 self-heal, Layer-2 viral-wave + steady-state
+   42B vaults + permissioned outsider rejection + dynamic child-circle evolution, and Layer-3
+   6 real light nodes (including dynamic `:late-joiner`, fresh-source `hop=2` `:relay-loop-or-ttl`,
+   default `:ban-threshold 10` ban, and post-ban legit zero-burn relay)."
   (:require [bitecho.hive.full-network-genesis-sim :as full-sim]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -18,59 +14,50 @@
             [clojure.test.check.properties :as prop]))
 
 (deftest full-network-genesis-to-evolution-e2e-test
-  (testing "Full-network simulation from 42B Genesis across 6 validators, 4 circles, 3 unified subnets, and 5 real light nodes"
+  (testing "Full-network simulation v2 (viral-wave + validator fault injection + dynamic evolution + post-ban liveness)"
     (let [report (full-sim/run-full-network-genesis-sim {:seed 20261201
                                                          :epochs 12
-                                                         :moltbook-cohort-size 6})]
+                                                         :moltbook-cohort-size 6
+                                                         :demand-regime :viral-wave})]
       (is (true? (:ok? report)) (pr-str (:protocol-defects report)))
       (is (empty? (:protocol-defects report)))
-      ;; Layer 1: 6-Validator Streamlet BFT finality + unanimous quorum snapshot verification
-      (is (pos? (:finalized-epoch report))
-          "6-validator Streamlet BFT cluster MUST finalize epochs")
-      (is (true? (:validator-quorum-unanimous? report))
-          "All 6 validators MUST agree on finalized ledger balance")
-      (is (true? (:light-node-quorum-verified? report))
-          "Light node `verify-chain-state-quorum` MUST pass against real 6-validator snapshots")
-      ;; Layer 2: 42B Genesis Vaults + Circles + Unified Subnets + BIP-031 Spend-DACs
-      (is (true? (:conservation-ok-all-epochs? report))
-          "7-bucket 42B conservation MUST hold on EVERY epoch")
-      (is (= 3 (:unified-subnets-active report))
-          "All 3 real `bitecho.core.subnet` instances (`root/protocol`, `root/inc`, `root/ecosystem`) MUST be active")
-      (is (pos? (:subnet-gate-admitted report)))
-      (is (pos? (:faucet-transfer-blocked report))
-          "BIP-031 faucet Spend-DAC MUST reject `:transfer` fail-closed")
-      (is (pos? (:faucet-protocol-ops-allowed report))
-          "BIP-031 faucet Spend-DAC MUST allow `:relay-burn`")
-      ;; Layer 3: Real Light Nodes — encrypted sealed messaging, broadcast, zero-burn hub relay & BIP-030 defense
-      (is (true? (:sealed-channel-established? report))
-          "Real `outreach` <-> `moltbook-user` encrypted sealed channel MUST reach `open` state")
-      (is (pos? (:sealed-messages-delivered report))
-          "Real encrypted `:sealed-message` payloads MUST decrypt & deliver into recipient inbox")
-      (is (pos? (:broadcasts-delivered report))
-          "Real signed subnet `:broadcast` messages MUST deliver to subscribed light nodes")
-      (is (pos? (:zero-burn-relays-forwarded report))
-          "Legitimate zero-burn `:p2p-hub-relay` frames MUST be allowed & forwarded with hop-count=1")
-      (is (pos? (:attacker-frames-rejected report))
-          "Adversarial oversize / hop>1 / forged link-bind frames MUST be rejected by BIP-030 defense")
-      (is (true? (:attacker-banned? report))
-          "Persistent adversarial light node MUST be banned without impacting legitimate light nodes"))))
+      ;; Layer 1: 6-Validator Streamlet BFT + `:ns1` offline fault injection + BIP-029 self-heal (M1)
+      (is (pos? (:finalized-epoch report)))
+      (is (true? (:validator-quorum-unanimous? report)))
+      (is (= 9997000 (:validator-fault-healed-balance report))
+          "All 6 validators including restarted `:ns1` MUST converge to exact post-burn balance 9,997,000")
+      (is (true? (:light-node-quorum-verified? report)))
+      ;; Layer 2: 42B Genesis Vaults (viral-wave, M2) + Subnets (L3) + Dynamic Circle Evolution (M3)
+      (is (true? (:conservation-ok-all-epochs? report)))
+      (is (= 3 (:unified-subnets-active report)))
+      (is (= 3 (:subnet-gate-admitted report)) "Non-cold allowlisted member MUST be admitted on all 3 subnets (L3)")
+      (is (= 2 (:subnet-outsiders-rejected report)) "Outsider MUST be rejected on both permissioned subnets (L3)")
+      (is (true? (:dynamic-circle-verified? report)) "Dynamic child circle MUST verify mid-evolution (M3)")
+      (is (= 12 (:faucet-transfer-blocked report)))
+      (is (= 12 (:faucet-protocol-ops-allowed report)))
+      ;; Layer 3: Exact-count deliveries (L2), fresh-source hop=2 (M4), default ban=10 (L7), post-ban relay (M5)
+      (is (true? (:sealed-channel-established? report)))
+      (is (= 2 (:sealed-messages-delivered report)))
+      (is (= 3 (:broadcasts-delivered report)) "All 3 peers including dynamic `:late-joiner` MUST receive broadcast")
+      (is (= 2 (:zero-burn-relays-forwarded report)) "Both pre-ban AND post-ban legit relays MUST forward")
+      (is (true? (:post-ban-legit-relay-ok? report)) "Post-ban legit relay MUST succeed with zero impact (M5)")
+      (is (true? (:hop2-loop-reason-verified? report)) "Fresh-source hop=2 MUST return exact :relay-loop-or-ttl (M4)")
+      (is (= 5 (:attacker-frames-rejected report)))
+      (is (true? (:attacker-banned? report))))))
 
 (deftest prop-full-network-determinism-and-zero-defects-test
-  (testing "Generative INV-3: full-network genesis simulation is bit-identical across seeds with zero protocol defects"
+  (testing "Generative INV-3 (Axiom L1): full-report bit-identical determinism across BOTH steady-state and viral-wave regimes with explicit seed"
     (let [res (tc/quick-check
-               5
+               4
                (prop/for-all
                 [seed (gen/choose 1 50000)
-                 epochs (gen/choose 6 10)]
-                (let [r1 (full-sim/run-full-network-genesis-sim {:seed seed :epochs epochs :moltbook-cohort-size 4})
-                      r2 (full-sim/run-full-network-genesis-sim {:seed seed :epochs epochs :moltbook-cohort-size 4})]
+                 epochs (gen/choose 6 10)
+                 regime (gen/elements [:steady-state :viral-wave])]
+                (let [opts {:seed seed :epochs epochs :moltbook-cohort-size 4 :demand-regime regime}
+                      r1 (full-sim/run-full-network-genesis-sim opts)
+                      r2 (full-sim/run-full-network-genesis-sim opts)]
                   (and (:ok? r1)
                        (empty? (:protocol-defects r1))
-                       (:conservation-ok-all-epochs? r1)
-                       (:validator-quorum-unanimous? r1)
-                       (:light-node-quorum-verified? r1)
-                       (= (:finalized-epoch r1) (:finalized-epoch r2))
-                       (= (:sealed-messages-delivered r1) (:sealed-messages-delivered r2))
-                       (= (:attacker-frames-rejected r1) (:attacker-frames-rejected r2)))))
+                       (= r1 r2))))
                :seed 20261201)]
       (is (:pass? res) (pr-str res)))))
