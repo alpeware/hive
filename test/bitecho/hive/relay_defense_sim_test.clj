@@ -37,6 +37,8 @@
                                                :legit-auth-frames 30})]
       (is (true? (:ok? report)) (pr-str report))
       (is (pos? (:attacker-banned-or-dropped report)))
+      (is (= (:attacker-banned-or-dropped report) (:attacker-diagnose-or-obs-count report))
+          "Every rejected/banned attacker frame MUST emit counted telemetry")
       (is (= 0 (:oversize-decode-calls report)) "Oversize frames MUST short-circuit before decode")
       (is (= 0 (:oversize-verify-calls report)) "Oversize frames MUST short-circuit before crypto verify")
       (is (= 0 (:legit-dropped report)))
@@ -75,5 +77,6 @@
                        (<= (:max-tracked-sources-observed report) max-sources)
                        (zero? (:legit-dropped report))
                        (zero? (:consensus-dropped report))
-                       (= (:source-table-evicted report) (:evict-diagnose-count report))))))]
+                       (= (:source-table-evicted report) (:evict-diagnose-count report)))))
+               :seed 20261201)]
       (is (:pass? res) (pr-str res)))))

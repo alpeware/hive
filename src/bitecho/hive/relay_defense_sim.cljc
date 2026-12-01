@@ -169,36 +169,41 @@
         decode-counter (atom 0)
         verify-counter (atom 0)
         ;; Phase 1: Oversize unanchored frames from shared-ip
-        [st1 atk-rej-1]
-        (reduce (fn [[s rej] i]
-                  (let [[s' d _] (defense/evaluate-zero-burn-relay-frame
-                                  s
-                                  {:source-ip shared-ip
-                                   :raw-bytes-len 32768
-                                   :traffic-class :zero-burn-relay-unanchored
-                                   :authenticated? false
-                                   :now-ms (+ 1000 (* i 50))
-                                   :decode-fn (fn [] (swap! decode-counter inc) {:sender "x"})
-                                   :verify-sig-fn (fn [_] (swap! verify-counter inc) true)})]
-                    [s' (if (not= :allow (:action d)) (inc rej) rej)]))
-                [st0 0]
+        [st1 atk-rej-1 diag-1]
+        (reduce (fn [[s rej dc] i]
+                  (let [[s' d effs] (defense/evaluate-zero-burn-relay-frame
+                                     s
+                                     {:source-ip shared-ip
+                                      :raw-bytes-len 32768
+                                      :traffic-class :zero-burn-relay-unanchored
+                                      :authenticated? false
+                                      :now-ms (+ 1000 (* i 50))
+                                      :decode-fn (fn [] (swap! decode-counter inc) {:sender "x"})
+                                      :verify-sig-fn (fn [_] (swap! verify-counter inc) true)})
+                        rej? (not= :allow (:action d))
+                        has-diag? (some #(= :diagnose (:effect %)) effs)]
+                    [s' (if rej? (inc rej) rej) (if (and rej? has-diag?) (inc dc) dc)]))
+                [st0 0 0]
                 (range attack-oversize-frames))
         oversize-decodes @decode-counter
         oversize-verifies @verify-counter
         ;; Phase 2: Invalid-sig unanchored frames from shared-ip (pushes attacker into ban)
-        [st2 atk-rej-2]
-        (reduce (fn [[s rej] i]
-                  (let [[s' d _] (defense/evaluate-zero-burn-relay-frame
-                                  s
-                                  {:source-ip shared-ip
-                                   :raw-bytes-len 512
-                                   :traffic-class :zero-burn-relay-unanchored
-                                   :authenticated? false
-                                   :now-ms (+ 2000 (* i 50))
-                                   :decode-fn (fn [] {:sender "bad" :target-pubkey target-hex})
-                                   :verify-sig-fn (fn [_] false)})]
-                    [s' (if (not= :allow (:action d)) (inc rej) rej)]))
-                [st1 atk-rej-1]
+        [st2 atk-rej-2 diag-2]
+        (reduce (fn [[s rej dc] i]
+                  (let [[s' d effs] (defense/evaluate-zero-burn-relay-frame
+                                     s
+                                     {:source-ip shared-ip
+                                      :raw-bytes-len 512
+                                      :traffic-class :zero-burn-relay-unanchored
+                                      :authenticated? false
+                                      :now-ms (+ 2000 (* i 50))
+                                      :decode-fn (fn [] {:sender "bad" :target-pubkey target-hex})
+                                      :verify-sig-fn (fn [_] false)})
+                        rej? (not= :allow (:action d))
+                        has-diag? (or (some #(= :diagnose (:effect %)) effs)
+                                      (some #(= :obs-record (:effect %)) effs))]
+                    [s' (if rej? (inc rej) rej) (if (and rej? has-diag?) (inc dc) dc)]))
+                [st1 atk-rej-1 diag-1]
                 (range attack-invalid-sig-frames))
         ;; Phase 3: Legitimate authenticated P2P relay frames from the EXACT SAME shared-ip
         [_ l-ok l-drop l-ban]
@@ -226,6 +231,7 @@
                (zero? l-ban)
                (= legit-auth-frames l-ok))
      :attacker-banned-or-dropped atk-rej-2
+     :attacker-diagnose-or-obs-count diag-2
      :oversize-decode-calls oversize-decodes
      :oversize-verify-calls oversize-verifies
      :legit-allowed l-ok
