@@ -4,7 +4,6 @@
    Canonical SLA-Gated Vesting SCI Puzzle, Pure In-Memory NetworkBus, and Live Protocol-Gap
    Falsifiers (P1-P5) against `alpeware/bitecho @ f1eef45c`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.mc-harness :as mc-harness]
             [bitecho.circles.vault :as vault]
             [bitecho.core.circle :as circle]
             [bitecho.core.data :as data]
@@ -13,6 +12,7 @@
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hive.sim.fabric :as fabric]
+            [bitecho.hive.sim.lifecycle :as lifecycle]
             [bitecho.light-node.core :as light-node]
             [bitecho.state-machine :as state-machine]
             [clojure.set :as set]
@@ -613,9 +613,9 @@
       (is (= 0 (:total-burned st2)))
       (is (false? (:ok? (vault/verify-7-bucket-conservation st2))))))
 
-  (testing "P2: Raw f1eef45c mc-harness/scale-lifecycle-config clamps :validator-activation-lead-epochs to 1 for C >= 12"
-    (let [scaled (mc-harness/scale-lifecycle-config {} 36)]
-      (is (= 1 (:validator-activation-lead-epochs scaled)))))
+  (testing "P2: Hive scale-full-lifecycle-config enforces :validator-activation-lead-epochs >= 3 even for C >= 12"
+    (let [scaled (lifecycle/scale-full-lifecycle-config {} 36)]
+      (is (>= (:validator-activation-lead-epochs scaled) 3))))
 
   (testing "P3: Raw f1eef45c puzzle/eval-puzzle rejects :allocate when :vault-mode? false"
     (let [p-src "(fn [_env _sol] [{:type :allocate :target-vault-id \"vault:root/ecosystem\" :amount 100}])"

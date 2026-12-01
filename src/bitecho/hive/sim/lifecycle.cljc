@@ -19,7 +19,6 @@
 
    Strictly adheres to AGENTS.md Rules 2 & 5 (Pure Sans-IO `.cljc`, zero silent failures)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.circles.mc-harness :as mc-harness]
             [bitecho.circles.vault :as vault]
             [bitecho.core.circle :as circle]
             [bitecho.core.subnet :as subnet]
@@ -66,6 +65,13 @@
 ;; 2. Proper Time-Compression Scaling (Fixes P2 / S4)
 ;; =============================================================================
 
+(defn scale-epoch-constant
+  "Consistently scales a positive epoch constant by `compression-factor` C >= 1 (rounding to nearest >= 1)."
+  [val compression-factor]
+  (let [c (max 1 (long (or compression-factor 1)))
+        v (long (or val 1))]
+    (max 1 (long (Math/round (/ (double v) (double c)))))))
+
 (defn scale-full-lifecycle-config
   "Consistently scales all 36-month lifecycle epoch constants by `compression-factor` C >= 1:
    - Scales cliffs, vesting windows, sunset epoch, treasury trailing window, escrow TTL,
@@ -93,7 +99,7 @@
                      :g4-onboard-end-epoch 6570
                      :g4-seed-close-epoch 10950}
                     theta)
-        scale (fn [v] (mc-harness/scale-epoch-constant v c))
+        scale (fn [v] (scale-epoch-constant v c))
         lam (double (or (:bootstrap-drawdown-lambda base) 0.0001))
         compound-lam (- 1.0 (Math/pow (- 1.0 lam) (double c)))]
     (-> base
@@ -877,9 +883,9 @@
         {:keys [fabric market]} (init-dual-track-market fab0 scaled-cfg
                                                         (assoc opts :scenario scenario
                                                                :extra-commercial-subnets extra-commercial-subnets))
-        halt-start (mc-harness/scale-epoch-constant 10220 c) ;; ~M14
-        halt-end (mc-harness/scale-epoch-constant 17520 c)   ;; ~M24
-        organic-spawn-ep (mc-harness/scale-epoch-constant 4380 c) ;; ~M6
+        halt-start (scale-epoch-constant 10220 c) ;; ~M14
+        halt-end (scale-epoch-constant 17520 c)   ;; ~M24
+        organic-spawn-ep (scale-epoch-constant 4380 c) ;; ~M6
         g4-onboard-ep (long (:g4-onboard-end-epoch scaled-cfg))
         g4-close-ep (long (:g4-seed-close-epoch scaled-cfg))
         init-partner-stats (into {} (map (fn [[pid _]] [pid {:vested-ech 0 :vested-claims 0 :paused-claims 0}])
