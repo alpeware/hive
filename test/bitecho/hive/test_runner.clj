@@ -3,6 +3,7 @@
   (:require [bitecho.hive.agent-runner-test]
             [bitecho.hive.arena-bounty-test]
             [bitecho.hive.core-test]
+            [bitecho.hive.full-network-genesis-sim-test]
             [bitecho.hive.genesis-test]
             [bitecho.hive.rl-env-test]
             [bitecho.hive.rolling-upgrade-sim-test]
@@ -25,6 +26,7 @@
    'bitecho.hive.rolling-upgrade-sim-test
    'bitecho.hive.top-loop-test
    'bitecho.hive.genesis-test
+   'bitecho.hive.full-network-genesis-sim-test
    'bitecho.hive.seed-to-round-test
    'bitecho.hive.sim-fabric-test
    'bitecho.hive.sim-lifecycle-test
