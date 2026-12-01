@@ -29,6 +29,7 @@
   "Candidate WS3 circle/subnet hierarchies to compare."
   [:flat-3-circle
    :nested-4-circle
+   :nested-4-circle-pooled
    :domain-5-circle])
 
 (def candidate-allocation-profiles
@@ -37,14 +38,16 @@
    :balanced-growth
    :high-velocity-outreach
    :inc-heavy-fx-liquidity
-   :viral-ready-tiered])
+   :viral-ready-tiered
+   :pooled-viral-optimal])
 
 (def ^:private profile-params
   {:conservative-custody   {:outreach-bps 100 :faucet-bps 100 :fx-bps 150 :outreach-share 0.35 :inc-share 0.45}
    :balanced-growth        {:outreach-bps 250 :faucet-bps 200 :fx-bps 300 :outreach-share 0.50 :inc-share 0.50}
    :high-velocity-outreach {:outreach-bps 450 :faucet-bps 350 :fx-bps 300 :outreach-share 0.65 :inc-share 0.45}
    :inc-heavy-fx-liquidity {:outreach-bps 200 :faucet-bps 200 :fx-bps 500 :outreach-share 0.40 :inc-share 0.65}
-   :viral-ready-tiered     {:outreach-bps 250 :faucet-bps 400 :fx-bps 400 :outreach-share 0.40 :inc-share 0.55}})
+   :viral-ready-tiered     {:outreach-bps 250 :faucet-bps 400 :fx-bps 400 :outreach-share 0.40 :inc-share 0.55}
+   :pooled-viral-optimal   {:outreach-bps 250 :faucet-bps 400 :fx-bps 500 :outreach-share 0.50 :inc-share 0.60}})
 
 (def ^:private topology-circles
   {:flat-3-circle
@@ -52,6 +55,11 @@
     {:id :protocol :path "root/protocol" :parent-path "root" :kind :circle :custody-bucket :bootstrap}
     {:id :inc :path "root/inc" :parent-path "root" :kind :circle :custody-bucket :team}]
    :nested-4-circle
+   [{:id :root :path "root" :parent-path nil :kind :circle :custody-bucket :bootstrap}
+    {:id :protocol :path "root/protocol" :parent-path "root" :kind :circle :custody-bucket :bootstrap}
+    {:id :inc :path "root/inc" :parent-path "root" :kind :circle :custody-bucket :team}
+    {:id :ecosystem :path "root/ecosystem" :parent-path "root" :kind :circle :custody-bucket :ecosystem}]
+   :nested-4-circle-pooled
    [{:id :root :path "root" :parent-path nil :kind :circle :custody-bucket :bootstrap}
     {:id :protocol :path "root/protocol" :parent-path "root" :kind :circle :custody-bucket :bootstrap}
     {:id :inc :path "root/inc" :parent-path "root" :kind :circle :custody-bucket :team}
@@ -139,6 +147,7 @@
         ;; Compute circle-level genesis vault allocations summing strictly to 45% (18.9B ECH)
         ;; Leaving 55% (23.1B ECH) in `:root-unallocated`
         has-eco? (contains? circles :ecosystem)
+        pooled-eco? (= topology :nested-4-circle-pooled)
         has-ops? (contains? circles :ops)
         inc-boot (long (* BOOTSTRAP-GENESIS-ECH (:inc-share prof)))
         proto-boot (- BOOTSTRAP-GENESIS-ECH inc-boot)
@@ -152,8 +161,9 @@
                  {:vault-id "vault:root/team" :entity-uri (str net-uri "/root/inc") :custody-bucket :team :balance TEAM-GENESIS-ECH}
                  {:vault-id "vault:root/partners" :entity-uri (str net-uri "/root") :custody-bucket :partners :balance PARTNERS-GENESIS-ECH}]
           has-ops? (conj {:vault-id "vault:root/protocol/ops" :entity-uri (str net-uri "/root/protocol/ops") :custody-bucket :bootstrap :balance ops-boot})
-          has-eco? (into [{:vault-id "vault:root/ecosystem/outreach" :entity-uri (str net-uri "/root/ecosystem") :custody-bucket :ecosystem :balance outreach-eco}
-                          {:vault-id "vault:root/ecosystem/faucet" :entity-uri (str net-uri "/root/ecosystem") :custody-bucket :ecosystem :balance faucet-eco}])
+          (and has-eco? pooled-eco?) (conj {:vault-id "vault:root/ecosystem" :entity-uri (str net-uri "/root/ecosystem") :custody-bucket :ecosystem :balance ECOSYSTEM-GENESIS-ECH})
+          (and has-eco? (not pooled-eco?)) (into [{:vault-id "vault:root/ecosystem/outreach" :entity-uri (str net-uri "/root/ecosystem") :custody-bucket :ecosystem :balance outreach-eco}
+                                                  {:vault-id "vault:root/ecosystem/faucet" :entity-uri (str net-uri "/root/ecosystem") :custody-bucket :ecosystem :balance faucet-eco}])
           (not has-eco?) (conj {:vault-id "vault:root/ecosystem-shared" :entity-uri (str net-uri "/root") :custody-bucket :ecosystem :balance ECOSYSTEM-GENESIS-ECH}))
         chartered (set (map :vault-id vault-specs))
         vst0 (assoc (vault/init-vaults-state {:network-uri net-uri
@@ -192,8 +202,14 @@
          [vst0 defects-1]
          vault-specs)
         ;; Issue real vault-spend-dacs for Outreach Lead, Faucet Steward, and Inc FX Steward
-        outreach-vid (if has-eco? "vault:root/ecosystem/outreach" "vault:root/ecosystem-shared")
-        faucet-vid (if has-eco? "vault:root/ecosystem/faucet" "vault:root/ecosystem-shared")
+        outreach-vid (cond
+                       (and has-eco? pooled-eco?) "vault:root/ecosystem"
+                       has-eco? "vault:root/ecosystem/outreach"
+                       :else "vault:root/ecosystem-shared")
+        faucet-vid (cond
+                     (and has-eco? pooled-eco?) "vault:root/ecosystem"
+                     has-eco? "vault:root/ecosystem/faucet"
+                     :else "vault:root/ecosystem-shared")
         fx-vid "vault:root/inc-ops"
         dac-specs [{:dac-id "dac:outreach-lead" :vault-id outreach-vid :holder outreach-lead :bps (:outreach-bps prof)}
                    {:dac-id "dac:faucet-inc001" :vault-id faucet-vid :holder faucet-steward :bps (:faucet-bps prof)}
@@ -484,6 +500,7 @@
             total-rem (double (reduce + 0 (vals final-balances)))
             treasury-pres (min 1.0 (/ total-rem (double (+ BOOTSTRAP-GENESIS-ECH TEAM-GENESIS-ECH PARTNERS-GENESIS-ECH ECOSYSTEM-GENESIS-ECH))))
             isolation-score (case topology
+                              :nested-4-circle-pooled 1.0
                               :nested-4-circle 1.0
                               :domain-5-circle 0.92
                               :flat-3-circle 0.65

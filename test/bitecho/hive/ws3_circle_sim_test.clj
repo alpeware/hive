@@ -77,7 +77,11 @@
           ":conservative-custody MUST throttle under viral-wave surge")
       (is (> (:composite-score (:viral-ready-tiered by-prof))
              (:composite-score (:conservative-custody by-prof)))
-          ":viral-ready-tiered MUST outperform :conservative-custody under viral-wave surge"))))
+          ":viral-ready-tiered MUST outperform :conservative-custody under viral-wave surge")
+      (is (= :nested-4-circle-pooled (get-in vw [:recommended :topology]))
+          "Pooled vault:root/ecosystem under nested-4-circle MUST rank #1 under viral-wave surge")
+      (is (= 0 (get-in vw [:recommended :vault-cap-throttles]))
+          "Pooled optimal config MUST achieve zero vault-cap throttles under viral surge"))))
 
 (deftest prop-ws3-conservation-and-determinism-test
   (testing "Generative invariant: across random seeds, topologies, and allocation profiles, 7-bucket conservation and bit-identical determinism hold with zero protocol defects"
