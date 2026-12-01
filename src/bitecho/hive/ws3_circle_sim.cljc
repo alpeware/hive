@@ -1,17 +1,18 @@
 (ns bitecho.hive.ws3-circle-sim
-  "Full-Network WS3 Circle & Allocation Simulator (`Axiom seq 974`, `Rule 2` Pure Sans-IO).
+  "WS3 Circle, Vault & Spend-DAC Allocation Simulator (`Axiom seq 974/985`, `Rule 2` Pure Sans-IO).
 
    Runs 100% real `alpeware/bitecho` protocol code (ZERO new mocks on the `bitecho` side):
    - Ratified 42B genesis split (45% allocated at genesis: 10% Bootstrap / 15% Team /
      10% Genesis Partners / 10% Ecosystem Grants; 55% `23.1B` `root-unallocated`)
    - Real `bitecho.core.circle/create-entity-descriptor` + `verify-entity-descriptor`
    - Real `bitecho.circles.vault/init-vaults-state`, `create-vault`, `issue-vault-spend-dac`,
-     `spend-via-vault-dac`, and 7-bucket `verify-7-bucket-conservation` at EVERY epoch
+     `spend-via-vault-dac`, and exact 7-bucket `verify-7-bucket-conservation` at EVERY epoch
    - Real `bitecho.economy.spend-dac/issue-spend-dac`, `sign-spend-dac-intent`,
-     `validate-and-apply-spend-dac-debit`, and `revoke-spend-dac` for agent-to-agent
-     delegation (Moltbook guerrilla-outreach cohorts)
-   - Sweeps candidate WS3 circle topologies x §11 allocation profiles to rank optimal
-     structure & circle-level vault allocations."
+     `validate-and-apply-spend-dac-debit` (including BIP-031 `:allowed-ops`), and `revoke-spend-dac`
+     for multi-agent-per-epoch Moltbook guerrilla-outreach cohorts
+   - Sweeps candidate WS3 circle topologies x §11 allocation profiles across `:steady-state`,
+     `:viral-wave` (13-epoch surge), and `:extended-surge` (24-epoch surge) regimes with a
+     measured compromise-exposure blast-radius term."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
             [bitecho.core.circle :as circle]
@@ -324,15 +325,23 @@
              :faucet-demand 0
              :fx-settled 0
              :fx-demand 0
-             :vault-cap-throttles 0}
+             :vault-cap-throttles 0
+             :first-throttle-epoch nil}
             final
             (reduce
              (fn [acc ep]
-               (let [viral-peak? (and (= demand-regime :viral-wave) (<= 6 ep 18))
-                     ;; 1. Fund Lead Outreach Agent via real `vault/spend-via-vault-dac`
-                     lead-draw (if viral-peak? 30000000 (long lead-draw-per-epoch))
-                     ep-faucet-users (if viral-peak? 95 (long faucet-agents-per-epoch))
-                     ep-fx-vol (if viral-peak? 75000000 (long fx-bridge-volume-per-epoch))
+               (let [viral-peak? (case demand-regime
+                                   :viral-wave (<= 6 ep 18)
+                                   :extended-surge (<= 6 ep 29)
+                                   false)
+                     ;; 1. Planned volumes (`Axiom seq 985 M3`):
+                     ;;    100M ECH/epoch INC-001 faucet (capped at 100M Option A cap),
+                     ;;    50M ECH/epoch Moltbook outreach (multi-agent-per-epoch burst),
+                     ;;    50M ECH/epoch INC-002 FX bridge
+                     lead-draw (if viral-peak? 50000000 (long lead-draw-per-epoch))
+                     ep-faucet-users (if viral-peak? 100 (long faucet-agents-per-epoch))
+                     ep-fx-vol (if viral-peak? 50000000 (long fx-bridge-volume-per-epoch))
+                     burst-agents-this-ep (if viral-peak? 5 1)
                      r-lead (exec-vault-dac-spend (:vst acc)
                                                   {:net-uri network-uri
                                                    :gen-cid network-genesis-cid
@@ -348,33 +357,40 @@
                      sdac0 (-> (:sdac-ledger acc)
                                (assoc :epoch ep)
                                (update-in [:ledger (:pubkey outreach-lead) :balance] (fnil + 0) (if lead-funded? lead-draw 0)))
-                     ;; 2. Agent-to-agent delegation to a Moltbook agent on this epoch (if within cohort)
-                     agent-idx (mod ep (max 1 (count moltbook-agents)))
+                     ;; 2. Agent-to-agent delegation: multi-agent-per-epoch burst during viral peak (M3)
+                     agent-idx (mod (dec ep) (max 1 (count moltbook-agents)))
                      agent (nth moltbook-agents agent-idx)
-                     dac-id (str "moltbook-sdac-" ep "-" agent-idx)
-                     cap-ech 100000
-                     sdac-rec (spend-dac/issue-spend-dac (:pubkey outreach-lead)
-                                                         (:privkey outreach-lead)
-                                                         {:dac-id dac-id
-                                                          :holder (:pubkey agent)
-                                                          :cap cap-ech
-                                                          :issued-epoch ep
-                                                          :expiry-epoch (+ ep 10)})
-                     sdac1 (assoc-in sdac0 [:spend-dacs dac-id] sdac-rec)
-                     ;; Valid spend by Moltbook agent (within cap)
-                     valid-intent (spend-dac/sign-spend-dac-intent
-                                   (:privkey agent)
-                                   {:dac-id dac-id
-                                    :holder (:pubkey agent)
-                                    :op :transfer
-                                    :recipient merchant-pk
-                                    :amount 60000
-                                    :burn-fee 1000
-                                    :epoch ep
-                                    :nonce (str "n-ok-" ep)})
-                     d-ok (spend-dac/validate-and-apply-spend-dac-debit sdac1 valid-intent)
-                     sdac2 (if (:ok? d-ok) (:state d-ok) sdac1)
-                     ;; Overspend attempt (> remaining cap) MUST fail closed
+                     [sdac-after-burst ok-burst-cnt]
+                     (reduce
+                      (fn [[s-acc ok-c] b-idx]
+                        (let [b-agent (nth moltbook-agents (mod (+ agent-idx b-idx) (max 1 (count moltbook-agents))))
+                              b-dac-id (str "moltbook-sdac-" ep "-" b-idx)
+                              b-rec (spend-dac/issue-spend-dac (:pubkey outreach-lead)
+                                                               (:privkey outreach-lead)
+                                                               {:dac-id b-dac-id
+                                                                :holder (:pubkey b-agent)
+                                                                :cap 100000
+                                                                :issued-epoch ep
+                                                                :expiry-epoch (+ ep 10)})
+                              s1 (assoc-in s-acc [:spend-dacs b-dac-id] b-rec)
+                              b-intent (spend-dac/sign-spend-dac-intent
+                                        (:privkey b-agent)
+                                        {:dac-id b-dac-id
+                                         :holder (:pubkey b-agent)
+                                         :op :transfer
+                                         :recipient merchant-pk
+                                         :amount 60000
+                                         :burn-fee 1000
+                                         :epoch ep
+                                         :nonce (str "n-ok-" ep "-" b-idx)})
+                              res (spend-dac/validate-and-apply-spend-dac-debit s1 b-intent)]
+                          (if (:ok? res)
+                            [(:state res) (inc ok-c)]
+                            [s1 ok-c])))
+                      [sdac0 0]
+                      (range burst-agents-this-ep))
+                     dac-id (str "moltbook-sdac-" ep "-0")
+                     ;; Overspend attempt (> remaining cap) MUST fail closed with :allowance-cap-exceeded (L1)
                      over-intent (spend-dac/sign-spend-dac-intent
                                   (:privkey agent)
                                   {:dac-id dac-id
@@ -385,9 +401,9 @@
                                    :burn-fee 1000
                                    :epoch ep
                                    :nonce (str "n-over-" ep)})
-                     d-over (spend-dac/validate-and-apply-spend-dac-debit sdac2 over-intent)
+                     d-over (spend-dac/validate-and-apply-spend-dac-debit sdac-after-burst over-intent)
                      sdac3 (:state d-over)
-                     ;; Revoke DAC & attempt post-revocation spend -> MUST fail closed
+                     ;; Revoke DAC & attempt post-revocation spend -> MUST fail closed with :allowance-revoked (L1)
                      rev-res (spend-dac/revoke-spend-dac sdac3 (:pubkey outreach-lead) (:privkey outreach-lead) dac-id ep)
                      sdac4 (if (:ok? rev-res) (:state rev-res) sdac3)
                      post-rev-intent (spend-dac/sign-spend-dac-intent
@@ -402,9 +418,9 @@
                                        :nonce (str "n-rev-" ep)})
                      d-rev (spend-dac/validate-and-apply-spend-dac-debit sdac4 post-rev-intent)
                      sdac5 (:state d-rev)
-                     ;; 3. INC-001 Faucet drips from Ecosystem/Faucet vault (1,000,000 ECH Option A per user)
-                     ;;    + Real BIP-031 `:allowed-ops` check (`default-faucet-allowed-ops` blocks `:transfer`, permits `:gossip-broadcast`)
-                     faucet-amt (* ep-faucet-users 1000000)
+                     ;; 3. INC-001 Faucet drips from Ecosystem/Faucet vault (1,000,000 ECH Option A per user,
+                     ;;    strictly capped at 100,000,000 ECH/epoch Option A ceiling, M3)
+                     faucet-amt (min 100000000 (* ep-faucet-users 1000000))
                      r-faucet (exec-vault-dac-spend vst1
                                                     {:net-uri network-uri
                                                      :gen-cid network-genesis-cid
@@ -462,17 +478,26 @@
                                                  :epoch ep})
                      vst3 (if (:ok? r-fx) (:state r-fx) vst2)
                      ;; 5. Verify 7-bucket conservation at end of EVERY epoch
-                     cons-ep (vault/verify-7-bucket-conservation vst3)]
+                     cons-ep (vault/verify-7-bucket-conservation vst3)
+                     ep-throttles (+ (if (:ok? r-lead) 0 1)
+                                     (if (:ok? r-faucet) 0 1)
+                                     (if (:ok? r-fx) 0 1))]
                  (-> acc
                      (assoc :vst vst3
                             :sdac-ledger sdac6
-                            :conservation-all? (and (:conservation-all? acc) (true? (:ok? cons-ep))))
+                            :conservation-all? (and (:conservation-all? acc) (true? (:ok? cons-ep)))
+                            :first-throttle-epoch (or (:first-throttle-epoch acc)
+                                                      (when (pos? ep-throttles) ep)))
                      (cond-> (not (:ok? cons-ep))
                        (update :defects conj {:stage :conservation :epoch ep :detail cons-ep}))
-                     (update :moltbook-onboarded + (if (and (:ok? d-ok) (< ep moltbook-cohort-size)) 1 0))
-                     (update :subdelegations + (if (:ok? d-ok) 1 0))
-                     (update :overspend-rejected + (if (not (:ok? d-over)) 1 0))
-                     (update :revoked-rejected + (if (not (:ok? d-rev)) 1 0))
+                     (update :moltbook-onboarded #(min moltbook-cohort-size (+ % ok-burst-cnt)))
+                     (update :subdelegations + ok-burst-cnt)
+                     (update :overspend-rejected + (if (and (not (:ok? d-over))
+                                                            (= :allowance-cap-exceeded (:error d-over)))
+                                                     1 0))
+                     (update :revoked-rejected + (if (and (not (:ok? d-rev))
+                                                          (= :allowance-revoked (:error d-rev)))
+                                                   1 0))
                      (update :faucet-transfer-blocked + (if (and (not (:ok? f-xfer-res))
                                                                  (= :spend-dac-op-not-permitted (:error f-xfer-res)))
                                                           1 0))
@@ -481,9 +506,7 @@
                      (update :faucet-demand + ep-faucet-users)
                      (update :fx-settled + (if (:ok? r-fx) 1 0))
                      (update :fx-demand inc)
-                     (update :vault-cap-throttles + (+ (if (:ok? r-lead) 0 1)
-                                                       (if (:ok? r-faucet) 0 1)
-                                                       (if (:ok? r-fx) 0 1))))))
+                     (update :vault-cap-throttles + ep-throttles))))
              init-loop
              (range 1 (inc epochs)))
             final-balances (into (sorted-map)
@@ -499,20 +522,23 @@
             onboard-fill (/ (double (:moltbook-onboarded final)) (double (max 1 moltbook-cohort-size)))
             total-rem (double (reduce + 0 (vals final-balances)))
             treasury-pres (min 1.0 (/ total-rem (double (+ BOOTSTRAP-GENESIS-ECH TEAM-GENESIS-ECH PARTNERS-GENESIS-ECH ECOSYSTEM-GENESIS-ECH))))
-            isolation-score (case topology
-                              :nested-4-circle-pooled 1.0
-                              :nested-4-circle 1.0
-                              :domain-5-circle 0.92
-                              :flat-3-circle 0.65
-                              0.5)
+            ;; Measured compromise-exposure blast-radius term (Axiom seq 985 M5):
+            ;; Max single-epoch loss if `dac:faucet-inc001` is compromised as a fraction of ECOSYSTEM-GENESIS-ECH
+            faucet-vault-init-bal (long (get-in init [:vault-state :vaults (:faucet vault-ids) :balance] 0))
+            faucet-dac-bps (long (get-in init [:vault-state :vault-spend-dacs "dac:faucet-inc001" :max-per-epoch-bps] 500))
+            max-faucet-compromise-ech (quot (* faucet-vault-init-bal faucet-dac-bps) 10000)
+            faucet-exposure-frac (/ (double max-faucet-compromise-ech) (double ECOSYSTEM-GENESIS-ECH))
+            ;; Higher exposure (e.g. 4% pooled vs 2.4% split) reduces blast-radius score transparently
+            blast-radius-score (max 0.0 (- 1.0 (* 5.0 faucet-exposure-frac)))
             composite (+ (* 0.175 (+ onboard-fill faucet-fill))
                          (* 0.25 fx-fill)
                          (* 0.25 treasury-pres)
-                         (* 0.15 isolation-score))]
+                         (* 0.15 blast-radius-score))]
         {:ok? (and (empty? (:defects final)) (true? (:conservation-all? final)))
          :seed seed
          :topology topology
          :allocation-profile allocation-profile
+         :demand-regime demand-regime
          :epochs epochs
          :conservation-ok-all-epochs? (:conservation-all? final)
          :moltbook-agents-onboarded (:moltbook-onboarded final)
@@ -526,6 +552,9 @@
          :fx-bridge-settlements (:fx-settled final)
          :fx-fill-rate fx-fill
          :vault-cap-throttles (:vault-cap-throttles final)
+         :first-throttle-epoch (:first-throttle-epoch final)
+         :max-faucet-compromise-ech max-faucet-compromise-ech
+         :blast-radius-score blast-radius-score
          :final-vault-balances final-balances
          :composite-score composite
          :protocol-defects (:defects final)}))))
