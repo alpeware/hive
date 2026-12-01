@@ -1,0 +1,89 @@
+(ns bitecho.hive.ws3-circle-sim-test
+  "Strict-TDD tests (`Rule 1`) for the Full-Network WS3 Circle & Allocation Simulator
+   (`Axiom seq 974`). Runs 100% real `alpeware/bitecho` protocol code (ZERO new mocks):
+   - Ratified 42B genesis split (45% genesis: 10% Bootstrap / 15% Team / 10% Genesis Partners / 10% Ecosystem Grants; 55% unallocated)
+   - Real `bitecho.core.circle` entity descriptors & Sociocracy 3.0 consent rounds
+   - Real `bitecho.circles.vault` vaults, `issue-vault-spend-dac`, `spend-via-vault-dac`,
+     `apply-bootstrap-sunset`, and 7-bucket `verify-7-bucket-conservation` at every epoch
+   - Real `bitecho.economy.spend-dac` agent-to-agent delegation (Moltbook outreach cohorts)
+   - Candidate WS3 circle structure & §11 allocation sweep with deterministic ranking."
+  (:require [bitecho.hive.ws3-circle-sim :as ws3]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(deftest genesis-42b-split-and-circle-hierarchy-test
+  (testing "Real 42B genesis split + WS3 circle descriptors + 7-bucket conservation hold on init"
+    (let [sim0 (ws3/init-ws3-network {:seed 20261201
+                                      :topology :nested-4-circle
+                                      :allocation-profile :balanced-growth})]
+      (is (true? (:ok? sim0)) (pr-str (:protocol-defects sim0)))
+      (is (empty? (:protocol-defects sim0)))
+      (is (= 42000000000 (:genesis-supply-ech sim0)))
+      (is (= 23100000000 (get-in sim0 [:vault-state :root-unallocated])))
+      (is (true? (:ok? (:conservation sim0))))
+      (is (>= (count (:circles sim0)) 4))
+      (is (every? :verified? (vals (:circles sim0)))))))
+
+(deftest agent-to-agent-delegation-and-moltbook-cohort-test
+  (testing "Lead outreach agent receives real vault-spend-dac, funds Moltbook cohort, and enforces Spend-DAC caps & revocation fail-closed"
+    (let [report (ws3/run-ws3-trial {:seed 20261201
+                                     :topology :nested-4-circle
+                                     :allocation-profile :balanced-growth
+                                     :epochs 24
+                                     :moltbook-cohort-size 12
+                                     :faucet-agents-per-epoch 4
+                                     :fx-bridge-volume-per-epoch 500000})]
+      (is (true? (:ok? report)) (pr-str report))
+      (is (empty? (:protocol-defects report)))
+      (is (true? (:conservation-ok-all-epochs? report)))
+      (is (pos? (:moltbook-agents-onboarded report)))
+      (is (pos? (:agent-subdelegations-executed report)))
+      (is (pos? (:overspend-attempts-rejected report))
+          "Real Spend-DAC MUST reject overspend attempts fail-closed")
+      (is (pos? (:revoked-dac-attempts-rejected report))
+          "Real Spend-DAC MUST reject debits after revocation fail-closed")
+      (is (= 24 (:faucet-transfer-blocked report))
+          "Real BIP-031 faucet Spend-DAC MUST reject :transfer fail-closed")
+      (is (= 24 (:faucet-protocol-ops-allowed report))
+          "Real BIP-031 faucet Spend-DAC MUST allow :relay-burn")
+      (is (pos? (:faucet-drips-settled report)))
+      (is (pos? (:fx-bridge-settlements report))))))
+
+(deftest ws3-topology-and-allocation-sweep-test
+  (testing "Sweeps all candidate WS3 circle topologies x allocation profiles deterministically and ranks optimal configuration"
+    (let [sweep (ws3/run-ws3-allocation-sweep {:seed 20261201
+                                               :epochs 18
+                                               :moltbook-cohort-size 10})]
+      (is (true? (:ok? sweep)) (pr-str (:protocol-defects sweep)))
+      (is (empty? (:protocol-defects sweep)))
+      (is (= (* (count ws3/candidate-topologies)
+                (count ws3/candidate-allocation-profiles))
+             (count (:results sweep))))
+      (is (every? :conservation-ok-all-epochs? (:results sweep)))
+      (is (some? (:recommended sweep)))
+      (is (number? (get-in sweep [:recommended :composite-score]))))))
+
+(deftest prop-ws3-conservation-and-determinism-test
+  (testing "Generative invariant: across random seeds, topologies, and allocation profiles, 7-bucket conservation and bit-identical determinism hold with zero protocol defects"
+    (let [res (tc/quick-check
+               12
+               (prop/for-all
+                [seed (gen/choose 1 100000)
+                 topo (gen/elements ws3/candidate-topologies)
+                 prof (gen/elements ws3/candidate-allocation-profiles)
+                 cohort (gen/choose 4 12)]
+                (let [opts {:seed seed
+                            :topology topo
+                            :allocation-profile prof
+                            :epochs 12
+                            :moltbook-cohort-size cohort}
+                      r1 (ws3/run-ws3-trial opts)
+                      r2 (ws3/run-ws3-trial opts)]
+                  (and (:ok? r1)
+                       (empty? (:protocol-defects r1))
+                       (:conservation-ok-all-epochs? r1)
+                       (= (:final-vault-balances r1) (:final-vault-balances r2))
+                       (= (:composite-score r1) (:composite-score r2))))))]
+      (is (:pass? res) (pr-str res)))))

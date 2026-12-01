@@ -14,6 +14,7 @@
             [bitecho.hive.trace-viz-test]
             [bitecho.hive.twin-coordinator-test]
             [bitecho.hive.twin-stage1-test]
+            [bitecho.hive.ws3-circle-sim-test]
             [clojure.test :as t]))
 
 (def ^:private all-test-namespaces
@@ -30,7 +31,8 @@
    'bitecho.hive.sim-market-test
    'bitecho.hive.trace-viz-test
    'bitecho.hive.twin-coordinator-test
-   'bitecho.hive.twin-stage1-test])
+   'bitecho.hive.twin-stage1-test
+   'bitecho.hive.ws3-circle-sim-test])
 
 (defn- parse-selected-namespaces
   [args]
