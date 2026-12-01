@@ -49,7 +49,27 @@
                " ECH (gap-jumps=" (:ns2 gap-jump-counts) ")"))
       (is (true? (:ok? post-ns2-quorum))
           (str "Post-ns2-wedge light-node quorum MUST succeed (got " (pr-str post-ns2-quorum)
-               ", balances=" (pr-str balances) ")")))))
+               ", balances=" (pr-str balances) ")")))
+
+    (testing "Axiom M1/M2: already-split 3-vs-1-vs-1-vs-1 fleet fails closed without repair,
+            then heals automatically to 6/6 once 1 drifted validator (:ns2) is repaired to canonical"
+      (let [{:keys [unrepaired-quorum unrepaired-balances
+                    repaired-quorum repaired-balances]}
+            (sim/run-already-split-nov30-repair-scenario)]
+      ;; M1 proof: under 3/6 agreeing validators, reconcile MUST fail closed (no silent drift or fake heal)
+        (is (false? (:ok? unrepaired-quorum)))
+        (is (= "validator-state-disagreement" (:error unrepaired-quorum)))
+        (is (= (+ sim/NOV30-EXPECTED-FINAL-BALANCE 11000) (:ns1 unrepaired-balances)))
+        (is (= (+ sim/NOV30-EXPECTED-FINAL-BALANCE 1200) (:ns3 unrepaired-balances)))
+        (is (= (+ sim/NOV30-EXPECTED-FINAL-BALANCE 500) (:ns2 unrepaired-balances)))
+      ;; Post-M1-repair proof (RED on f77a7f2 -> GREEN with d59): after repairing :ns2 (restoring 4/6),
+      ;; :ns1 and :ns3 self-heal automatically to canonical 49,131,150 and quorum hits 6/6!
+        (is (= sim/NOV30-EXPECTED-FINAL-BALANCE (:ns1 repaired-balances))
+            (str "ns1 should self-heal after ns2 repair restores 4/6 quorum: " (pr-str repaired-balances)))
+        (is (= sim/NOV30-EXPECTED-FINAL-BALANCE (:ns3 repaired-balances))
+            (str "ns3 should self-heal after ns2 repair restores 4/6 quorum: " (pr-str repaired-balances)))
+        (is (true? (:ok? repaired-quorum)))
+        (is (= 6 (:quorum-count repaired-quorum)))))))
 
 (deftest nov30-burn-catchup-harness-and-generative-test
   (testing "Deterministic replay: identical seeds produce identical balances, epochs & quorum results"

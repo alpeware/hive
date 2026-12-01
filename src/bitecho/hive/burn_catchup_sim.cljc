@@ -288,3 +288,58 @@
       :balances (account-balances sim3)
       :finalized-epochs (finalized-epochs sim3)
       :gap-jump-counts (gap-jump-counts sim3)})))
+
+(defn seed-already-split-nov30-cluster
+  "Constructs a 6-validator cluster ALREADY in the live Nov-30 3-vs-1-vs-1-vs-1 split state
+   (`Axiom seq 921` M1/M2): `node1/2/3` at 49,131,150 (3/6), `ns1` at +11,000, `ns3` at +1,200,
+   `ns2` at +500, with `:needs-ledger-reconcile? true` on all three drifted validators."
+  ([]
+   (seed-already-split-nov30-cluster {}))
+  ([opts]
+   (let [sim0 (-> (init-cluster (assoc opts :initial-balance NOV30-EXPECTED-FINAL-BALANCE))
+                  (advance-epochs 8))
+         acct-pk (:account-pubkey sim0)
+         drift-map {:ns1 (+ NOV30-EXPECTED-FINAL-BALANCE 11000)
+                    :ns3 (+ NOV30-EXPECTED-FINAL-BALANCE 1200)
+                    :ns2 (+ NOV30-EXPECTED-FINAL-BALANCE 500)}]
+     (reduce (fn [s [role bal]]
+               (-> s
+                   (assoc-in [:nodes role :ledger acct-pk :balance] (long bal))
+                   (assoc-in [:nodes role :needs-ledger-reconcile?] true)))
+             sim0
+             drift-map))))
+
+(defn repair-validator-ledger-from-canonical
+  "Models the one-time out-of-band M1 rollout repair: copies `:ledger` from canonical
+   validator `source-role` (e.g. `:node1`) onto drifted `target-role` (e.g. `:ns2`),
+   restoring the agreeing set from `3/6` -> `4/6` so quorum catch-up heals the rest."
+  [sim source-role target-role]
+  (let [canonical-ledger (get-in sim [:nodes source-role :ledger])]
+    (-> sim
+        (assoc-in [:nodes target-role :ledger] canonical-ledger)
+        (assoc-in [:nodes target-role :needs-ledger-reconcile?] false))))
+
+(defn run-already-split-nov30-repair-scenario
+  "Exercises the exact `Axiom seq 921` M1/M2 live-fleet rollout scenario:
+   1. Starts from an already-split 3-vs-1-vs-1-vs-1 Nov-30 fleet (`node1/2/3` = 3/6).
+   2. Advances epochs WITHOUT out-of-band repair -> asserts fail-closed (no drifted validator
+      heals under 3/6; light-node quorum stays `validator-state-disagreement`).
+   3. Applies one-time M1 repair of `:ns2` from `:node1` (restoring 4/6 agreeing quorum).
+   4. Advances epochs -> verifies `:ns1` and `:ns3` automatically heal via quorum ledger sync
+      and light-node quorum flips to `{:ok? true :quorum-count 6}`."
+  ([]
+   (run-already-split-nov30-repair-scenario {}))
+  ([opts]
+   (let [sim-split (seed-already-split-nov30-cluster opts)
+         sim-unrepaired (advance-epochs sim-split 8)
+         unrepaired-q (:quorum (query-light-node-quorum sim-unrepaired "m1-unrepaired"))
+         unrepaired-bals (account-balances sim-unrepaired)
+         sim-repaired (-> sim-unrepaired
+                          (repair-validator-ledger-from-canonical :node1 :ns2)
+                          (advance-epochs 10))
+         repaired-q (:quorum (query-light-node-quorum sim-repaired "m1-repaired"))
+         repaired-bals (account-balances sim-repaired)]
+     {:unrepaired-quorum unrepaired-q
+      :unrepaired-balances unrepaired-bals
+      :repaired-quorum repaired-q
+      :repaired-balances repaired-bals})))
