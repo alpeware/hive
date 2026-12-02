@@ -49,7 +49,7 @@
   "Verified all-frontier `supported-agy-models` pool (GPT-OSS 120B retired per Simon directive 2026-11-22)."
   ["claude-opus-5-5-high"
    "claude-sonnet-5-5-high"
-   "gemini-4-argon-high"
+   "gemini-4-neon-high"
    "gemini-4-carbon-high"
    "gemini-4-hydrogen-high"])
 
@@ -85,7 +85,7 @@
     :twin-of :axiom
     :role :architect-auditor
     :harness :agy
-    :model-selector "gemini-4-argon-high"
+    :model-selector "gemini-4-neon-high"
     :selection-status :all-frontier-rotation-2026-11-22
     :prompt-path "dist/hive/twin-prompt-axiom.md"
     :prompt-cid "eeebba49a2e6c69bd878f350b9917542a6310e233365802ae462866abebc3ef4"
