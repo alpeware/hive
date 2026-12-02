@@ -1,4 +1,4 @@
-{:paths ["src" "resources" "../bitecho/dev"]
+{:paths ["src" "resources"]
  :deps {org.clojure/clojure {:mvn/version "1.12.4"}
         org.clojure/core.async {:mvn/version "1.9.829-alpha2"}
         org.clojure/data.json {:mvn/version "2.5.1"}
@@ -10,7 +10,7 @@
         alpeware/clj-datalog {:git/url "https://bitecho.org/git/clj-datalog.git"
                               :git/sha "ceefb39b88805840587f03dd680f5ebd9b386298"}
         alpeware/bitecho {:git/url "https://bitecho.org/git/bitecho.git"
-                          :git/sha "c85b503163a18a5c3651ccb4f68af358ff70c8fc"}
+                          :git/sha "a7b9defd2081f8761162c8c6cc574686d6c22817"}
         alpeware/mealy {:git/url "https://bitecho.org/git/mealy.git"
                         :git/sha "c9758a6e44140a945bf29a8c3d7e563888f770f8"}
         alpeware/clj-einsum {:git/url "https://bitecho.org/git/clj-einsum.git"
