@@ -6,11 +6,15 @@
    All concrete Bitecho and clj-einsum glue lives here in Hive so Mealy remains
    a 0-dependency pure harness."
   (:require [clojure.data.json :as json]
+            [clojure.java.io :as io]
             [clojure.java.shell :as sh]
             [clojure.string :as str]
             [mealy.intelligence.adapters.agy :as agy]
             [mealy.intelligence.port :as intel-port]
-            [mealy.runtime.jvm.process :as agy-proc]))
+            [mealy.runtime.jvm.process :as agy-proc])
+  (:import [java.net URI]
+           [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
+           [java.time Duration]))
 
 (defn resolve-node-bin
   "Resolves Node.js binary path from explicit override, `BITECHO_NODE_BIN` env,
@@ -76,44 +80,131 @@
        :error (let [e (str/trim (or err ""))]
                 (if (str/blank? e) (str/trim (or out "ctl-failed")) e))})))
 
+(def ^:const extended-ctl-json-verbs
+  "Bitecho protocol verbs dispatched directly as JSON command maps to the live
+   light-node daemon's `/ctl` HTTP endpoint (or `ctl-json-fn` in tests)."
+  #{"anchor-subnet"
+    "verify-subnet-anchor"
+    "epoch-tick"
+    "puzzle-hash"
+    "puzzle-eval"
+    "lock-intent"
+    "release-intent"
+    "refund-intent"
+    "settle-intent"
+    "escrows"
+    "bounty-create"
+    "bounty-settle"
+    "bounties"
+    "dac-attach"
+    "dac-revoke"
+    "capability-publish"
+    "capability-resolve"
+    "capability-list"
+    "artifact-put"
+    "artifact-get"
+    "storage-put"
+    "storage-get"
+    "transfer"
+    "subscribe-subnets"
+    "query-chain-state"
+    "account"})
+
+(defn run-bitecho-ctl-json!
+  "Dispatches a canonical Bitecho JSON command map directly to the live daemon's
+   `POST http://127.0.0.1:<port>/ctl` endpoint using `<state-dir>/control.json`.
+   Never fails silently: returns `{:ok false :error <str>}` on any I/O or HTTP error."
+  [{:keys [state-dir ctl-json-fn timeout-ms]} cmd-map]
+  (if ctl-json-fn
+    (ctl-json-fn cmd-map)
+    (let [ctrl-file (io/file (str state-dir) "control.json")]
+      (if-not (.exists ctrl-file)
+        {:ok false :error (str "missing-control-json:" (.getPath ctrl-file))}
+        (try
+          (let [ctrl (json/read-str (slurp ctrl-file) :key-fn keyword)
+                port (long (or (:port ctrl) 0))
+                token (str (or (:token ctrl) ""))
+                body (json/write-str cmd-map)
+                t-ms (long (or timeout-ms 15000))
+                client (-> (HttpClient/newBuilder)
+                           (.connectTimeout (Duration/ofMillis t-ms))
+                           (.build))
+                req (-> (HttpRequest/newBuilder
+                         (URI/create (str "http://127.0.0.1:" port "/ctl")))
+                        (.timeout (Duration/ofMillis t-ms))
+                        (.header "Authorization" (str "Bearer " token))
+                        (.header "Content-Type" "application/json")
+                        (.POST (HttpRequest$BodyPublishers/ofString body))
+                        (.build))
+                resp (.send client req (HttpResponse$BodyHandlers/ofString))
+                status (.statusCode resp)
+                resp-body (str/trim (or (.body resp) ""))]
+            (if (str/blank? resp-body)
+              {:ok (<= 200 status 299) :status status}
+              (try
+                (json/read-str resp-body :key-fn keyword)
+                (catch Exception _
+                  {:ok (<= 200 status 299) :status status :raw resp-body}))))
+          (catch Exception e
+            {:ok false :error (str "ctl-http-failed:" (.getMessage e))}))))))
+
 (defn make-bitecho-ctl-handler
   "Constructs a live `:net/bitecho` `:handler-fn` translating canonical command maps
-   into `bitecho-light-node.cjs ctl` invocations with `--min-balance` enforcement."
+   into `bitecho-light-node.cjs ctl` (or direct `/ctl` JSON) invocations with
+   `--min-balance` enforcement."
   [cfg]
   (fn [cmd-map]
     (let [verb (get cmd-map "cmd")]
-      (case verb
-        "status"
-        (run-bitecho-ctl! cfg "status")
+      (cond
+        (= verb "status")
+        (if (:ctl-json-fn cfg)
+          (run-bitecho-ctl-json! cfg cmd-map)
+          (run-bitecho-ctl! cfg "status"))
 
-        "sync-account"
-        (run-bitecho-ctl! cfg "sync-account")
+        (= verb "sync-account")
+        (if (:ctl-json-fn cfg)
+          (run-bitecho-ctl-json! cfg cmd-map)
+          (run-bitecho-ctl! cfg "sync-account"))
 
-        "subscribe"
-        (run-bitecho-ctl! cfg "subscribe-subnets" "--subnets" (str (get cmd-map "subnet_id" "hive/poc")))
+        (= verb "subscribe")
+        (if (:ctl-json-fn cfg)
+          (run-bitecho-ctl-json! cfg (assoc cmd-map "cmd" "subscribe-subnets"))
+          (run-bitecho-ctl! cfg "subscribe-subnets" "--subnets" (str (get cmd-map "subnet_id" "hive/poc"))))
 
-        "broadcast"
-        (run-bitecho-ctl! cfg "broadcast"
-                          "--subnet-id" (str (get cmd-map "subnet_id" "hive/poc"))
-                          "--message" (str (get cmd-map "message" ""))
-                          "--min-balance" (str (or (get cmd-map "min_balance") DEFAULT-MIN-BALANCE)))
-
-        "send"
-        (let [sid (get cmd-map "session_id")
-              args (cond-> ["send"
-                            "--peer" (str (get cmd-map "peer" ""))
+        (= verb "broadcast")
+        (if (:ctl-json-fn cfg)
+          (run-bitecho-ctl-json! cfg cmd-map)
+          (run-bitecho-ctl! cfg "broadcast"
+                            "--subnet-id" (str (get cmd-map "subnet_id" "hive/poc"))
                             "--message" (str (get cmd-map "message" ""))
-                            "--min-balance" (str (or (get cmd-map "min_balance") DEFAULT-MIN-BALANCE))]
-                     (and sid (not (str/blank? (str sid))))
-                     (into ["--session-id" (str sid)]))]
-          (apply run-bitecho-ctl! cfg args))
+                            "--min-balance" (str (or (get cmd-map "min_balance") DEFAULT-MIN-BALANCE))))
 
-        "inbox"
-        (run-bitecho-ctl! cfg "inbox" "--peek")
+        (= verb "send")
+        (if (:ctl-json-fn cfg)
+          (run-bitecho-ctl-json! cfg cmd-map)
+          (let [sid (get cmd-map "session_id")
+                args (cond-> ["send"
+                              "--peer" (str (get cmd-map "peer" ""))
+                              "--message" (str (get cmd-map "message" ""))
+                              "--min-balance" (str (or (get cmd-map "min_balance") DEFAULT-MIN-BALANCE))]
+                       (and sid (not (str/blank? (str sid))))
+                       (into ["--session-id" (str sid)]))]
+            (apply run-bitecho-ctl! cfg args)))
 
-        "p2p-answer"
-        (run-bitecho-ctl! cfg "p2p-answer" "--session-id" (str (get cmd-map "session_id" "")))
+        (= verb "inbox")
+        (if (:ctl-json-fn cfg)
+          (run-bitecho-ctl-json! cfg cmd-map)
+          (run-bitecho-ctl! cfg "inbox" "--peek"))
 
+        (= verb "p2p-answer")
+        (if (:ctl-json-fn cfg)
+          (run-bitecho-ctl-json! cfg cmd-map)
+          (run-bitecho-ctl! cfg "p2p-answer" "--session-id" (str (get cmd-map "session_id" ""))))
+
+        (contains? extended-ctl-json-verbs verb)
+        (run-bitecho-ctl-json! cfg cmd-map)
+
+        :else
         {:ok false :error (str "unsupported-bitecho-verb:" verb)}))))
 
 ;; =============================================================================
