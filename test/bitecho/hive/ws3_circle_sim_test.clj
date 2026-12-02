@@ -1,13 +1,16 @@
 (ns bitecho.hive.ws3-circle-sim-test
-  "Strict-TDD tests (`Rule 1`) for the Full-Network WS3 Circle & Allocation Simulator
-   (`Axiom seq 974`). Runs 100% real `alpeware/bitecho` protocol code (ZERO new mocks):
+  "Strict-TDD tests (`Rule 1`) for the WS3 Circle, Vault & Spend-DAC Allocation Simulator
+   (`Axiom seq 974 / 985 / 991`). Runs 100% real `alpeware/bitecho` protocol code (ZERO new mocks):
    - Ratified 42B genesis split (45% genesis: 10% Bootstrap / 15% Team / 10% Genesis Partners / 10% Ecosystem Grants; 55% unallocated)
-   - Real `bitecho.core.circle` entity descriptors & Sociocracy 3.0 consent rounds
+   - Real `bitecho.core.circle` entity descriptors & signature verification
    - Real `bitecho.circles.vault` vaults, `issue-vault-spend-dac`, `spend-via-vault-dac`,
-     `apply-bootstrap-sunset`, and 7-bucket `verify-7-bucket-conservation` at every epoch
+     and 7-bucket `verify-7-bucket-conservation` at every epoch
    - Real `bitecho.economy.spend-dac` agent-to-agent delegation (Moltbook outreach cohorts)
-   - Candidate WS3 circle structure & §11 allocation sweep with deterministic ranking."
+   - Candidate WS3 circle structure & §11 allocation sweep across `:steady-state`,
+     `:viral-wave`, and `:extended-surge` regimes."
   (:require [bitecho.hive.ws3-circle-sim :as ws3]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
@@ -82,8 +85,36 @@
           "Pooled 4.2B ecosystem vault topology MUST rank #1 under planned 100M/50M/50M viral surge")
       (is (<= (get-in vw [:recommended :vault-cap-throttles]) 2)
           "Pooled optimal config MUST stay within <= 2 throttles across 13-epoch 100M/50M/50M surge")
-      (is (some? (get-in vw [:recommended :first-throttle-epoch]))
-          "Exact throttle boundary epoch MUST be measured and reported (Axiom M2)"))))
+      (is (= 17 (get-in vw [:recommended :first-throttle-epoch]))
+          "Exact throttle boundary epoch MUST be 17 under 100M/50M/50M surge (Axiom M2/N2)"))))
+
+(deftest extended-surge-boundary-and-artifact-pin-test
+  (testing "Extended 24-epoch surge exercises exact throttle boundary at epoch 17 and matches committed CRN artifact (Axiom M1/M4/N2)"
+    (let [ext (ws3/run-ws3-allocation-sweep {:seed 20261201
+                                             :epochs 40
+                                             :moltbook-cohort-size 24
+                                             :demand-regime :extended-surge})
+          rec (:recommended ext)
+          art-file (io/file "docs/research/ws3-allocation-sweep-results.edn")]
+      (is (true? (:ok? ext)) (pr-str (:protocol-defects ext)))
+      (is (empty? (:protocol-defects ext)))
+      (is (= 17 (:first-throttle-epoch rec))
+          "Pooled 4.2B ecosystem vault MUST hit first :vault-dac-epoch-cap-exceeded throttle at exact epoch 17")
+      (is (= 15 (:vault-cap-throttles rec)))
+      (is (.exists art-file) "Committed CRN artifact MUST exist")
+      (let [art (edn/read-string (slurp art-file))]
+        (is (= "bitecho.hive.ws3-allocation-sweep/v4" (:schema art)))
+        (is (= 20261201 (:seed art)))
+        (is (= 24 (:moltbook-cohort-size art)))
+        (is (= 24 (count (:steady-state-baseline art))))
+        (is (= 24 (count (:viral-wave-13ep art))))
+        (is (= 24 (count (:extended-surge-24ep art))))
+        (is (= (:composite-score rec)
+               (:composite-score (first (:extended-surge-24ep art))))
+            "Live extended-surge top composite score MUST match committed CRN artifact bit-for-bit")
+        (is (= :conservative-custody
+               (:allocation-profile (first (:steady-state-baseline art))))
+            "Under steady-state, split conservative profile wins on the measured blast term (Axiom M1)")))))
 
 (deftest prop-ws3-conservation-and-determinism-test
   (testing "Generative invariant (Axiom L2 / INV-3): across steady-state AND viral-wave regimes with explicit seed, 7-bucket conservation and bit-identical determinism hold with zero protocol defects"

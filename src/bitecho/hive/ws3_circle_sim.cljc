@@ -278,7 +278,7 @@
                                     :signature sig-hex})))
 
 (defn run-ws3-trial
-  "Runs a full-network WS3 trial over `epochs` epochs exercising:
+  "Runs a circle/vault/spend-dac WS3 trial over `epochs` epochs exercising:
    1. Moltbook guerrilla-outreach agent-to-agent delegation (real `vault/spend-via-vault-dac`
       funding Lead Outreach Agent -> real `spend-dac/issue-spend-dac` + `validate-and-apply-spend-dac-debit`
       to onboarded Moltbook external agents, including overspend & post-revocation fail-closed checks),
@@ -479,9 +479,16 @@
                      vst3 (if (:ok? r-fx) (:state r-fx) vst2)
                      ;; 5. Verify 7-bucket conservation at end of EVERY epoch
                      cons-ep (vault/verify-7-bucket-conservation vst3)
-                     ep-throttles (+ (if (:ok? r-lead) 0 1)
-                                     (if (:ok? r-faucet) 0 1)
-                                     (if (:ok? r-fx) 0 1))]
+                     cap-exceeded? (fn [r]
+                                     (and (not (:ok? r))
+                                          (= :vault-dac-epoch-cap-exceeded (:error r))))
+                     unexpected-spend-errs (vec (for [[label r] [[:lead r-lead] [:faucet r-faucet] [:fx r-fx]]
+                                                      :when (and (not (:ok? r))
+                                                                 (not= :vault-dac-epoch-cap-exceeded (:error r)))]
+                                                  {:stage :vault-dac-spend :role label :epoch ep :error (:error r)}))
+                     ep-throttles (+ (if (cap-exceeded? r-lead) 1 0)
+                                     (if (cap-exceeded? r-faucet) 1 0)
+                                     (if (cap-exceeded? r-fx) 1 0))]
                  (-> acc
                      (assoc :vst vst3
                             :sdac-ledger sdac6
@@ -490,6 +497,8 @@
                                                       (when (pos? ep-throttles) ep)))
                      (cond-> (not (:ok? cons-ep))
                        (update :defects conj {:stage :conservation :epoch ep :detail cons-ep}))
+                     (cond-> (seq unexpected-spend-errs)
+                       (update :defects into unexpected-spend-errs))
                      (update :moltbook-onboarded #(min moltbook-cohort-size (+ % ok-burst-cnt)))
                      (update :subdelegations + ok-burst-cnt)
                      (update :overspend-rejected + (if (and (not (:ok? d-over))
@@ -512,7 +521,7 @@
             final-balances (into (sorted-map)
                                  (map (fn [[vid v]] [vid (:balance v)])
                                       (:vaults (:vst final))))
-            ;; Composite score: onboarding fill (35%) + FX fill (25%) + treasury preservation (25%) + blast-radius isolation (15%)
+            ;; Composite score: onboarding fill (17.5%) + faucet fill (17.5%) + FX fill (25%) + treasury preservation (25%) + blast-radius isolation (15%)
             faucet-fill (if (pos? (:faucet-demand final))
                           (/ (double (:faucet-settled final)) (double (:faucet-demand final)))
                           1.0)
@@ -561,7 +570,7 @@
 
 (defn run-ws3-allocation-sweep
   "Sweeps all `candidate-topologies` x `candidate-allocation-profiles` deterministically
-   under `:demand-regime` (`:steady-state` or `:viral-wave`) and returns ranked results + `:recommended`."
+   under `:demand-regime` (`:steady-state`, `:viral-wave`, or `:extended-surge`) and returns ranked results + `:recommended`."
   [{:keys [seed epochs moltbook-cohort-size demand-regime]
     :or {seed 20261201
          epochs 24
@@ -587,8 +596,8 @@
      :protocol-defects defects}))
 
 (defn run-ws3-viral-wave-sweep
-  "Runs the WS3 topology x allocation sweep under the viral Moltbook + INC-001 (95M ECH/epoch)
-   + INC-002 (75M ECH/epoch) surge regime to separate §11 allocation profiles."
+  "Runs the WS3 topology x allocation sweep under the planned viral Moltbook (50M ECH/epoch)
+   + INC-001 faucet (100M ECH/epoch) + INC-002 FX bridge (50M ECH/epoch) surge regime."
   [{:keys [seed epochs moltbook-cohort-size]
     :or {seed 20261201
          epochs 36
