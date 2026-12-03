@@ -183,20 +183,35 @@
 
 (defn make-agy-port
   "Creates an `IIntelligencePort` binding to headless streaming `agy` via
-   `mealy.intelligence.adapters.agy` and `mealy.runtime.jvm.process/send-agy-turn!`."
+   `mealy.intelligence.adapters.agy` and `mealy.runtime.jvm.process/send-agy-turn!`.
+   MEALY-BIP-002 M2: Propagates `:seat-id`, `:session-key`, `:turn-index`, and `:denied-actions`."
   [opts]
   (let [model (str (or (:model opts) "claude-sonnet-5-5-medium"))
         working-dir (str (or (:working-dir opts) "."))
+        seat-id (:seat-id opts)
+        session-key (:session-key opts)
         timeout-ms (long (or (:timeout-ms opts) agy/default-timeout-ms))
-        send-fn (or (:send-fn opts) agy-proc/send-agy-turn!)]
+        send-fn (or (:send-fn opts) agy-proc/send-agy-turn!)
+        stop-fn (or (:stop-fn opts) agy-proc/stop-agy-session!)]
     (reify intel-port/IIntelligencePort
       (start-session! [this _start-opts] this)
 
       (generate! [_ req]
         (let [t0 (System/nanoTime)
-              agy-req (agy/build-request (:prompt req) {:model (or (:model req) model)
-                                                        :working-dir working-dir
-                                                        :timeout-ms timeout-ms})
+              agy-req (agy/build-request (:prompt req)
+                                         (cond-> {:model (or (:model req) model)
+                                                  :working-dir working-dir
+                                                  :timeout-ms timeout-ms}
+                                           (some? (or (:seat-id req) seat-id))
+                                           (assoc :seat-id (or (:seat-id req) seat-id))
+                                           (some? (or (:session-key req) session-key))
+                                           (assoc :session-key (or (:session-key req) session-key))
+                                           (some? (:turn-index req))
+                                           (assoc :turn-index (:turn-index req))
+                                           (some? (:initialized? req))
+                                           (assoc :initialized? (:initialized? req))
+                                           (some? (:delta-prompt req))
+                                           (assoc :delta-prompt (:delta-prompt req))))
               raw (send-fn agy-req)
               parsed (agy/parse-response {:status 200 :body raw})
               ms (/ (- (System/nanoTime) t0) 1e6)]
@@ -204,18 +219,23 @@
             {:error true :reason (:reason parsed) :model-ms ms}
             (let [in-toks (:input-tokens parsed)
                   out-toks (:output-tokens parsed)
-                  real-split? (and (number? in-toks) (number? out-toks))]
+                  real-split? (and (number? in-toks) (number? out-toks))
+                  denied (vec (or (:denied-actions parsed) []))]
               (cond-> {:text (str (or (:response parsed) ""))
                        :model (or (:model req) model)
                        :prompt-tokens (when real-split? (long in-toks))
                        :new-tokens (when real-split? (long out-toks))
                        :token-accounting (if real-split? :real :unavailable)
                        :tool-calls (long (or (:tool-calls parsed) 0))
+                       :denied-actions denied
+                       :has-denied-actions? (boolean (seq denied))
                        :model-ms ms}
                 (number? (:tokens parsed))
                 (assoc :cumulative-tokens (long (:tokens parsed))))))))
 
       (stop-session! [_]
-        (try (agy-proc/stop-agy-session! {:working-dir working-dir :model model})
+        (try (stop-fn (cond-> {:working-dir working-dir :model model}
+                        (some? seat-id) (assoc :seat-id seat-id)
+                        (some? session-key) (assoc :session-key session-key)))
              (catch Exception _ nil))
         nil))))

@@ -31,8 +31,11 @@
             [mealy.event.source :as event-src]
             [mealy.graph.binder :as binder]
             [mealy.graph.runtime :as runtime]
+            [mealy.intelligence.adapters.agy :as agy]
             [mealy.intelligence.port :as intel-port]
-            [mealy.sandbox.bwrap :as bwrap]))
+            [mealy.runtime.jvm.process :as agy-proc]
+            [mealy.sandbox.bwrap :as bwrap]
+            [mealy.sandbox.session :as sb-session]))
 
 (def ^:const RUN-3-BASE-REPO-HASH
   "Anchored multi-repo base hash (bitecho@73ada39 + mealy@13d4e93 + hive@9248d4f)."
@@ -171,8 +174,10 @@
   "Creates an `IIntelligencePort` backed by `bwrap/invoke-agy-turn!` for a given
    model selector so the in-memory Mealy shell can run either mock or live frontier models.
    Only enables `bwrap` sandboxing when both `:exp-ctx` and `:node-ctx` are supplied
-   (and `bwrap` is installed), avoiding NPE in `mealy.sandbox.policy/build-bwrap-command`."
-  [{:keys [model-selector timeout-ms exp-ctx node-ctx dir use-bwrap?]
+   (and `bwrap` is installed), avoiding NPE in `mealy.sandbox.policy/build-bwrap-command`.
+   MEALY-BIP-002 Rule 5: Never fabricates consent on timeout/error/denied-actions;
+   returns a structured `:error true` map with a counted `:diagnose` effect."
+  [{:keys [seat-id model-selector timeout-ms exp-ctx node-ctx dir use-bwrap?]
     :or {timeout-ms 120000}}]
   (let [effective-bwrap? (boolean (and (if (some? use-bwrap?) use-bwrap? true)
                                        exp-ctx
@@ -189,13 +194,160 @@
                                            :exp-ctx exp-ctx
                                            :node-ctx node-ctx
                                            :dir dir})
-              ms (/ (- (System/nanoTime) t0) 1e6)]
-          (if (:ok? res)
-            {:text (:stdout res) :model model-selector :model-ms ms}
-            {:text (str "CONSENT-WITH-ADDENDUM: [harness-timeout-or-error: " (:stderr res) "]")
+              ms (/ (- (System/nanoTime) t0) 1e6)
+              denied (vec (or (:denied-actions res) []))]
+          (cond
+            (not (:ok? res))
+            (let [reason (if (:timed-out? res) :twin-seat-timeout :twin-seat-error)]
+              {:error true
+               :reason reason
+               :detail (str (or (:stderr res) "harness-error"))
+               :model model-selector
+               :model-ms ms
+               :denied-actions denied
+               :diagnose {:effect :diagnose
+                          :reason reason
+                          :seat-id seat-id
+                          :model model-selector
+                          :detail (str (or (:stderr res) "harness-error"))}})
+
+            (seq denied)
+            {:error true
+             :reason :twin-seat-denied-action
+             :text (:stdout res)
              :model model-selector
-             :model-ms ms})))
+             :model-ms ms
+             :denied-actions denied
+             :has-denied-actions? true
+             :diagnose {:effect :diagnose
+                        :reason :twin-seat-denied-action
+                        :seat-id seat-id
+                        :model model-selector
+                        :denied-actions denied}}
+
+            :else
+            {:text (:stdout res)
+             :model model-selector
+             :model-ms ms
+             :denied-actions denied
+             :has-denied-actions? false})))
       (stop-session! [_] nil))))
+
+(defn make-streaming-agy-seat-port
+  "Creates a 1:1 long-lived headless streaming `agy` `IIntelligencePort` for a digital twin seat
+   (MEALY-BIP-002 Workstream 2).
+   - Enforces a non-nil `:seat-id` fail-closed precondition (Axiom L2).
+   - Tracks turn lifecycle through `mealy.sandbox.session` (Rule 4 generation-tagged reducer),
+     passing `:turn-index` (`:turns-completed`) to `agy/build-request` for Turn 2+ delta framing.
+   - Fails closed with counted `:diagnose` on timeout/EOF/error/`denied_actions` (Rule 5)."
+  [{:keys [seat-id model-selector working-dir timeout-ms exp-ctx node-ctx use-bwrap?
+           send-fn stop-fn]
+    :or {working-dir "."
+         timeout-ms 120000}
+    :as opts}]
+  (when-not seat-id
+    (throw (ex-info "make-streaming-agy-seat-port requires non-nil :seat-id"
+                    {:opts (dissoc opts :send-fn :stop-fn)})))
+  (let [eff-send (or send-fn agy-proc/send-agy-turn!)
+        eff-stop (or stop-fn agy-proc/stop-agy-session!)
+        eff-bwrap? (boolean (and use-bwrap? exp-ctx node-ctx (bwrap/bwrap-available?)))
+        sess-atom (atom (let [[s1 _] (sb-session/transition (sb-session/init-session seat-id model-selector)
+                                                            {:event :start})
+                              [s2 _] (sb-session/transition s1 {:event :started :generation (:generation s1)})]
+                          s2))]
+    (reify intel-port/IIntelligencePort
+      (start-session! [this _] this)
+      (generate! [_ req]
+        (let [t0 (System/nanoTime)
+              cur-sess @sess-atom
+              turn-idx (long (:turns-completed cur-sess))
+              [s-req _] (sb-session/transition cur-sess {:event :turn-request :prompt (:prompt req)})
+              _ (reset! sess-atom s-req)
+              agy-req (cond-> (agy/build-request (:prompt req)
+                                                 (cond-> {:model model-selector
+                                                          :seat-id seat-id
+                                                          :working-dir working-dir
+                                                          :timeout-ms timeout-ms
+                                                          :turn-index turn-idx}
+                                                   (some? (:delta-prompt req))
+                                                   (assoc :delta-prompt (:delta-prompt req))))
+                        eff-bwrap? (assoc :use-bwrap? true :exp-ctx exp-ctx :node-ctx node-ctx))]
+          (try
+            (let [raw (eff-send agy-req)
+                  parsed (agy/parse-response {:status 200 :body raw})
+                  ms (/ (- (System/nanoTime) t0) 1e6)
+                  denied (vec (or (:denied-actions parsed) []))]
+              (cond
+                (:error parsed)
+                (let [[s-err _] (sb-session/transition @sess-atom {:event :timeout :generation (:generation @sess-atom)})]
+                  (reset! sess-atom s-err)
+                  {:error true
+                   :reason :twin-seat-error
+                   :detail (str (:reason parsed))
+                   :model model-selector
+                   :model-ms ms
+                   :tool-calls (long (or (:tool-calls parsed) 0))
+                   :denied-actions denied
+                   :diagnose {:effect :diagnose
+                              :reason :twin-seat-error
+                              :seat-id seat-id
+                              :model model-selector
+                              :detail (str (:reason parsed))}})
+
+                (seq denied)
+                (let [[s-ok _] (sb-session/transition @sess-atom {:event :turn-response
+                                                                  :generation (:generation @sess-atom)
+                                                                  :text (str (:response parsed))})]
+                  (reset! sess-atom s-ok)
+                  {:error true
+                   :reason :twin-seat-denied-action
+                   :text (str (:response parsed))
+                   :model model-selector
+                   :model-ms ms
+                   :tool-calls (long (or (:tool-calls parsed) 0))
+                   :denied-actions denied
+                   :has-denied-actions? true
+                   :diagnose {:effect :diagnose
+                              :reason :twin-seat-denied-action
+                              :seat-id seat-id
+                              :model model-selector
+                              :denied-actions denied}})
+
+                :else
+                (let [[s-ok _] (sb-session/transition @sess-atom {:event :turn-response
+                                                                  :generation (:generation @sess-atom)
+                                                                  :text (str (:response parsed))})]
+                  (reset! sess-atom s-ok)
+                  {:text (str (or (:response parsed) ""))
+                   :model model-selector
+                   :model-ms ms
+                   :tool-calls (long (or (:tool-calls parsed) 0))
+                   :denied-actions denied
+                   :has-denied-actions? false})))
+            (catch Exception e
+              (let [ex-data-map (or (ex-data e) {})
+                    reason (if (:timed-out? ex-data-map) :twin-seat-timeout :twin-seat-error)
+                    [s-err _] (sb-session/transition @sess-atom {:event :timeout :generation (:generation @sess-atom)})
+                    ms (/ (- (System/nanoTime) t0) 1e6)]
+                (reset! sess-atom s-err)
+                {:error true
+                 :reason reason
+                 :detail (str (.getMessage e))
+                 :model model-selector
+                 :model-ms ms
+                 :tool-calls 0
+                 :denied-actions []
+                 :diagnose {:effect :diagnose
+                            :reason reason
+                            :seat-id seat-id
+                            :model model-selector
+                            :detail (str (.getMessage e))}})))))
+      (stop-session! [_]
+        (let [[s-closed _] (sb-session/transition @sess-atom {:event :close})]
+          (reset! sess-atom s-closed))
+        (try (eff-stop {:seat-id seat-id :working-dir working-dir :model model-selector})
+             (catch Exception _ nil))
+        nil))))
 
 ;; ---------------------------------------------------------------------------
 ;; Boundary Shell 1: In-Memory Multi-Agent Mealy Shell
@@ -346,7 +498,8 @@
   (let [effective-ports (or seat-ports
                             (into {}
                                   (map (fn [{:keys [seat-id model-selector]}]
-                                         [seat-id (make-bwrap-agy-seat-port {:model-selector model-selector})])
+                                         [seat-id (make-streaming-agy-seat-port {:seat-id seat-id
+                                                                                 :model-selector model-selector})])
                                        (:scenario/seats spec))))]
     (run-in-memory-mealy-episode!
      {:spec spec

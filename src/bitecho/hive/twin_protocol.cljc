@@ -86,36 +86,49 @@
    When `blind?` is true (e.g. blind Round 1), peer messages from `:obs/inbox`
    are mechanically excluded (`Peer Outputs Visible: []`).
    In Round 2+, prior discussion excerpts are bounded to `MAX-INBOX-EXCERPT-CHARS`
-   so every `HIVE-TWIN-V1` wire envelope stays well below the Bitecho mesh cap."
+   so every `HIVE-TWIN-V1` wire envelope stays well below the Bitecho mesh cap.
+   MEALY-BIP-002 (L1/Gate 3): Tool-suppression directives are removed so every twin can
+   inspect referenced files/specs via `agy`'s native tool loop. When `(:delta? opts)` is
+   true (Turns 2+ on a 1:1 streaming `agy` session), omits the repeated values/persona/proposal
+   header and sends strictly newly arrived peer turns + current stage instruction."
   ([values-text twin-prompt-text obs]
-   (build-seat-turn-prompt values-text twin-prompt-text obs false))
+   (build-seat-turn-prompt values-text twin-prompt-text obs false nil))
   ([values-text twin-prompt-text obs blind?]
+   (build-seat-turn-prompt values-text twin-prompt-text obs blind? nil))
+  ([values-text twin-prompt-text obs blind? opts]
    (let [stage (:obs/stage obs)
          rnd (:obs/round obs)
+         delta? (boolean (:delta? opts))
          recent (when-not blind?
                   (->> (:obs/inbox obs)
                        (take-last 5)
                        (map (fn [{:keys [from round stage content]}]
                               (str "- [" (name from) " R" round "/" (name stage) "]: "
                                    (truncate-excerpt content MAX-INBOX-EXCERPT-CHARS))))
-                       (str/join "\n")))]
-     (str "=== SHARED VALUES (Bitecho) ===\n"
-          values-text
-          "\n\n=== YOUR DIGITAL TWIN PROMPT ===\n"
-          twin-prompt-text
-          "\n\n=== SIMULATION CONTEXT (ADVISORY ONLY; SIMULATED CONSENT IS NEVER REAL CONSENT) ===\n"
-          "Phase: " (name (:obs/phase obs)) " | Round: " rnd " | Stage: " (name stage)
-          (when blind? " | BLIND ROUND 1 (Peer Outputs Visible: [])")
-          "\n"
-          "Current Proposal:\n" (:obs/proposal-text obs) "\n\n"
-          (when (and (not blind?) (not (str/blank? recent)))
-            (str "Prior Circle Discussion:\n" recent "\n\n"))
-          (case stage
-            :present "Task (PRESENT): In 2-3 concise sentences, frame or react to the proposal's core intent from your seat. Do not invoke any tools or create files."
-            :questions "Task (CLARIFYING QUESTIONS): Ask 1-2 sharp clarifying questions (or say 'No clarifying questions.') in <= 3 sentences. Do not invoke any tools or create files."
-            :reactions "Task (REACTION ROUND): Give your brief candid reaction (<= 3 sentences) from your seat. Do not invoke any tools or create files."
-            :consent-round "Task (CONSENT ROUND): Start your response on line 1 with EXACTLY ONE of: CONSENT | CONSENT-WITH-ADDENDUM | PARAMOUNT-OBJECTION — followed by 1-3 sentences explaining your verdict (if addendum, list concrete flag F-1; if paramount objection, state concrete harm-to-aim and fix). Do not invoke any tools or create files."
-            "Respond concisely in <= 3 sentences.")))))
+                       (str/join "\n")))
+         task-line (case stage
+                     :present "Task (PRESENT): In 2-3 concise sentences, frame or react to the proposal's core intent from your seat."
+                     :questions "Task (CLARIFYING QUESTIONS): Ask 1-2 sharp clarifying questions (or say 'No clarifying questions.') in <= 3 sentences."
+                     :reactions "Task (REACTION ROUND): Give your brief candid reaction (<= 3 sentences) from your seat."
+                     :consent-round "Task (CONSENT ROUND): Start your response on line 1 with EXACTLY ONE of: CONSENT | CONSENT-WITH-ADDENDUM | PARAMOUNT-OBJECTION — followed by 1-3 sentences explaining your verdict (if addendum, list concrete flag F-1; if paramount objection, state concrete harm-to-aim and fix)."
+                     "Respond concisely in <= 3 sentences.")]
+     (if delta?
+       (str "=== TURN DELTA (Phase: " (name (:obs/phase obs)) " | Round: " rnd " | Stage: " (name stage) ") ===\n"
+            (when (and (not blind?) (not (str/blank? recent)))
+              (str "New Peer Discussion:\n" recent "\n\n"))
+            task-line)
+       (str "=== SHARED VALUES (Bitecho) ===\n"
+            values-text
+            "\n\n=== YOUR DIGITAL TWIN PROMPT ===\n"
+            twin-prompt-text
+            "\n\n=== SIMULATION CONTEXT (ADVISORY ONLY; SIMULATED CONSENT IS NEVER REAL CONSENT) ===\n"
+            "Phase: " (name (:obs/phase obs)) " | Round: " rnd " | Stage: " (name stage)
+            (when blind? " | BLIND ROUND 1 (Peer Outputs Visible: [])")
+            "\n"
+            "Current Proposal:\n" (:obs/proposal-text obs) "\n\n"
+            (when (and (not blind?) (not (str/blank? recent)))
+              (str "Prior Circle Discussion:\n" recent "\n\n"))
+            task-line)))))
 
 (defn build-amendment-prompt
   "Pure deterministic prompt builder for the proposer's `:amendment-loop` rewrite.
@@ -142,7 +155,7 @@
          "You are rewriting the proposal after Round feedback so it resolves EVERY paramount objection and addendum flag concretely.\n\n"
          "Previous Proposal:\n" current-proposal "\n\n"
          "Circle Consent Objections & Addenda:\n" feedback "\n\n"
-         "Task: Output ONLY the complete, rewritten, self-contained proposal text (<= 3000 chars, tight and concrete: directly resolve every paramount objection and addendum flag with exact invariants, failure modes, and boundaries; preserve all stated non-goals, advisory-only boundary, and real Stage 2 review gates). Do NOT include meta-commentary or invoke tools.")))
+         "Task: Output ONLY the complete, rewritten, self-contained proposal text (<= 3000 chars, tight and concrete: directly resolve every paramount objection and addendum flag with exact invariants, failure modes, and boundaries; preserve all stated non-goals, advisory-only boundary, and real Stage 2 review gates). Do NOT include meta-commentary.")))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Consent Verdict Parser

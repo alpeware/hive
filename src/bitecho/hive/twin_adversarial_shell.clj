@@ -89,8 +89,14 @@
   (let [eff-patch-cid (or initial-patch-cid (env/sha256-str (or initial-patch-text "")))
         eff-prop-cid (or proposal-cid (env/sha256-str (or spec-text "")))
         ports (or reviewer-ports
-                  {:security-reviewer (twin-runner/make-bwrap-agy-seat-port {:model-selector "gemini-4-neon-high"})
-                   :spec-parity-reviewer (twin-runner/make-bwrap-agy-seat-port {:model-selector "claude-opus-5-5-high"})})
+                  {:security-reviewer (twin-runner/make-streaming-agy-seat-port
+                                       {:seat-id :security-reviewer
+                                        :model-selector "gemini-4-neon-high"
+                                        :working-dir (or out-dir ".")})
+                   :spec-parity-reviewer (twin-runner/make-streaming-agy-seat-port
+                                          {:seat-id :spec-parity-reviewer
+                                           :model-selector "claude-opus-5-5-high"
+                                           :working-dir (or out-dir ".")})})
         st0 (adv/init-review-loop {:patch-cid eff-patch-cid
                                    :base-repo-hash base-repo-hash
                                    :proposal-cid eff-prop-cid
@@ -135,7 +141,9 @@
                                              :role rev-id
                                              :prompt-cid p-cid
                                              :prompt prompt
-                                             :response (:text resp)})]))
+                                             :response (:text resp)
+                                             :tool-calls (long (or (:tool-calls resp) 0))
+                                             :denied-actions (vec (or (:denied-actions resp) []))})]))
                           [st [] p-trace]
                           (:reviewers st))
                   req-rev (some #(when (= :request-revision (first %)) (second %)) effs-after)]
@@ -223,8 +231,14 @@
                     :base-repo-hash (:base-repo-hash opts)
                     :max-rounds (:max-rounds opts)
                     :severity-floor (:severity-floor opts)
-                    :reviewer-ports {:security-reviewer (twin-runner/make-bwrap-agy-seat-port {:model-selector (:security-model opts)})
-                                     :spec-parity-reviewer (twin-runner/make-bwrap-agy-seat-port {:model-selector (:parity-model opts)})}
+                    :reviewer-ports {:security-reviewer (twin-runner/make-streaming-agy-seat-port
+                                                         {:seat-id :security-reviewer
+                                                          :model-selector (:security-model opts)
+                                                          :working-dir (or (:out-dir opts) ".")})
+                                     :spec-parity-reviewer (twin-runner/make-streaming-agy-seat-port
+                                                            {:seat-id :spec-parity-reviewer
+                                                             :model-selector (:parity-model opts)
+                                                             :working-dir (or (:out-dir opts) ".")})}
                     :out-dir (:out-dir opts)})]
           (println (pr-str {:phase (:phase (:final-state res))
                             :round (:round (:final-state res))
