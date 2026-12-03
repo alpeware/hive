@@ -65,6 +65,79 @@
          sci-fn (sci/eval-string scorer-source {:deny ['eval 'load-string]})]
      (sci-fn summary))))
 
+(defn score-agent-payoffs
+  "New pure function deriving per-agent mixed-motive payoffs from `{:fabric :market :agent-states}` + settled utility log.
+   Generalizes net-ECH beyond the 3 LARG builders. Returns `{agent-id {:realized-utility double :net-ech long :survival? bool :sla-bps long :churned? bool}}`."
+  [trial-state realized-utilities]
+  (let [mkt (or (:market trial-state) {})
+        agent-states (or (:agent-states trial-state) {})
+        util-by-agent (cond
+                        (map? realized-utilities)
+                        (into {} (map (fn [[k v]] [k (double (or v 0.0))]) realized-utilities))
+
+                        (sequential? realized-utilities)
+                        (reduce (fn [acc entry]
+                                  (if-let [aid (:agent-id entry)]
+                                    (update acc aid (fnil + 0.0) (double (or (:realized-utility entry) 0.0)))
+                                    acc))
+                                {}
+                                realized-utilities)
+
+                        :else {})
+        earned-map (or (:per-provider-earned-revenue-ech mkt)
+                       (:larg-builder-earned-revenue-ech trial-state)
+                       {})
+        spend-map (or (:per-buyer-spend-ech mkt) {})
+        faucet-map (or (:per-buyer-faucet-replenished-ech mkt) {})
+        subfee-map (or (:per-provider-subnet-fees-ech mkt) {})
+        burn-map (or (:per-provider-protocol-burns-ech mkt) {})
+        builder-cf (or (:builder-cashflow trial-state) {})
+        offers-by-prov (group-by :provider-id (vals (or (:offers mkt) {})))
+        agent-ids (remove nil?
+                          (distinct (concat (keys agent-states)
+                                            (keys util-by-agent)
+                                            (keys earned-map)
+                                            (keys spend-map)
+                                            (keys faucet-map)
+                                            (keys subfee-map)
+                                            (keys burn-map)
+                                            (keys offers-by-prov)
+                                            (keys builder-cf))))]
+    (into {}
+          (map (fn [aid]
+                 (let [ast (get agent-states aid)
+                       ru (double (or (get util-by-agent aid) (:realized-utility ast) 0.0))
+                       cf (get builder-cf aid)
+                       net-ech (if (and (empty? mkt) (map? cf))
+                                 (- (+ (long (or (:earned-ech cf) 0))
+                                       (long (or (:replenished-ech cf) 0)))
+                                    (long (or (:buyer-spend-ech cf) 0))
+                                    (long (or (:subnet-fees-paid-ech cf) 0))
+                                    (long (or (:protocol-burns-paid-ech cf) 0)))
+                                 (- (+ (long (get earned-map aid 0))
+                                       (long (get faucet-map aid 0)))
+                                    (long (get spend-map aid 0))
+                                    (long (get subfee-map aid 0))
+                                    (long (get burn-map aid 0))))
+                       ever-entered? (if (contains? ast :ever-entered?)
+                                       (boolean (:ever-entered? ast))
+                                       (or (boolean (:churned? ast)) (contains? #{:bitecho :multi-home} (:home ast))))
+                       churned? (boolean (or (:churned? ast) (and ever-entered? (= :alt (:home ast)))))
+                       prov-offers (get offers-by-prov aid)
+                       sla-bps (if (seq prov-offers)
+                                 (long (Math/round (/ (double (reduce + 0 (map #(long (or (:attested-sla-bps %) 9500)) prov-offers)))
+                                                      (double (count prov-offers)))))
+                                 (long (Math/round (* 10000.0 (double (or (get-in ast [:beliefs :ema-sla]) 0.95))))))
+                       survival? (and (not churned?)
+                                      (or (empty? prov-offers)
+                                          (boolean (some #(= :active (:status %)) prov-offers))))]
+                   [aid {:realized-utility ru
+                         :net-ech net-ech
+                         :survival? survival?
+                         :sla-bps sla-bps
+                         :churned? churned?}])))
+          agent-ids)))
+
 (defn build-offline-eval-sidecar
   "Constructs a post-hoc offline evaluation sidecar linking a twin trace CID to the
    eventual real BIP receipt CID (never used as an in-episode reward)."

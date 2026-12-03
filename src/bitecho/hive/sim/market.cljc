@@ -323,6 +323,8 @@
     :gamma (double (or (:gamma opts) default-utility-gamma))
     :subnet-fee-bps (min max-commercial-subnet-fee-bps
                          (max 0 (long (or (:subnet-fee-bps opts) 100))))
+    :settlement-take-bps (min 200 (max 1 (long (or (:settlement-take-bps opts) 50))))
+    :settlement-take-bps-explicit? (contains? (or opts {}) :settlement-take-bps)
     :subnet-treasuries (or (:subnet-treasuries opts) {})
     :offers {}
     :pending-refunds []
@@ -905,50 +907,54 @@
 (defn- fund-endogenous-provider-stake
   "Funds a newly spawned endogenous Light Node with `min-node-stake-ech` (250,000 ECHO)
    from `vault:root/ecosystem-reserve` via real 2-of-5 multisig `vault/spend-vault` (grossing up
-   50 bps so net credited >= 250,000 ECHO) OR fallback `edge-fx-pool`, strictly conserving 42B."
-  [fabric provider-pubkey epoch edge-fx-pool]
-  (let [vid "vault:root/ecosystem-reserve"
-        v (get-in fabric [:state :vaults vid])
-        p-info (get-in fabric [:vault-puzzles vid])
-        ;; Gross up 50 bps so provider receives >= min-node-stake-ech (250,000 ECHO)
-        gross-amt (+ min-node-stake-ech (quot (* min-node-stake-ech 55) 10000) 10)
-        simon (get-in fabric [:light-nodes :founder-simon])
-        axiom (get-in fabric [:light-nodes :agent-axiom])]
-    (cond
-      (and v p-info simon axiom (>= (long (:balance v)) gross-amt))
-      (let [fab-acct (if (contains? (get-in fabric [:state :ledger]) provider-pubkey)
-                       fabric
-                       (assoc-in fabric [:state :ledger provider-pubkey]
-                                 (account/map->AccountState {:balance 0 :seq 0 :deps []})))
-            sol (fabric/build-multisig-vault-solution
-                 {:fabric fab-acct
-                  :vault-id vid
-                  :receiver-pubkey provider-pubkey
-                  :release-amount gross-amt
-                  :next-puzzle-hash (:puzzle-hash v)
-                  :signers [simon axiom]})
-            res (vault/spend-vault (:state fab-acct)
-                                   {:vault-id vid
-                                    :vault-seq (:vault-seq v)
-                                    :puzzle-source (:puzzle-source p-info)
-                                    :solution sol
-                                    :epoch (long epoch)})]
-        (if (:ok? res)
-          {:ok? true :fabric (assoc fab-acct :state (:state res)) :source :ecosystem-reserve}
-          {:ok? false :fabric fabric :source :ecosystem-reserve-failed}))
+   by `take-bps` so net credited >= 250,000 ECHO) OR fallback `edge-fx-pool`, strictly conserving 42B."
+  ([fabric provider-pubkey epoch edge-fx-pool]
+   (fund-endogenous-provider-stake fabric provider-pubkey epoch edge-fx-pool 50))
+  ([fabric provider-pubkey epoch edge-fx-pool take-bps]
+   (let [vid "vault:root/ecosystem-reserve"
+         v (get-in fabric [:state :vaults vid])
+         p-info (get-in fabric [:vault-puzzles vid])
+         clamped-bps (max 50 (min 200 (max 1 (long (or take-bps 50)))))
+         gross-amt (+ (long (Math/ceil (/ (double min-node-stake-ech)
+                                          (- 1.0 (/ (double clamped-bps) 10000.0)))))
+                      10)
+         simon (get-in fabric [:light-nodes :founder-simon])
+         axiom (get-in fabric [:light-nodes :agent-axiom])]
+     (cond
+       (and v p-info simon axiom (>= (long (:balance v)) gross-amt))
+       (let [fab-acct (if (contains? (get-in fabric [:state :ledger]) provider-pubkey)
+                        fabric
+                        (assoc-in fabric [:state :ledger provider-pubkey]
+                                  (account/map->AccountState {:balance 0 :seq 0 :deps []})))
+             sol (fabric/build-multisig-vault-solution
+                  {:fabric fab-acct
+                   :vault-id vid
+                   :receiver-pubkey provider-pubkey
+                   :release-amount gross-amt
+                   :next-puzzle-hash (:puzzle-hash v)
+                   :signers [simon axiom]})
+             res (vault/spend-vault (:state fab-acct)
+                                    {:vault-id vid
+                                     :vault-seq (:vault-seq v)
+                                     :puzzle-source (:puzzle-source p-info)
+                                     :solution sol
+                                     :epoch (long epoch)})]
+         (if (:ok? res)
+           {:ok? true :fabric (assoc fab-acct :state (:state res)) :source :ecosystem-reserve}
+           {:ok? false :fabric fabric :source :ecosystem-reserve-failed}))
 
-      (and edge-fx-pool (:pubkey edge-fx-pool) (:privkey edge-fx-pool))
-      (let [tx-res (apply-signed-transfer fabric
-                                          {:sender-pubkey (:pubkey edge-fx-pool)
-                                           :sender-privkey (:privkey edge-fx-pool)
-                                           :receiver-pubkey provider-pubkey
-                                           :amount min-node-stake-ech
-                                           :epoch (long epoch)
-                                           :receipt-id (str "rcpt-endo-stake-" epoch "-" (subs provider-pubkey 0 12))})]
-        {:ok? (:ok? tx-res) :fabric (:fabric tx-res) :source :edge-fx-pool})
+       (and edge-fx-pool (:pubkey edge-fx-pool) (:privkey edge-fx-pool))
+       (let [tx-res (apply-signed-transfer fabric
+                                           {:sender-pubkey (:pubkey edge-fx-pool)
+                                            :sender-privkey (:privkey edge-fx-pool)
+                                            :receiver-pubkey provider-pubkey
+                                            :amount min-node-stake-ech
+                                            :epoch (long epoch)
+                                            :receipt-id (str "rcpt-endo-stake-" epoch "-" (subs provider-pubkey 0 12))})]
+         {:ok? (:ok? tx-res) :fabric (:fabric tx-res) :source :edge-fx-pool})
 
-      :else
-      {:ok? false :fabric fabric :source :no-funding-source})))
+       :else
+       {:ok? false :fabric fabric :source :no-funding-source}))))
 
 (defn step-provider-entry-exit
   "V3 Endogenous Provider Entry & Exit:
@@ -961,7 +967,7 @@
    - Exit: when an endogenous provider stays unprofitable (`low-util-streak >= exit-streak-epochs`),
      marks it `:status :exited` and emits counted `:diagnose` `:provider-exited`."
   [fabric market {:keys [epoch entry-streak-epochs exit-streak-epochs max-endogenous-per-cap
-                         halted-subnets edge-fx-pool unit-mult]
+                         halted-subnets edge-fx-pool unit-mult provider-utilities settlement-take-bps]
                   :or {epoch 1
                        entry-streak-epochs 3
                        exit-streak-epochs 5
@@ -973,6 +979,8 @@
         exit-k (max 1 (long exit-streak-epochs))
         max-per-cap (max 1 (long max-endogenous-per-cap))
         u-mult (max 1 (long unit-mult))
+        take-bps (min 200 (max 1 (long (or settlement-take-bps (:settlement-take-bps market) 50))))
+        take-frac (/ (double take-bps) 10000.0)
         ;; 1. Update high/low utilization streaks on active non-halted offers
         streaked-offers
         (into {}
@@ -982,8 +990,15 @@
                        (let [u (double (or (:last-utilization o) 0.0))
                              price (double (or (:unit-price-ech o) 0))
                              mc (double (max 1 (long (or (:marginal-cost-ech o) 1))))
-                             hot? (and (> u 0.80) (> price (* 1.2 mc)))
-                             cold? (and (< u 0.20) (<= price mc))]
+                             min-price (/ mc (- 1.0 take-frac))
+                             prov-u (when provider-utilities
+                                      (or (get provider-utilities oid)
+                                          (get provider-utilities (:provider-id o))))
+                             hot? (and (> u 0.80)
+                                       (> price (* 1.2 min-price))
+                                       (or (nil? prov-u) (pos? (double prov-u))))
+                             cold? (or (and (< u 0.20) (<= price min-price))
+                                       (and (some? prov-u) (neg? (double prov-u)) (< u 0.40)))]
                          [oid (assoc o
                                      :high-util-streak (if hot? (inc (long (or (:high-util-streak o) 0))) 0)
                                      :low-util-streak (if cold? (inc (long (or (:low-util-streak o) 0))) 0))]))))
@@ -1033,7 +1048,7 @@
                      p-id (keyword (str "endo-prov-" (name ctype) "-" next-seq))
                      kp-info (fabric/derive-keypair (:master-rng fabric)
                                                     (str "market/endogenous-provider/" (name ctype) "/ep/" epoch "/seq/" next-seq))
-                     fund-res (fund-endogenous-provider-stake fabric (:pubkey-hex kp-info) epoch edge-fx-pool)]
+                     fund-res (fund-endogenous-provider-stake fabric (:pubkey-hex kp-info) epoch edge-fx-pool take-bps)]
                  (if-not (:ok? fund-res)
                    {:fabric fabric
                     :market (update-in market [:diagnostics :provider-entry-funding-failed] (fnil inc 0))
@@ -1196,6 +1211,19 @@
         ttl (max 1 (long (or (:escrow-ttl-epochs opts) 3)))
         subnet-fee-bps (min max-commercial-subnet-fee-bps
                             (max 0 (long (or (:subnet-fee-bps opts) (:subnet-fee-bps market) 0))))
+        fab-cfg-bps (or (get-in fabric [:state :settlement-take-bps])
+                        (get-in fabric [:state :config :settlement-take-bps]))
+        explicit-bps (or (:settlement-take-bps opts)
+                         (when (:settlement-take-bps-explicit? market) (:settlement-take-bps market)))
+        take-bps (min 200 (max 1 (long (or explicit-bps fab-cfg-bps (:settlement-take-bps market) 50))))
+        take-mismatch? (and (some? fab-cfg-bps) (some? explicit-bps) (not= (long fab-cfg-bps) take-bps))
+        mismatch-effects (if take-mismatch?
+                           [{:effect :diagnose
+                             :reason :settlement-take-mismatch
+                             :fabric-take-bps (long fab-cfg-bps)
+                             :resolved-take-bps take-bps
+                             :epoch ep}]
+                           [])
         faucet-dac-id (:faucet-dac-id opts)
         edge-fx-pool (:edge-fx-pool opts)
         halted (set (or (:halted-subnets opts) #{}))
@@ -1273,7 +1301,8 @@
                    delivery-prob (if (contains? halted subnet-id)
                                    0.0
                                    (double (or (:true-delivery-prob primary-offer) 0.98)))
-                   delivered? (< (crypto/next-double settle-rng) delivery-prob)]
+                   delivered? (< (crypto/next-double settle-rng) delivery-prob)
+                   task-units (max 1 (reduce + 0 (map #(long (or (:units %) 1)) orders)))]
                (if delivered?
                  (let [rel-rcpt {:receipt-id (str "rcpt-rel-" escrow-id)
                                  :type :release-intent
@@ -1291,6 +1320,7 @@
                                                         :provider-id (:provider-id (first orders))
                                                         :subnet-id subnet-id
                                                         :gross gross
+                                                        :task-units task-units
                                                         :orders orders
                                                         :offer-ids offer-ids})))
                  (-> acc
@@ -1302,6 +1332,7 @@
                                                 :provider-pubkey prov-pk
                                                 :subnet-id subnet-id
                                                 :amount gross
+                                                :task-units task-units
                                                 :expires-epoch expires-ep
                                                 :offer-ids offer-ids}))))))
          {:escrow-seq (long (:escrow-seq market 0))
@@ -1310,28 +1341,33 @@
           :new-pending []}
          batch-keys)
         ;; 5. Execute all matured refunds + locks + releases in ONE finalized block at real block-epoch = ep
+        fab-rep-cfg (-> fab-rep
+                        (assoc-in [:state :config :settlement-take-bps] take-bps)
+                        (assoc-in [:state :settlement-take-bps] take-bps))
         all-block-receipts (into ref-receipts batch-receipts)
         block-res (if (seq all-block-receipts)
-                    (fabric/apply-finalized-receipts fab-rep all-block-receipts ep)
-                    {:ok? true :fabric fab-rep :effects []})
+                    (fabric/apply-finalized-receipts fab-rep-cfg all-block-receipts ep)
+                    {:ok? true :fabric fab-rep-cfg :effects []})
         fab-settled (:fabric block-res)
         ;; 6. Update market stats for matured refunds & buyer replenishments
         mkt-with-pending (-> market
                              (assoc :escrow-seq escrow-seq
                                     :pending-refunds (into still-pending new-pending))
                              (update :per-buyer-faucet-replenished-ech
-                                     (fn [m] (merge-with + (or m {}) buyer-replenished))))
+                                     (fn [m] (merge-with + (or m {}) buyer-replenished)))
+                             (cond-> take-mismatch?
+                               (update-in [:diagnostics :settlement-take-mismatch] (fnil inc 0))))
         {:keys [market effects]} (apply-matured-refund-stats mkt-with-pending matured)
         ;; 7. Apply delivered batch stats + optional commercial subnet_fee signed transfers
         final-acc
         (reduce
-         (fn [acc {:keys [escrow-id buyer-id provider-pubkey provider-id subnet-id gross orders offer-ids]}]
+         (fn [acc {:keys [escrow-id buyer-id provider-pubkey provider-id subnet-id gross task-units orders offer-ids]}]
            (let [fab-cur (:fabric acc)
                  treas-pk (get-in (:market acc) [:subnet-treasuries subnet-id])
                  prov-priv (when (and (pos? subnet-fee-bps) treas-pk (not= treas-pk provider-pubkey))
                              (find-node-privkey fab-cur provider-pubkey))
-                 ;; Exact 50 bps protocol burn executed by state-machine on :release-intent
-                 proto-burn (if (pos? gross) (max 1 (quot (* gross 50) 10000)) 0)
+                 ;; Protocol burn in [1, 200] bps executed on :release-intent
+                 proto-burn (if (pos? gross) (max 1 (quot (* gross take-bps) 10000)) 0)
                  est-net (max 0 (- gross proto-burn))
                  raw-sub-fee (if (and prov-priv (pos? subnet-fee-bps))
                                (min est-net (quot (* gross subnet-fee-bps) 10000))
@@ -1363,7 +1399,7 @@
                                         (if reseller?
                                           (let [m-bps (max 0 (long (or (:reseller-margin-bps offer) 500)))
                                                 up-cost (quot (* og 10000) (+ 10000 m-bps))
-                                                o-burn (if (pos? og) (max 1 (quot (* og 50) 10000)) 0)
+                                                o-burn (if (pos? og) (max 1 (quot (* og take-bps) 10000)) 0)
                                                 o-sfee (if (pos? sub-fee-paid) (quot (* og subnet-fee-bps) 10000) 0)
                                                 net-m (max 0 (- og up-cost o-burn o-sfee))
                                                 vendor (or (:upstream-vendor offer) :unknown)]
@@ -1399,6 +1435,16 @@
                  (update :settled-batches inc)
                  (update :cleared-gmv-ech + gross)
                  (update :subnet-fees-ech + sub-fee-paid)
+                 (update :settled-outcomes conj {:outcome :settled
+                                                 :escrow-id escrow-id
+                                                 :buyer-id buyer-id
+                                                 :provider-id provider-id
+                                                 :subnet-id subnet-id
+                                                 :gross-ech gross
+                                                 :burn-ech proto-burn
+                                                 :take-bps take-bps
+                                                 :task-units (max 1 (long (or task-units (count orders) 1)))
+                                                 :order-count (count orders)})
                  (update :effects into (:effects fee-res)))))
          {:fabric fab-settled
           :market market
@@ -1407,7 +1453,19 @@
           :pending-timeouts (count new-pending)
           :cleared-gmv-ech 0
           :subnet-fees-ech 0
-          :effects (vec (concat rep-effects (:effects block-res) effects))}
+          :settled-outcomes (mapv (fn [m]
+                                    {:outcome :timeout
+                                     :escrow-id (:escrow-id m)
+                                     :buyer-id (:buyer-id m)
+                                     :provider-pubkey (:provider-pubkey m)
+                                     :subnet-id (:subnet-id m)
+                                     :gross-ech (long (or (:amount m) 0))
+                                     :burn-ech 0
+                                     :take-bps take-bps
+                                     :task-units (max 1 (long (or (:task-units m) (count (:offer-ids m)) 1)))
+                                     :order-count (count (:offer-ids m))})
+                                  matured)
+          :effects (vec (concat mismatch-effects rep-effects (:effects block-res) effects))}
          delivered-batches)]
     final-acc))
 

@@ -29,6 +29,7 @@
             [bitecho.hive.rolling-upgrade-sim :as rolling-upgrade]
             [bitecho.hive.sim.fabric :as fabric]
             [bitecho.hive.sim.market :as market]
+            [bitecho.hive.sim.utility :as utility]
             [bitecho.light-node.core :as light-node]
             [bitecho.state-machine :as state-machine]
             [clojure.string :as str]))
@@ -131,7 +132,7 @@
    `:subnet/parent-id \"bitecho.org/infra\"`) + verified `circle/create-entity-descriptor`
    (with dedicated `:vault-id`), populates it with a real Ed25519 Light Node provider +
    dedicated subnet treasury + capability offers."
-  [fabric market {:keys [subnet-id epoch capability-types provider-node-id unit-mult]}]
+  [fabric market {:keys [subnet-id epoch capability-types provider-node-id unit-mult settlement-take-bps]}]
   (let [master-rng (:master-rng fabric)
         net-uri (:network-uri fabric)
         gen-cid (:network-genesis-cid fabric)
@@ -209,7 +210,7 @@
                                 :gate/admission :allowlist
                                 :gate/trust-anchors anchors}
                   :subnet/economy {:economy/mode :full-settlement
-                                   :economy/settlement-take-bps 50}
+                                   :economy/settlement-take-bps (utility/clamp-take-bps settlement-take-bps)}
                   :subnet/replication {:replication/pointers :streamlet-bft
                                        :replication/blobs :eager-push}}
         pol (assoc base-pol :subnet/genesis-policy-cid (subnet/policy-cid base-pol))
@@ -341,6 +342,9 @@
         lead-ep (:validator-activation-lead-epochs scaled-cfg)
         p-cliff (:partner-cliff-epochs scaled-cfg)
         p-vest (:partner-vest-epochs scaled-cfg)
+        take-bps (utility/clamp-take-bps (:settlement-take-bps scaled-cfg))
+        burn-fee-ech (max 0 (long (or (:burn-fee-ech scaled-cfg) 0)))
+        relay-fee-ech (max 0 (long (or (:relay-fee-ech scaled-cfg) 0)))
         ;; 1. Issue Ecosystem Faucet DAC for closed-loop buyer liquidity (BIP-026 B1 signed)
         dac-params {:dac-id "faucet-dac"
                     :vault-id "vault:root/ecosystem-faucet"
@@ -359,6 +363,7 @@
         dac-res (vault/issue-vault-spend-dac
                  (-> st0
                      (assoc :bootstrap-sunset-epoch sunset-ep
+                            :settlement-take-bps take-bps
                             :treasury-pubkey oracle-pk
                             :treasury-privkey oracle-priv
                             :validators validator-pks
@@ -366,6 +371,11 @@
                      (assoc-in [:config :treasury-trailing-epochs] trailing-ep)
                      (assoc-in [:config :bootstrap-sunset-epoch] sunset-ep)
                      (assoc-in [:config :validator-activation-lead-epochs] lead-ep)
+                     (assoc-in [:config :settlement-take-bps] take-bps)
+                     (assoc-in [:config :burn-fee-ech] burn-fee-ech)
+                     (assoc-in [:config :relay-fee-ech] relay-fee-ech)
+                     (assoc-in [:config :min-signaling-burn] burn-fee-ech)
+                     (assoc-in [:config :burn-floor] burn-fee-ech)
                      (assoc-in [:config :treasury-pubkey] oracle-pk)
                      (assoc-in [:config :treasury-privkey] oracle-priv)
                      (assoc-in [:config :validators] validator-pks)
@@ -412,6 +422,7 @@
                                       :alpha (:utility-alpha opts)
                                       :beta (:utility-beta opts)
                                       :subnet-fee-bps (or (:subnet-fee-bps opts) 100)
+                                      :settlement-take-bps (utility/clamp-take-bps (:settlement-take-bps scaled-cfg))
                                       :subnet-treasuries sub-treasuries})
         base-offers
         [;; root/markets/larg-tac
@@ -519,8 +530,10 @@
                :true-delivery-prob 0.50})
              m1)
         ;; Charter base commercial subnet instances
+        take-bps (utility/clamp-take-bps (:settlement-take-bps scaled-cfg))
         fab1 (reduce (fn [f sid]
-                       (:fabric (charter-commercial-subnet f m2 {:subnet-id sid :epoch 0 :capability-types [] :unit-mult u-mult})))
+                       (:fabric (charter-commercial-subnet f m2 {:subnet-id sid :epoch 0 :capability-types []
+                                                                 :unit-mult u-mult :settlement-take-bps take-bps})))
                      fab
                      base-commercial-subnets)
         ;; V4: Spawn deterministic reseller agents (OpenRouter, GCP Compute/Storage, AWS Egress)
@@ -530,11 +543,32 @@
         ;; Charter any extra commercial subnets (testing cross-subnet PRNG isolation)
         [fab2 m3]
         (reduce (fn [[f m] sid]
-                  (let [ch (charter-commercial-subnet f m {:subnet-id sid :epoch 0 :capability-types [:llm-inference :tac-auction-agent] :unit-mult u-mult})]
+                  (let [ch (charter-commercial-subnet f m {:subnet-id sid :epoch 0 :capability-types [:llm-inference :tac-auction-agent]
+                                                           :unit-mult u-mult :settlement-take-bps (:settlement-take-bps scaled-cfg)})]
                     [(:fabric ch) (:market ch)]))
                 [fab-res m-res]
-                (or (:extra-commercial-subnets opts) []))]
-    {:fabric fab2 :market m3 :scaled-cfg scaled-cfg}))
+                (or (:extra-commercial-subnets opts) []))
+        u-opts (:utility-opts opts)
+        arch-mix (vec (or (:archetype-mix u-opts) utility/core-archetypes))
+        buyer-ids [:builder-larg-1 :builder-larg-2 :builder-larg-3 :angel-g4-1 :founder-simon]
+        prov-ids (distinct (keep :provider-id (vals (:offers m3))))
+        all-agent-ids (vec (distinct (concat buyer-ids prov-ids)))
+        agent-states
+        (into {}
+              (map-indexed
+               (fn [idx aid]
+                 (let [arch (nth arch-mix (mod idx (count arch-mix)))
+                       p-rng (crypto/fork-random (:master-rng fab2) (str "utility/profile/" (name aid)))
+                       prof (utility/sample-agent-utility-profile arch p-rng u-opts)]
+                   [aid {:agent-id aid
+                         :profile prof
+                         :beliefs {:ema-sla 0.95 :ema-lat-ms 400.0 :ema-cost 150.0 :ema-rho 0.5 :obs-count 0}
+                         :home :bitecho
+                         :ever-entered? true
+                         :churned? false
+                         :realized-utility 0.0}]))
+               all-agent-ids))]
+    {:fabric fab2 :market m3 :scaled-cfg scaled-cfg :agent-states agent-states}))
 
 ;; =============================================================================
 ;; 5. Per-Epoch Protocol Infra, NetworkBus, Demand, Treasury & SLA Partner Vesting
@@ -722,6 +756,160 @@
               :budget-ech 1000000000}))
       reqs-with-rent)))
 
+(defn- ensure-provider-profiles
+  "Deterministically samples utility profiles for any newly spawned providers not yet in `agent-states`."
+  [fab mkt agent-states utility-opts]
+  (let [arch-mix (vec (or (:archetype-mix utility-opts) utility/core-archetypes))
+        new-pids (remove #(or (nil? %) (contains? agent-states %))
+                         (distinct (keep :provider-id (vals (:offers mkt)))))]
+    (reduce (fn [states pid]
+              (let [idx (count states)
+                    arch (nth arch-mix (mod idx (count arch-mix)))
+                    p-rng (crypto/fork-random (:master-rng fab) (str "utility/profile/" (name pid)))
+                    prof (utility/sample-agent-utility-profile arch p-rng utility-opts)]
+                (assoc states pid {:agent-id pid
+                                   :profile prof
+                                   :beliefs {:ema-sla 0.95 :ema-lat-ms 400.0 :ema-cost 150.0 :ema-rho 0.5 :obs-count 0}
+                                   :home :bitecho
+                                   :ever-entered? true
+                                   :churned? false
+                                   :realized-utility 0.0})))
+            agent-states
+            (sort new-pids))))
+
+(defn- build-market-obs
+  [fab mkt scaled-cfg halted-subs]
+  (let [halted (set (or halted-subs #{}))
+        active-offers (filter #(and (= :active (:status %))
+                                    (not (contains? halted (:subnet-id %))))
+                              (vals (:offers mkt)))
+        n-active (max 1 (count (distinct (map :provider-pubkey active-offers))))
+        avg-price (if (seq active-offers)
+                    (/ (double (reduce + 0 (map #(long (or (:unit-price-ech %) 150)) active-offers)))
+                       (double (count active-offers)))
+                    150.0)
+        avg-sla (if (seq active-offers)
+                  (long (Math/round (/ (double (reduce + 0 (map #(long (or (:attested-sla-bps %) 9500)) active-offers)))
+                                       (double (count active-offers)))))
+                  9500)
+        avg-util (if (seq active-offers)
+                   (/ (double (reduce + 0.0 (map #(double (or (:last-utilization %) 0.5)) active-offers)))
+                      (double (count active-offers)))
+                   0.5)
+        take-bps (utility/clamp-take-bps (:settlement-take-bps scaled-cfg))
+        buyer-burn (+ (double (or (:burn-fee-ech scaled-cfg) 0.0))
+                      (double (or (:relay-fee-ech scaled-cfg) 0.0)))]
+    {:attested-sla-bps avg-sla
+     :price-ech avg-price
+     :settlement-take-bps take-bps
+     :burn-ech buyer-burn
+     :subsidy-ech (double (or (:subsidy-ech scaled-cfg) 0.0))
+     :lat-ms (utility/derive-market-lat-ms (:bus fab) :standard)
+     :n-active n-active
+     :rho avg-util}))
+
+(defn- apply-buyer-utility-demand-hook
+  "Hook 1 (HIVE-BIP-003 §4): evaluates buyer `utility/decide-participation` before clearing,
+   scaling cross-company demand units by `:bitecho-share` and collecting `INV-7` `:diagnose` effects."
+  [fab mkt ep scaled-cfg halted-subs agent-states raw-reqs utility-opts]
+  (let [m-obs (assoc (build-market-obs fab mkt scaled-cfg halted-subs) :use-beliefs? true)
+        buyer-ids (distinct (keep #(when (not= :intra-company (:traffic-scope %)) (:buyer-id %)) raw-reqs))
+        {:keys [states shares effects]}
+        (reduce
+         (fn [acc bid]
+           (if-let [ast (get (:states acc) bid)]
+             (let [b-rng (crypto/fork-random (:master-rng fab) (str "utility/buyer/" (name bid) "/ep/" ep))
+                   dec-res (utility/decide-participation (:profile ast) (:beliefs ast) (:home ast)
+                                                         m-obs (:u-alt utility-opts) b-rng utility-opts)
+                   ever? (boolean (or (:ever-entered? ast)
+                                      (contains? #{:bitecho :multi-home} (:home ast))
+                                      (contains? #{:enter :stay :multi-home} (:decision dec-res))))
+                   ast' (assoc ast
+                               :home (:next-home dec-res)
+                               :ever-entered? ever?
+                               :churned? (and ever? (= :alt (:next-home dec-res)))
+                               :last-decision (:decision dec-res)
+                               :last-bitecho-share (:bitecho-share dec-res))]
+               (-> acc
+                   (assoc-in [:states bid] ast')
+                   (assoc-in [:shares bid] (:bitecho-share dec-res))
+                   (update :effects into (:effects dec-res))))
+             acc))
+         {:states agent-states :shares {} :effects []}
+         buyer-ids)
+        scaled-reqs
+        (reduce
+         (fn [acc req]
+           (if (= :intra-company (:traffic-scope req))
+             (conj acc req)
+             (let [sh (double (get shares (:buyer-id req) 1.0))
+                   orig-u (long (or (:units req) 1))
+                   new-u (long (Math/round (* (double orig-u) sh)))]
+               (if (pos? new-u)
+                 (conj acc (assoc req
+                                  :units new-u
+                                  :budget-ech (* (long (or (:max-wtp-ech req) 150)) new-u)))
+                 acc))))
+         []
+         raw-reqs)]
+    {:reqs scaled-reqs :agent-states states :market-obs m-obs :effects effects}))
+
+(defn- apply-post-settlement-utility-hook
+  "Hook 2 (HIVE-BIP-003 §4): computes realized per-task utility from `settled-outcomes`,
+   updates buyer EMA beliefs via `utility/update-agent-beliefs`, updates provider realized utility,
+   and computes post-drift provider `U_i^prov`."
+  [mkt settled-outcomes m-obs agent-states realized-utilities utility-opts]
+  (let [buyer-burn (double (or (:burn-ech m-obs) 0.0))
+        {:keys [states r-utils]}
+        (reduce
+         (fn [acc out]
+           (let [bid (:buyer-id out)
+                 pid (:provider-id out)
+                 task-units (max 1 (long (or (:task-units out) (:order-count out) 1)))
+                 unit-p (/ (double (or (:gross-ech out) 0)) (double task-units))
+                 acc1 (if-let [ast (get (:states acc) bid)]
+                        (let [u-obs (assoc m-obs :price-ech unit-p :burn-ech buyer-burn)
+                              ru (utility/evaluate-agent-utility (:profile ast) (:beliefs ast) u-obs (:outcome out))
+                              total-ru (* (double task-units) ru)
+                              cost-ech (if (= :timeout (:outcome out)) buyer-burn (+ unit-p buyer-burn))
+                              b' (utility/update-agent-beliefs (:beliefs ast)
+                                                               {:outcome (:outcome out)
+                                                                :lat-ms (:lat-ms m-obs)
+                                                                :cost-ech cost-ech
+                                                                :rho (:rho m-obs)}
+                                                               utility-opts)
+                              ast' (-> ast
+                                       (assoc :beliefs b')
+                                       (update :realized-utility (fnil + 0.0) total-ru))]
+                          (-> acc
+                              (assoc-in [:states bid] ast')
+                              (update-in [:r-utils bid] (fnil + 0.0) total-ru)))
+                        acc)]
+             (if (and (= :settled (:outcome out)) pid (contains? (:states acc1) pid))
+               (let [past (get (:states acc1) pid)
+                     p-ru (* (double task-units)
+                             (utility/evaluate-agent-utility (:profile past) (:beliefs past)
+                                                             (assoc m-obs :price-ech unit-p) :provide))]
+                 (-> acc1
+                     (update-in [:states pid :realized-utility] (fnil + 0.0) p-ru)
+                     (update-in [:r-utils pid] (fnil + 0.0) p-ru)))
+               acc1)))
+         {:states agent-states :r-utils realized-utilities}
+         settled-outcomes)
+        prov-utils
+        (into {}
+              (keep (fn [[oid o]]
+                      (when (= :active (:status o))
+                        (when-let [ast (get states (:provider-id o))]
+                          (let [p-obs (assoc m-obs
+                                             :price-ech (double (or (:unit-price-ech o) 150))
+                                             :mc-ech (double (or (:marginal-cost-ech o) 60)))]
+                            [oid (utility/evaluate-agent-utility (:profile ast) (:beliefs ast) p-obs :provide)]))))
+                    (:offers mkt)))]
+    {:agent-states states
+     :realized-utilities r-utils
+     :provider-utilities prov-utils}))
+
 (defn- compute-subnet-sla-bps
   [market subnet-id halted-subnets infra-stats]
   (cond
@@ -899,9 +1087,9 @@
         u-mult (demand-unit-multiplier scaled-cfg)
         fab0 (-> (fabric/init-fabric {:seed seed})
                  (configure-fabric-for-lifecycle scaled-cfg))
-        {:keys [fabric market]} (init-dual-track-market fab0 scaled-cfg
-                                                        (assoc opts :scenario scenario
-                                                               :extra-commercial-subnets extra-commercial-subnets))
+        {:keys [fabric market agent-states]} (init-dual-track-market fab0 scaled-cfg
+                                                                     (assoc opts :scenario scenario
+                                                                            :extra-commercial-subnets extra-commercial-subnets))
         halt-start (scale-epoch-constant 10220 c) ;; ~M14
         halt-end (scale-epoch-constant 17520 c)   ;; ~M24
         organic-spawn-ep (scale-epoch-constant 4380 c) ;; ~M6
@@ -932,7 +1120,9 @@
            treas-stats init-treas-stats
            monthly-acc init-monthly
            all-conserved? true
-           g4-state {:onboarded? false :seed-closed? false :anchor-threshold (long g4-anchor-threshold)}]
+           g4-state {:onboarded? false :seed-closed? false :anchor-threshold (long g4-anchor-threshold)}
+           cur-agent-states agent-states
+           realized-utilities {}]
       (if (> ep n-epochs)
         (let [final-cons (fabric/verify-fabric-conservation fab)
               st (:state fab)
@@ -1048,6 +1238,8 @@
                                        (dissoc :infra-draws)
                                        (assoc :infra-rng-digest infra-digest))
                    :diagnostics merged-diags
+                   :agent-states cur-agent-states
+                   :realized-utilities realized-utilities
                    :state-root-cid (fabric/fabric-state-root-cid fab)}]
           (if return-fabric?
             (assoc out :fabric fab :market mkt)
@@ -1057,12 +1249,14 @@
         (let [;; 1. Route real signed envelope through NetworkBus (isolated PRNG stream)
               fab-bus (step-network-bus-epoch fab ep)
               ;; 2. Dynamic organic commercial subnet spawn in :high-velocity-commercial & :reseller-saas-reach-growth
+              take-bps (utility/clamp-take-bps (:settlement-take-bps scaled-cfg))
               [fab-dyn mkt-dyn]
               (cond
                 (and (= :high-velocity-commercial scenario) (= ep organic-spawn-ep))
                 (let [ch (charter-commercial-subnet fab-bus mkt {:subnet-id "root/markets/organic-agent-x"
                                                                  :epoch ep
                                                                  :unit-mult u-mult
+                                                                 :settlement-take-bps take-bps
                                                                  :capability-types [:llm-inference :web-search-extract :sandbox-compute :tac-auction-agent :storage-bytes-at-rest]})]
                   [(:fabric ch) (:market ch)])
 
@@ -1070,11 +1264,13 @@
                 (let [ch (charter-commercial-subnet fab-bus mkt {:subnet-id "root/markets/saas-reach-hub"
                                                                  :epoch ep
                                                                  :unit-mult u-mult
+                                                                 :settlement-take-bps take-bps
                                                                  :capability-types [:saas-api-call :llm-inference :sandbox-compute :web-search-extract :bandwidth-bytes-in-motion]})]
                   [(:fabric ch) (:market ch)])
 
                 :else
                 [fab-bus mkt])
+              agent-states-dyn (ensure-provider-profiles fab-dyn mkt-dyn cur-agent-states (:utility-opts opts))
               ;; 3. Commercial subnet halt injection (INV-5)
               halted-subs (if (and (= :subnet-halt-fault-isolation scenario)
                                    (>= ep halt-start)
@@ -1084,19 +1280,35 @@
               ;; 4. Endogenous capability market clearing + single-block batch HTLC settlement
               mkt-burn-before (long (or (:market-burned-ech fab-dyn) 0))
               cap-gmv-before (or (:per-capability-gmv-ech mkt-dyn) {})
-              reqs (generate-epoch-demand fab-dyn scenario ep scaled-cfg)
-              clear-res (market/clear-market-epoch mkt-dyn reqs {:epoch ep :halted-subnets halted-subs})
+              raw-reqs (generate-epoch-demand fab-dyn scenario ep scaled-cfg)
+              hook1 (apply-buyer-utility-demand-hook fab-dyn mkt-dyn ep scaled-cfg halted-subs agent-states-dyn raw-reqs (:utility-opts opts))
+              reqs (:reqs hook1)
+              mkt-with-u-diags (reduce (fn [m eff]
+                                         (if-let [r (:reason eff)]
+                                           (update-in m [:diagnostics r] (fnil inc 0))
+                                           m))
+                                       mkt-dyn
+                                       (:effects hook1))
+              clear-res (market/clear-market-epoch mkt-with-u-diags reqs {:epoch ep :halted-subnets halted-subs})
               settle-res (market/settle-cleared-batches
                           fab-dyn (:market clear-res) (:cleared clear-res)
                           {:epoch ep
                            :escrow-ttl-epochs (:escrow-ttl-epochs scaled-cfg)
+                           :settlement-take-bps take-bps
                            :faucet-dac-id "faucet-dac"
                            :halted-subnets halted-subs})
               fab-mkt (:fabric settle-res)
               mkt-settled (:market settle-res)
               ;; 4b. V3 Secular cost drift (-20%/yr compute-bound, +6%/yr expertise-bound)
-              ;;     & Endogenous provider entry/exit (42B conserved)
+              ;;     & Post-settlement utility Hook 2 + Endogenous provider entry/exit (42B conserved)
               mkt-drifted (market/step-secular-cost-drift mkt-settled {:time-compression-factor c})
+              m-obs-post (build-market-obs fab-mkt mkt-drifted scaled-cfg halted-subs)
+              hook2 (apply-post-settlement-utility-hook mkt-drifted
+                                                        (:settled-outcomes settle-res)
+                                                        m-obs-post
+                                                        (:agent-states hook1)
+                                                        realized-utilities
+                                                        (:utility-opts opts))
               ee-res (market/step-provider-entry-exit
                       fab-mkt mkt-drifted
                       {:epoch ep
@@ -1104,9 +1316,12 @@
                        :exit-streak-epochs 5
                        :max-endogenous-per-cap 3
                        :halted-subnets halted-subs
+                       :settlement-take-bps take-bps
+                       :provider-utilities (:provider-utilities hook2)
                        :unit-mult u-mult})
               fab-ee (:fabric ee-res)
               mkt-next (:market ee-res)
+              agent-states-next (ensure-provider-profiles fab-ee mkt-next (:agent-states hook2) (:utility-opts opts))
               ;; 5. Protocol subnet infra step (isolated PRNG stream + real :rotate-validator-set)
               infra-res (step-protocol-infra-epoch fab-ee ep scaled-cfg infra-stats)
               fab-infra (:fabric infra-res)
@@ -1162,27 +1377,45 @@
                  tstats-next
                  monthly-next
                  (and all-conserved? ep-cons-ok?)
-                 g4-next))))))
+                 g4-next
+                 agent-states-next
+                 (:realized-utilities hook2)))))))
 
 (defn run-scenario-sweep
-  "Runs a deterministic CRN multi-scenario sweep across `scenarios` and `seeds`."
-  [{:keys [scenarios seeds time-compression-factor epochs g4-anchor-threshold]
+  "Runs a deterministic CRN multi-scenario sweep across `scenarios`, `seeds`, and optional `:utility-grid`."
+  [{:keys [scenarios seeds time-compression-factor epochs g4-anchor-threshold
+           utility-grid robustness-survival-threshold theta]
     :or {scenarios all-scenarios
          seeds [20261124]
          time-compression-factor 72
          epochs 450
-         g4-anchor-threshold 2}}]
-  (let [results (vec (for [scen scenarios
-                           s seeds]
+         g4-anchor-threshold 2
+         robustness-survival-threshold 0.80}}]
+  (let [u-configs (if (seq utility-grid) utility-grid [nil])
+        results (vec (for [scen scenarios
+                           s seeds
+                           u-cfg u-configs]
                        (run-full-network-trial
-                        {:scenario scen
-                         :seed s
-                         :time-compression-factor time-compression-factor
-                         :epochs epochs
-                         :g4-anchor-threshold g4-anchor-threshold})))]
+                        (cond-> {:scenario scen
+                                 :seed s
+                                 :time-compression-factor time-compression-factor
+                                 :epochs epochs
+                                 :g4-anchor-threshold g4-anchor-threshold}
+                          theta (assoc :theta theta)
+                          u-cfg (assoc :utility-opts u-cfg)))))
+        survived (count (filter #(and (:all-epochs-conserved? %)
+                                      (pos? (long (or (:cleared-orders %) 0))))
+                                results))
+        survival-rate (if (seq results)
+                        (/ (double survived) (double (count results)))
+                        0.0)
+        thresh (double robustness-survival-threshold)]
     {:scenarios (vec scenarios)
      :seeds (vec seeds)
      :time-compression-factor (long time-compression-factor)
      :epochs (long epochs)
+     :robustness-survival-threshold thresh
+     :survival-rate survival-rate
+     :robustness-pass? (>= survival-rate thresh)
      :all-conserved? (every? :all-epochs-conserved? results)
      :results results}))

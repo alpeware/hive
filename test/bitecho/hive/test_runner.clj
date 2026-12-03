@@ -10,6 +10,7 @@
             [bitecho.hive.sim-fabric-test]
             [bitecho.hive.sim-lifecycle-test]
             [bitecho.hive.sim-market-test]
+            [bitecho.hive.sim-utility-test]
             [bitecho.hive.top-loop-test]
             [bitecho.hive.trace-viz-test]
             [bitecho.hive.twin-coordinator-test]
@@ -28,6 +29,7 @@
    'bitecho.hive.sim-fabric-test
    'bitecho.hive.sim-lifecycle-test
    'bitecho.hive.sim-market-test
+   'bitecho.hive.sim-utility-test
    'bitecho.hive.trace-viz-test
    'bitecho.hive.twin-coordinator-test
    'bitecho.hive.twin-stage1-test])
