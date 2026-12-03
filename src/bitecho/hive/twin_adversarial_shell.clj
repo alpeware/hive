@@ -89,8 +89,9 @@
   (let [eff-patch-cid (or initial-patch-cid (env/sha256-str (or initial-patch-text "")))
         eff-prop-cid (or proposal-cid (env/sha256-str (or spec-text "")))
         owned-ports? (nil? reviewer-ports)
-        sec-dir (if out-dir (str out-dir "/reviewer-security") ".")
-        par-dir (if out-dir (str out-dir "/reviewer-spec-parity") ".")
+        base-dir (or out-dir (str (System/getProperty "java.io.tmpdir") "/hive-adv-review"))
+        sec-dir (str base-dir "/reviewer-security")
+        par-dir (str base-dir "/reviewer-spec-parity")
         ports (or reviewer-ports
                   {:security-reviewer (twin-runner/make-streaming-agy-seat-port
                                        {:seat-id :security-reviewer
@@ -233,22 +234,28 @@
       (do
         (when-not (and (:spec-file opts) (:patch-file opts))
           (throw (ex-info "Both --spec-file and --patch-file are required" opts)))
-        (let [res (run-adversarial-review-loop!
-                   {:spec-text (slurp (:spec-file opts))
-                    :initial-patch-text (slurp (:patch-file opts))
-                    :base-repo-hash (:base-repo-hash opts)
-                    :max-rounds (:max-rounds opts)
-                    :severity-floor (:severity-floor opts)
-                    :reviewer-ports {:security-reviewer (twin-runner/make-streaming-agy-seat-port
-                                                         {:seat-id :security-reviewer
-                                                          :model-selector (:security-model opts)
-                                                          :working-dir (or (:out-dir opts) ".")})
-                                     :spec-parity-reviewer (twin-runner/make-streaming-agy-seat-port
-                                                            {:seat-id :spec-parity-reviewer
-                                                             :model-selector (:parity-model opts)
-                                                             :working-dir (or (:out-dir opts) ".")})}
-                    :out-dir (:out-dir opts)})]
-          (println (pr-str {:phase (:phase (:final-state res))
-                            :round (:round (:final-state res))
-                            :audit-receipt-cid (:audit-receipt-cid res)}))))))
+        (let [base-dir (or (:out-dir opts) (str (System/getProperty "java.io.tmpdir") "/hive-adv-review"))
+              cli-ports {:security-reviewer (twin-runner/make-streaming-agy-seat-port
+                                             {:seat-id :security-reviewer
+                                              :model-selector (:security-model opts)
+                                              :working-dir (str base-dir "/reviewer-security")})
+                         :spec-parity-reviewer (twin-runner/make-streaming-agy-seat-port
+                                                {:seat-id :spec-parity-reviewer
+                                                 :model-selector (:parity-model opts)
+                                                 :working-dir (str base-dir "/reviewer-spec-parity")})}]
+          (try
+            (let [res (run-adversarial-review-loop!
+                       {:spec-text (slurp (:spec-file opts))
+                        :initial-patch-text (slurp (:patch-file opts))
+                        :base-repo-hash (:base-repo-hash opts)
+                        :max-rounds (:max-rounds opts)
+                        :severity-floor (:severity-floor opts)
+                        :reviewer-ports cli-ports
+                        :out-dir (:out-dir opts)})]
+              (println (pr-str {:phase (:phase (:final-state res))
+                                :round (:round (:final-state res))
+                                :audit-receipt-cid (:audit-receipt-cid res)})))
+            (finally
+              (doseq [[_ p] cli-ports]
+                (try (intel-port/stop-session! p) (catch Exception _ nil)))))))))
   (shutdown-agents))

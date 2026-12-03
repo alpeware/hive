@@ -207,3 +207,33 @@
       (is (= :fixed-point-pass (get-in res [:final-state :phase])))
       (is (= [4 3] (mapv :tool-calls (:prompt-trace res))))
       (is (= [[] [{:tool "write_file"}]] (mapv :denied-actions (:prompt-trace res)))))))
+
+(deftest axiom-m1-streaming-port-recovers-after-timeout-test
+  (testing "Axiom M1: after a timeout closes the session, the next turn cleanly restarts and resumes delta framing"
+    (let [calls (atom 0)
+          sent-reqs (atom [])
+          port (twin-runner/make-streaming-agy-seat-port
+                {:seat-id :axiom
+                 :model-selector "gemini-4-neon-high"
+                 :working-dir "/tmp/ws-m1"
+                 :send-fn (fn [req]
+                            (swap! sent-reqs conj req)
+                            (let [n (swap! calls inc)]
+                              (if (= 1 n)
+                                (throw (ex-info "Agy turn timed out" {:timed-out? true}))
+                                {:ok true
+                                 :events [{:event "result"
+                                           :result {:status "SUCCESS"
+                                                    :response (str "ok-" n)}}]})))})
+          r1 (intel-port/generate! port {:prompt "T1" :delta-prompt "D1"})
+          r2 (intel-port/generate! port {:prompt "T2" :delta-prompt "D2"})
+          r3 (intel-port/generate! port {:prompt "T3" :delta-prompt "D3"})]
+      (is (true? (:error r1)))
+      (is (= :twin-seat-timeout (:reason r1)))
+      (is (seq (:session-diagnostics r1)))
+      ;; Turn 2 restarts cleanly (turn-index 0 -> full prompt), Turn 3 uses delta mode!
+      (is (= "ok-2" (:text r2)))
+      (is (= false (:delta-mode? (nth @sent-reqs 1))))
+      (is (= "ok-3" (:text r3)))
+      (is (= true (:delta-mode? (nth @sent-reqs 2))))
+      (is (= "D3" (:prompt (nth @sent-reqs 2)))))))

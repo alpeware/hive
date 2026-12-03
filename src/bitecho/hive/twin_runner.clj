@@ -259,10 +259,19 @@
       (start-session! [this _] this)
       (generate! [_ req]
         (let [t0 (System/nanoTime)
-              cur-sess @sess-atom
+              cur-sess0 @sess-atom
+              ;; MEALY-BIP-002 Axiom M1: If prior turn closed the session on timeout/error,
+              ;; cleanly advance generation (:start -> :started) so subsequent turns never wedge.
+              cur-sess (if (= :closed (:phase cur-sess0))
+                         (let [[s1 _] (sb-session/transition cur-sess0 {:event :start})
+                               [s2 _] (sb-session/transition s1 {:event :started :generation (:generation s1)})]
+                           (reset! sess-atom s2)
+                           s2)
+                         cur-sess0)
               turn-idx (long (:turns-completed cur-sess))
-              [s-req _] (sb-session/transition cur-sess {:event :turn-request :prompt (:prompt req)})
+              [s-req req-effs] (sb-session/transition cur-sess {:event :turn-request :prompt (:prompt req)})
               _ (reset! sess-atom s-req)
+              req-diags (filterv #(= :diagnose (first %)) req-effs)
               agy-req (cond-> (agy/build-request (:prompt req)
                                                  (cond-> {:model model-selector
                                                           :seat-id seat-id
@@ -279,7 +288,8 @@
                   denied (vec (or (:denied-actions parsed) []))]
               (cond
                 (:error parsed)
-                (let [[s-err _] (sb-session/transition @sess-atom {:event :timeout :generation (:generation @sess-atom)})]
+                (let [[s-err err-effs] (sb-session/transition @sess-atom {:event :timeout :generation (:generation @sess-atom)})
+                      all-diags (into req-diags (filter #(= :diagnose (first %)) err-effs))]
                   (reset! sess-atom s-err)
                   {:error true
                    :reason :twin-seat-error
@@ -288,6 +298,7 @@
                    :model-ms ms
                    :tool-calls (long (or (:tool-calls parsed) 0))
                    :denied-actions denied
+                   :session-diagnostics all-diags
                    :diagnose {:effect :diagnose
                               :reason :twin-seat-error
                               :seat-id seat-id
@@ -295,9 +306,10 @@
                               :detail (str (:reason parsed))}})
 
                 (seq denied)
-                (let [[s-ok _] (sb-session/transition @sess-atom {:event :turn-response
-                                                                  :generation (:generation @sess-atom)
-                                                                  :text (str (:response parsed))})]
+                (let [[s-ok ok-effs] (sb-session/transition @sess-atom {:event :turn-response
+                                                                        :generation (:generation @sess-atom)
+                                                                        :text (str (:response parsed))})
+                      all-diags (into req-diags (filter #(= :diagnose (first %)) ok-effs))]
                   (reset! sess-atom s-ok)
                   {:error true
                    :reason :twin-seat-denied-action
@@ -307,6 +319,7 @@
                    :tool-calls (long (or (:tool-calls parsed) 0))
                    :denied-actions denied
                    :has-denied-actions? true
+                   :session-diagnostics all-diags
                    :diagnose {:effect :diagnose
                               :reason :twin-seat-denied-action
                               :seat-id seat-id
@@ -314,20 +327,23 @@
                               :denied-actions denied}})
 
                 :else
-                (let [[s-ok _] (sb-session/transition @sess-atom {:event :turn-response
-                                                                  :generation (:generation @sess-atom)
-                                                                  :text (str (:response parsed))})]
+                (let [[s-ok ok-effs] (sb-session/transition @sess-atom {:event :turn-response
+                                                                        :generation (:generation @sess-atom)
+                                                                        :text (str (:response parsed))})
+                      all-diags (into req-diags (filter #(= :diagnose (first %)) ok-effs))]
                   (reset! sess-atom s-ok)
-                  {:text (str (or (:response parsed) ""))
-                   :model model-selector
-                   :model-ms ms
-                   :tool-calls (long (or (:tool-calls parsed) 0))
-                   :denied-actions denied
-                   :has-denied-actions? false})))
+                  (cond-> {:text (str (or (:response parsed) ""))
+                           :model model-selector
+                           :model-ms ms
+                           :tool-calls (long (or (:tool-calls parsed) 0))
+                           :denied-actions denied
+                           :has-denied-actions? false}
+                    (seq all-diags) (assoc :session-diagnostics all-diags)))))
             (catch Exception e
               (let [ex-data-map (or (ex-data e) {})
                     reason (if (:timed-out? ex-data-map) :twin-seat-timeout :twin-seat-error)
-                    [s-err _] (sb-session/transition @sess-atom {:event :timeout :generation (:generation @sess-atom)})
+                    [s-err err-effs] (sb-session/transition @sess-atom {:event :timeout :generation (:generation @sess-atom)})
+                    all-diags (into req-diags (filter #(= :diagnose (first %)) err-effs))
                     ms (/ (- (System/nanoTime) t0) 1e6)]
                 (reset! sess-atom s-err)
                 {:error true
@@ -337,6 +353,7 @@
                  :model-ms ms
                  :tool-calls 0
                  :denied-actions []
+                 :session-diagnostics all-diags
                  :diagnose {:effect :diagnose
                             :reason reason
                             :seat-id seat-id
