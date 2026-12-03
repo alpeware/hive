@@ -126,6 +126,11 @@
                                                  (get (:seat-prompts st-p) actor "")
                                                  obs
                                                  blind?)
+            delta-prompt (proto/build-seat-turn-prompt (:values-text st-p)
+                                                       (get (:seat-prompts st-p) actor "")
+                                                       obs
+                                                       blind?
+                                                       {:delta? true})
             gen-num (:generation st-p)
             corr-id (proto/make-correlation-id (:run-id st-p) rnd stage actor gen-num)
             ep (get (:seat-endpoints st-p) actor)
@@ -138,7 +143,8 @@
                       :stage stage
                       :blind? blind?
                       :proposal-cid (:proposal-cid env-after-pass)
-                      :prompt prompt}
+                      :prompt prompt
+                      :delta-prompt delta-prompt}
             inflight {:kind :seat-turn
                       :correlation-id corr-id
                       :generation gen-num
@@ -427,7 +433,9 @@
                        :session-id (:session-id payload)
                        :envelope decoded}]
           [(assoc state :pending req-ctx :turn (inc (long (:turn state 0))))
-           {:llm-req [{:prompt (:prompt decoded)}]}])))
+           {:llm-req [(cond-> {:prompt (:prompt decoded)}
+                        (some? (:delta-prompt decoded))
+                        (assoc :delta-prompt (:delta-prompt decoded)))]}])))
 
     :model-reply
     (let [{:keys [from session-id envelope]} (:pending state)

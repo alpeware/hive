@@ -88,15 +88,18 @@
          templates adv/prompt-templates-v1}}]
   (let [eff-patch-cid (or initial-patch-cid (env/sha256-str (or initial-patch-text "")))
         eff-prop-cid (or proposal-cid (env/sha256-str (or spec-text "")))
+        owned-ports? (nil? reviewer-ports)
+        sec-dir (if out-dir (str out-dir "/reviewer-security") ".")
+        par-dir (if out-dir (str out-dir "/reviewer-spec-parity") ".")
         ports (or reviewer-ports
                   {:security-reviewer (twin-runner/make-streaming-agy-seat-port
                                        {:seat-id :security-reviewer
                                         :model-selector "gemini-4-neon-high"
-                                        :working-dir (or out-dir ".")})
+                                        :working-dir sec-dir})
                    :spec-parity-reviewer (twin-runner/make-streaming-agy-seat-port
                                           {:seat-id :spec-parity-reviewer
                                            :model-selector "claude-opus-5-5-high"
-                                           :working-dir (or out-dir ".")})})
+                                           :working-dir par-dir})})
         st0 (adv/init-review-loop {:patch-cid eff-patch-cid
                                    :base-repo-hash base-repo-hash
                                    :proposal-cid eff-prop-cid
@@ -104,116 +107,121 @@
                                    :max-rounds max-rounds
                                    :severity-floor severity-floor
                                    :max-revision-net-lines max-revision-net-lines
-                                   :prompt-cids (adv/prompt-template-cids templates)})
-        [final-state all-effects prompt-trace]
-        (loop [st st0
-               cur-patch (or initial-patch-text "")
-               cur-delta nil
-               prior-blockers []
-               eff-log []
-               p-trace []]
-          (cond
-            (adv/terminal? st)
-            [st eff-log p-trace]
+                                   :prompt-cids (adv/prompt-template-cids templates)})]
+    (try
+      (let [[final-state all-effects prompt-trace]
+            (loop [st st0
+                   cur-patch (or initial-patch-text "")
+                   cur-delta nil
+                   prior-blockers []
+                   eff-log []
+                   p-trace []]
+              (cond
+                (adv/terminal? st)
+                [st eff-log p-trace]
 
-            (= :reviewing (:phase st))
-            (let [round-num (:round st)
-                  gen-num (:generation st)
-                  [st-after effs-after p-trace']
-                  (reduce (fn [[s acc-effs acc-pt] rev-id]
-                            (let [port (get ports rev-id)
-                                  prompt (adv/build-reviewer-prompt rev-id {:spec-text spec-text
-                                                                            :patch-text cur-patch
-                                                                            :delta-patch-text cur-delta
-                                                                            :round round-num
-                                                                            :prior-findings prior-blockers
-                                                                            :templates templates})
-                                  p-cid (env/sha256-str prompt)
-                                  resp (intel-port/generate! port {:prompt prompt})
-                                  [s' effs] (adv/transition s {:type :submit-review
-                                                               :generation gen-num
-                                                               :reviewer-id rev-id
-                                                               :verdict-text (:text resp)})]
-                              [s'
-                               (into acc-effs effs)
-                               (conj acc-pt {:round round-num
-                                             :generation gen-num
-                                             :role rev-id
-                                             :prompt-cid p-cid
-                                             :prompt prompt
-                                             :response (:text resp)
-                                             :tool-calls (long (or (:tool-calls resp) 0))
-                                             :denied-actions (vec (or (:denied-actions resp) []))})]))
-                          [st [] p-trace]
-                          (:reviewers st))
-                  req-rev (some #(when (= :request-revision (first %)) (second %)) effs-after)]
-              (recur st-after
-                     cur-patch
-                     cur-delta
-                     (if req-rev (:blocking-findings req-rev) prior-blockers)
-                     (into eff-log effs-after)
-                     p-trace'))
+                (= :reviewing (:phase st))
+                (let [round-num (:round st)
+                      gen-num (:generation st)
+                      [st-after effs-after p-trace']
+                      (reduce (fn [[s acc-effs acc-pt] rev-id]
+                                (let [port (get ports rev-id)
+                                      prompt (adv/build-reviewer-prompt rev-id {:spec-text spec-text
+                                                                                :patch-text cur-patch
+                                                                                :delta-patch-text cur-delta
+                                                                                :round round-num
+                                                                                :prior-findings prior-blockers
+                                                                                :templates templates})
+                                      p-cid (env/sha256-str prompt)
+                                      resp (intel-port/generate! port {:prompt prompt})
+                                      [s' effs] (adv/transition s {:type :submit-review
+                                                                   :generation gen-num
+                                                                   :reviewer-id rev-id
+                                                                   :verdict-text (:text resp)})]
+                                  [s'
+                                   (into acc-effs effs)
+                                   (conj acc-pt {:round round-num
+                                                 :generation gen-num
+                                                 :role rev-id
+                                                 :prompt-cid p-cid
+                                                 :prompt prompt
+                                                 :response (:text resp)
+                                                 :tool-calls (long (or (:tool-calls resp) 0))
+                                                 :denied-actions (vec (or (:denied-actions resp) []))})]))
+                              [st [] p-trace]
+                              (:reviewers st))
+                      req-rev (some #(when (= :request-revision (first %)) (second %)) effs-after)]
+                  (recur st-after
+                         cur-patch
+                         cur-delta
+                         (if req-rev (:blocking-findings req-rev) prior-blockers)
+                         (into eff-log effs-after)
+                         p-trace'))
 
-            (= :revising (:phase st))
-            (if-not revise-fn
-              (let [[st-abort effs] (adv/transition st {:type :abort
-                                                        :generation (:generation st)
-                                                        :reason :no-revise-fn-supplied})]
-                [st-abort (into eff-log effs) p-trace])
-              (let [rev-prompt (adv/build-revision-prompt {:round (:round st)
-                                                           :blocking-findings prior-blockers
-                                                           :templates templates})
-                    rev-res (revise-fn {:round (:round st)
-                                        :generation (:generation st)
-                                        :blocking-findings prior-blockers
-                                        :revision-prompt rev-prompt
-                                        :patch-text cur-patch})
-                    next-patch (or (:patch-text rev-res) cur-patch)
-                    next-delta (or (:delta-patch-text rev-res) next-patch)
-                    next-cid (or (:patch-cid rev-res) (env/sha256-str next-patch))
-                    [st-after effs] (adv/transition st {:type :submit-revision
-                                                        :generation (:generation st)
-                                                        :patch-cid next-cid
-                                                        :diff-stats (:diff-stats rev-res)
-                                                        :ci-gates (:ci-gates rev-res)
-                                                        :summary (:summary rev-res)})
-                    p-trace' (conj p-trace {:round (:round st)
+                (= :revising (:phase st))
+                (if-not revise-fn
+                  (let [[st-abort effs] (adv/transition st {:type :abort
+                                                            :generation (:generation st)
+                                                            :reason :no-revise-fn-supplied})]
+                    [st-abort (into eff-log effs) p-trace])
+                  (let [rev-prompt (adv/build-revision-prompt {:round (:round st)
+                                                               :blocking-findings prior-blockers
+                                                               :templates templates})
+                        rev-res (revise-fn {:round (:round st)
                                             :generation (:generation st)
-                                            :role :author-revision
-                                            :prompt-cid (env/sha256-str rev-prompt)
-                                            :prompt rev-prompt
-                                            :diff-stats (:diff-stats rev-res)})]
-                (if (= :revising (:phase st-after))
-                  (let [[st-abort abort-effs] (adv/transition st-after {:type :abort
-                                                                        :generation (:generation st-after)
-                                                                        :reason :revision-rejected-fail-closed})]
-                    [st-abort (-> eff-log (into effs) (into abort-effs)) p-trace'])
-                  (recur st-after next-patch next-delta prior-blockers (into eff-log effs) p-trace'))))
+                                            :blocking-findings prior-blockers
+                                            :revision-prompt rev-prompt
+                                            :patch-text cur-patch})
+                        next-patch (or (:patch-text rev-res) cur-patch)
+                        next-delta (or (:delta-patch-text rev-res) next-patch)
+                        next-cid (or (:patch-cid rev-res) (env/sha256-str next-patch))
+                        [st-after effs] (adv/transition st {:type :submit-revision
+                                                            :generation (:generation st)
+                                                            :patch-cid next-cid
+                                                            :diff-stats (:diff-stats rev-res)
+                                                            :ci-gates (:ci-gates rev-res)
+                                                            :summary (:summary rev-res)})
+                        p-trace' (conj p-trace {:round (:round st)
+                                                :generation (:generation st)
+                                                :role :author-revision
+                                                :prompt-cid (env/sha256-str rev-prompt)
+                                                :prompt rev-prompt
+                                                :diff-stats (:diff-stats rev-res)})]
+                    (if (= :revising (:phase st-after))
+                      (let [[st-abort abort-effs] (adv/transition st-after {:type :abort
+                                                                            :generation (:generation st-after)
+                                                                            :reason :revision-rejected-fail-closed})]
+                        [st-abort (-> eff-log (into effs) (into abort-effs)) p-trace'])
+                      (recur st-after next-patch next-delta prior-blockers (into eff-log effs) p-trace'))))
 
-            :else
-            [st eff-log p-trace]))
-        md (adv/render-audit-log-markdown final-state)
-        rcid (adv/audit-receipt-cid final-state)
-        result {:final-state final-state
-                :effects all-effects
-                :prompt-trace prompt-trace
-                :audit-markdown md
-                :audit-receipt-cid rcid}]
-    (when out-dir
-      (.mkdirs (io/file out-dir))
-      (spit (io/file out-dir "adversarial-review-log.md") md)
-      (spit (io/file out-dir "adversarial-review-receipt.edn")
-            (pr-str {:audit-receipt-cid rcid
-                     :advisory-only? true
-                     :prompt-cids (:prompt-cids final-state)
-                     :phase (:phase final-state)
-                     :round (:round final-state)
-                     :max-rounds (:max-rounds final-state)
-                     :patch-cid (:patch-cid final-state)
-                     :history (:history final-state)
-                     :diagnostics (:diagnostics final-state)
-                     :prompt-trace prompt-trace})))
-    result))
+                :else
+                [st eff-log p-trace]))
+            md (adv/render-audit-log-markdown final-state)
+            rcid (adv/audit-receipt-cid final-state)
+            result {:final-state final-state
+                    :effects all-effects
+                    :prompt-trace prompt-trace
+                    :audit-markdown md
+                    :audit-receipt-cid rcid}]
+        (when out-dir
+          (.mkdirs (io/file out-dir))
+          (spit (io/file out-dir "adversarial-review-log.md") md)
+          (spit (io/file out-dir "adversarial-review-receipt.edn")
+                (pr-str {:audit-receipt-cid rcid
+                         :advisory-only? true
+                         :prompt-cids (:prompt-cids final-state)
+                         :phase (:phase final-state)
+                         :round (:round final-state)
+                         :max-rounds (:max-rounds final-state)
+                         :patch-cid (:patch-cid final-state)
+                         :history (:history final-state)
+                         :diagnostics (:diagnostics final-state)
+                         :prompt-trace prompt-trace})))
+        result)
+      (finally
+        (when owned-ports?
+          (doseq [[_ p] ports]
+            (try (intel-port/stop-session! p) (catch Exception _ nil))))))))
 
 (defn -main
   "CLI entrypoint for running a single-pass adversarial review audit (for multi-round
