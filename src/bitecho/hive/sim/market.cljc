@@ -840,11 +840,28 @@
       (let [;; 1. Try Ecosystem Faucet DAC (gross up ~1% to cover 50 bps take)
             fab1 (if (and faucet-dac-id (contains? (get-in fabric [:state :vault-spend-dacs]) faucet-dac-id))
                    (let [gross-req (max 200 (+ shortfall (quot shortfall 50) 100))
-                         dac-res (vault/spend-via-vault-dac (:state fabric)
+                         st (:state fabric)
+                         dac (get-in st [:vault-spend-dacs faucet-dac-id])
+                         holder-pk (:holder-pubkey dac)
+                         holder-node (some #(when (= (:pubkey-hex %) holder-pk) %)
+                                           (vals (:light-nodes fabric)))
+                         sig (when holder-node
+                               (fabric/sign-canonical-tuple
+                                holder-node
+                                (vault/dac-spend-signing-tuple
+                                 {:network-uri (:network-uri st)
+                                  :network-genesis-cid (:network-genesis-cid st)
+                                  :dac-id faucet-dac-id
+                                  :vault-id (:vault-id dac)
+                                  :receiver buyer-pubkey
+                                  :amount gross-req
+                                  :epoch ep})))
+                         dac-res (vault/spend-via-vault-dac st
                                                             {:dac-id faucet-dac-id
                                                              :receiver buyer-pubkey
                                                              :amount gross-req
-                                                             :epoch ep})]
+                                                             :epoch ep
+                                                             :signature sig})]
                      (if (:ok? dac-res)
                        (assoc fabric :state (:state dac-res))
                        fabric))

@@ -607,32 +607,33 @@
                    (update :finalized-blocks conj "p1-block-2")
                    (assoc :latest-finalized-block-hash "p1-block-2")))]
       (is (nil? (get-in st1 [:vaults "v-ignored"])))
-      (is (= 0 (:failed-receipts-count st1)))
-      ;; P1 split-brain falsifier: raw :release-intent incremented :epoch-settlement-takes (50) but :total-burned stayed 0!
+      ;; BIP-026 (a7b9defd): unauthorized :vault-create fails loudly & :release-intent credits :total-burned atomically
+      (is (= 1 (:failed-receipts-count st1)))
       (is (= 50 (get-in st2 [:epoch-settlement-takes 1])))
-      (is (= 0 (:total-burned st2)))
-      (is (false? (:ok? (vault/verify-7-bucket-conservation st2))))))
+      (is (= 50 (:total-burned st2)))
+      (is (true? (:ok? (vault/verify-7-bucket-conservation st2))))))
 
   (testing "P2: Hive scale-full-lifecycle-config enforces :validator-activation-lead-epochs >= 3 even for C >= 12"
     (let [scaled (lifecycle/scale-full-lifecycle-config {} 36)]
       (is (>= (:validator-activation-lead-epochs scaled) 3))))
 
-  (testing "P3: Raw f1eef45c puzzle/eval-puzzle rejects :allocate when :vault-mode? false"
+  (testing "P3: BIP-026 puzzle/eval-puzzle rejects :allocate when :vault-mode? false"
     (let [p-src "(fn [_env _sol] [{:type :allocate :target-vault-id \"vault:root/ecosystem\" :amount 100}])"
           res (puzzle/eval-puzzle p-src {} {:vault-mode? false :amount 100})]
       (is (false? (:valid? res)))
-      (is (= :invalid-puzzle-conditions (:error res)))))
+      (is (= :escrow-vault-condition-forbidden (:error res)))))
 
-  (testing "P4: Raw f1eef45c puzzle/eval-puzzle rejects boolean true in :vault-mode? true"
+  (testing "P4: BIP-026 puzzle/eval-puzzle rejects boolean true in :vault-mode? true"
     (let [p-src "(fn [_env _sol] true)"
           res (puzzle/eval-puzzle p-src {} {:vault-mode? true :amount 100})]
       (is (false? (:valid? res)))
       (is (= :vault-requires-explicit-conditions (:error res)))))
 
-  (testing "P5: Raw f1eef45c circle/dissolve-circle permits :custody-bucket mismatch whereas fabric/dissolve-circle-safe blocks it; encrypted envelope rejected by verify-entity-descriptor"
+  (testing "P5: BIP-026 circle/dissolve-circle AND fabric/dissolve-circle-safe both block :custody-bucket mismatch; encrypted envelope rejected by verify-entity-descriptor"
     (let [fab (fabric/init-fabric {:seed 505})
           st (:state fab)
-          founder-pk (get-in fab [:light-nodes :founder-simon :pubkey-hex])
+          founder (get-in fab [:light-nodes :founder-simon])
+          founder-pk (:pubkey-hex founder)
           ;; Create a synthetic child circle with :bootstrap vault pointing to :ecosystem parent vault
           c-vid "vault:root/temp-boot-child"
           st-with-child (-> st
@@ -641,15 +642,22 @@
                                                        :balance 5000 :vault-seq 1 :created-epoch 0 :status :active})
                             (assoc-in [:entity-descriptors "root/temp-boot-child"]
                                       {:entity-kind :circle :path "root/temp-boot-child" :vault-id c-vid}))
-          round {:lead-link-pubkey founder-pk :quorum-size 1 :ballots {founder-pk :consent}}
+          prop-cid (fabric/deterministic-cid "dissolve|root/temp-boot-child|vault:root/ecosystem-reserve")
+          round {:proposal-cid prop-cid
+                 :lead-link-pubkey founder-pk
+                 :quorum-size 1
+                 :ballots {founder-pk {:vote :consent
+                                       :signature (fabric/sign-canonical-tuple
+                                                   founder
+                                                   (circle/consent-ballot-signing-tuple prop-cid founder-pk :consent))}}}
           ctx {:advisory-twin-pubkeys (get-in fab [:state :advisory-twin-pubkeys])}
-          ;; Raw f1eef45c circle/dissolve-circle succeeds and launders :bootstrap principal into :ecosystem vault!
+          ;; BIP-026 circle/dissolve-circle now fails closed on :custody-bucket-mismatch
           raw-res (circle/dissolve-circle st-with-child
                                           {:circle-path "root/temp-boot-child"
                                            :parent-vault-id "vault:root/ecosystem-reserve"
                                            :consent-round round}
                                           ctx)
-          ;; Our fabric/dissolve-circle-safe fails closed with :custody-bucket-mismatch
+          ;; Our fabric/dissolve-circle-safe also fails closed with :custody-bucket-mismatch
           safe-res (fabric/dissolve-circle-safe st-with-child
                                                 {:circle-path "root/temp-boot-child"
                                                  :parent-vault-id "vault:root/ecosystem-reserve"
@@ -658,8 +666,8 @@
           ;; Encrypted envelope is rejected by circle/verify-entity-descriptor
           enc-env (get-in fab [:encrypted-descriptors "root/austin/advisors" :envelope])
           enc-verify (circle/verify-entity-descriptor enc-env {})]
-      (is (true? (:ok? raw-res)))
-      (is (= :ecosystem (get-in raw-res [:state :vaults "vault:root/ecosystem-reserve" :custody-bucket])))
+      (is (false? (:ok? raw-res)))
+      (is (= :custody-bucket-mismatch (:error raw-res)))
       (is (false? (:ok? safe-res)))
       (is (= :custody-bucket-mismatch (:error safe-res)))
       (is (false? (:ok? enc-verify)))

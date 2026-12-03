@@ -280,16 +280,26 @@
          :error err
          :fabric (update-in fabric [:diagnostics err] (fnil inc 0))
          :effects [diag]})
-      (let [simon-pk (get-in fabric [:light-nodes :founder-simon :pubkey-hex])
-            axiom-pk (get-in fabric [:light-nodes :agent-axiom :pubkey-hex])
+      (let [simon (get-in fabric [:light-nodes :founder-simon])
+            axiom (get-in fabric [:light-nodes :agent-axiom])
+            simon-pk (:pubkey-hex simon)
+            axiom-pk (:pubkey-hex axiom)
             ;; Ensure the dissolving descriptor points to child-vault-id if explicitly provided
             st0 (if (and child-vault-id (get-in st [:entity-descriptors circle-path]))
                   (assoc-in st [:entity-descriptors circle-path :vault-id] child-vault-id)
                   st)
-            round {:lead-link-pubkey simon-pk
+            prop-cid (fabric/deterministic-cid (str "dissolve|" circle-path "|" parent-vault-id))
+            round {:proposal-cid prop-cid
+                   :lead-link-pubkey simon-pk
                    :quorum-size 2
-                   :ballots {simon-pk :consent
-                             axiom-pk :consent}}
+                   :ballots {simon-pk {:vote :consent
+                                       :signature (fabric/sign-canonical-tuple
+                                                   simon
+                                                   (circle/consent-ballot-signing-tuple prop-cid simon-pk :consent))}
+                             axiom-pk {:vote :consent
+                                       :signature (fabric/sign-canonical-tuple
+                                                   axiom
+                                                   (circle/consent-ballot-signing-tuple prop-cid axiom-pk :consent))}}}
             ctx {:advisory-twin-pubkeys (get-in fabric [:state :advisory-twin-pubkeys])}
             res (fabric/dissolve-circle-safe st0
                                              {:circle-path circle-path
@@ -331,7 +341,21 @@
         lead-ep (:validator-activation-lead-epochs scaled-cfg)
         p-cliff (:partner-cliff-epochs scaled-cfg)
         p-vest (:partner-vest-epochs scaled-cfg)
-        ;; 1. Issue Ecosystem Faucet DAC for closed-loop buyer liquidity
+        ;; 1. Issue Ecosystem Faucet DAC for closed-loop buyer liquidity (BIP-026 B1 signed)
+        dac-params {:dac-id "faucet-dac"
+                    :vault-id "vault:root/ecosystem-faucet"
+                    :holder-pubkey simon-pk
+                    :max-per-epoch-bps 500
+                    :issued-epoch 0
+                    :expires-epoch (+ sunset-ep 20000)}
+        dac-tuple (vault/dac-issue-signing-tuple
+                   (assoc dac-params
+                          :network-uri (:network-uri st0)
+                          :network-genesis-cid (:network-genesis-cid st0)))
+        dac-sigs (fabric/sign-multisig-tuple
+                  [(get-in fab0 [:light-nodes :founder-simon])
+                   (get-in fab0 [:light-nodes :agent-axiom])]
+                  dac-tuple)
         dac-res (vault/issue-vault-spend-dac
                  (-> st0
                      (assoc :bootstrap-sunset-epoch sunset-ep
@@ -346,12 +370,7 @@
                      (assoc-in [:config :treasury-privkey] oracle-priv)
                      (assoc-in [:config :validators] validator-pks)
                      (assoc-in [:config :mesh-nodes] home-pks))
-                 {:dac-id "faucet-dac"
-                  :vault-id "vault:root/ecosystem-faucet"
-                  :holder-pubkey simon-pk
-                  :max-per-epoch-bps 500
-                  :issued-epoch 0
-                  :expires-epoch (+ sunset-ep 20000)})
+                 (assoc dac-params :root-signatures dac-sigs))
         st1 (:state dac-res)
         ;; 2. Rebuild each of the 7 Genesis Partner SLA sub-vault puzzles with scaled cliff & vest
         [st2 puzzles2]

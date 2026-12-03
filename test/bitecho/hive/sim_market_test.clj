@@ -274,15 +274,23 @@
   (testing "Underfunded buyer replenishes via real Ecosystem Faucet DAC (vault/spend-via-vault-dac) conserving 42B ECHO"
     (let [fab0 (fabric/init-fabric {:seed 88})
           buyer-pk (get-in fab0 [:light-nodes :angel-g4-1 :pubkey-hex])
-          ;; Issue faucet DAC on vault:root/ecosystem-faucet
+          ;; Issue faucet DAC on vault:root/ecosystem-faucet (BIP-026 B1 signed)
           faucet-holder (get-in fab0 [:light-nodes :founder-simon :pubkey-hex])
+          dac-params {:dac-id "faucet-dac"
+                      :vault-id "vault:root/ecosystem-faucet"
+                      :holder-pubkey faucet-holder
+                      :max-per-epoch-bps 500
+                      :issued-epoch 0
+                      :expires-epoch 1000}
+          dac-sigs (fabric/sign-multisig-tuple
+                    [(get-in fab0 [:light-nodes :founder-simon])
+                     (get-in fab0 [:light-nodes :agent-axiom])]
+                    (vault/dac-issue-signing-tuple
+                     (assoc dac-params
+                            :network-uri (get-in fab0 [:state :network-uri])
+                            :network-genesis-cid (get-in fab0 [:state :network-genesis-cid]))))
           dac-res (vault/issue-vault-spend-dac (:state fab0)
-                                               {:dac-id "faucet-dac"
-                                                :vault-id "vault:root/ecosystem-faucet"
-                                                :holder-pubkey faucet-holder
-                                                :max-per-epoch-bps 500
-                                                :issued-epoch 0
-                                                :expires-epoch 1000})
+                                               (assoc dac-params :root-signatures dac-sigs))
           fab1 (assoc fab0 :state (:state dac-res))
           rep (market/replenish-buyer-liquidity fab1 {:buyer-pubkey buyer-pk
                                                       :needed-ech 10000

@@ -275,6 +275,18 @@
      :outputs outputs
      :signatures sigs}))
 
+(defn sign-canonical-tuple
+  "Signs a Canonical Fressian `tuple` with `node`'s Ed25519 private key and returns lowercase hex."
+  [node tuple]
+  (str/lower-case (basalt/bytes->hex (crypto/sign-canonical (get-in node [:keypair :private]) tuple))))
+
+(defn sign-multisig-tuple
+  "Signs a Canonical Fressian `tuple` with each node in `signers`, returning `{pubkey-hex sig-hex}`."
+  [signers tuple]
+  (into (sorted-map)
+        (map (fn [node] [(:pubkey-hex node) (sign-canonical-tuple node tuple)]))
+        signers))
+
 (defn build-multisig-vault-solution
   "Constructs a signed solution map for `vault/canonical-multisig-treasury-puzzle-source`
    against `vault-id` in `fabric`, releasing `release-amount` to `receiver-pubkey` and
@@ -747,6 +759,23 @@
                             (concat
                              (map #(str "vault:root/partners/" (name (:id %))) partner-archetypes)
                              (map #(str "vault:root/ecosystem/" (name (:id %))) larg-builder-archetypes)))
+        initial-liquid-ech (reduce + 0 (map (comp long :initial-stake-ech) larg-builder-archetypes))
+        root-signers [simon axiom]
+        create-root-vault (fn [st spec]
+                            (let [tuple (vault/vault-create-signing-tuple
+                                         {:network-uri network-uri
+                                          :network-genesis-cid network-genesis-cid
+                                          :vault-id (:vault-id spec)
+                                          :entity-uri (:entity-uri spec)
+                                          :custody-bucket (:custody-bucket spec)
+                                          :puzzle-hash (:puzzle-hash spec)
+                                          :payer nil
+                                          :balance (:balance spec)
+                                          :created-epoch (long (or (:created-epoch spec) 0))})
+                                  sigs (sign-multisig-tuple root-signers tuple)]
+                              (vault/create-vault st (assoc spec
+                                                            :funding-source :root-unallocated
+                                                            :root-signatures sigs))))
         sm-cfg (merge config/default-config
                       {:network-uri network-uri
                        :network-genesis-cid network-genesis-cid
@@ -757,6 +786,7 @@
                 (merge (vault/init-vaults-state {:network-uri network-uri
                                                  :network-genesis-cid network-genesis-cid
                                                  :genesis-custody-supply genesis-custody-supply-ech
+                                                 :root-unallocated (- genesis-custody-supply-ech initial-liquid-ech)
                                                  :chartered-vaults chartered-ids
                                                  :ledger genesis-ledger}))
                 (assoc :advisory-twin-pubkeys twin-set
@@ -781,7 +811,7 @@
                           {:vault-id "vault:root/ecosystem-reserve" :entity-uri (str network-uri "/root/founding")
                            :custody-bucket :ecosystem :balance 3465000000}]
         acc1 (reduce (fn [{:keys [state puzzles]} spec]
-                       (let [res (vault/create-vault state (assoc spec :puzzle-hash multisig-ph :created-epoch 0))]
+                       (let [res (create-root-vault state (assoc spec :puzzle-hash multisig-ph :created-epoch 0))]
                          (when-not (:ok? res)
                            (throw (ex-info "Failed creating core vault" {:spec spec :error (:error res)})))
                          {:state (:state res)
@@ -806,12 +836,12 @@
                                        :total-grant-ech (:allocation-ech p)}
                              p-src (canonical-sla-vesting-puzzle-source p-params)
                              p-ph (puzzle/puzzle-cid p-src)
-                             res (vault/create-vault state {:vault-id vid
-                                                            :entity-uri (str network-uri "/" (:circle p))
-                                                            :custody-bucket :partners
-                                                            :puzzle-hash p-ph
-                                                            :balance (:allocation-ech p)
-                                                            :created-epoch 0})]
+                             res (create-root-vault state {:vault-id vid
+                                                           :entity-uri (str network-uri "/" (:circle p))
+                                                           :custody-bucket :partners
+                                                           :puzzle-hash p-ph
+                                                           :balance (:allocation-ech p)
+                                                           :created-epoch 0})]
                          (when-not (:ok? res)
                            (throw (ex-info "Failed creating partner SLA vault" {:vault-id vid :error (:error res)})))
                          {:state (:state res)
@@ -825,12 +855,12 @@
     (reduce (fn [{:keys [state puzzles]} b]
               (let [vid (str "vault:root/ecosystem/" (name (:id b)))
                     rem-bal (- (long (:allocation-ech b)) (long (:initial-stake-ech b)))
-                    res (vault/create-vault state {:vault-id vid
-                                                   :entity-uri (str network-uri "/root/austin/larg-builders")
-                                                   :custody-bucket :ecosystem
-                                                   :puzzle-hash multisig-ph
-                                                   :balance rem-bal
-                                                   :created-epoch 0})]
+                    res (create-root-vault state {:vault-id vid
+                                                  :entity-uri (str network-uri "/root/austin/larg-builders")
+                                                  :custody-bucket :ecosystem
+                                                  :puzzle-hash multisig-ph
+                                                  :balance rem-bal
+                                                  :created-epoch 0})]
                 (when-not (:ok? res)
                   (throw (ex-info "Failed creating LARG builder vault" {:vault-id vid :error (:error res)})))
                 {:state (:state res)
@@ -928,8 +958,9 @@
 
 (defn- reconcile-state-machine-burns
   "Reconciles `P1` split-brain between `state_machine`'s `:epoch-burns`/`:epoch-settlement-takes`
-   and `vault.cljc`'s `:total-burned` without double-counting, immune to `prune-epoch-state`
-   evicting epochs older than the retention window. Returns `[state' burn-delta]`."
+   and `vault.cljc`'s `:total-burned` without double-counting (when BIP-026 `state_machine` already
+   credits `:total-burned`), immune to `prune-epoch-state` evicting epochs older than the retention
+   window. Returns `[state' burn-delta]`."
   [st-before st-after]
   (let [pos-delta (fn [m-before m-after]
                     (reduce-kv (fn [acc k v]
@@ -937,9 +968,12 @@
                                0
                                (or m-after {})))
         delta (+ (pos-delta (:epoch-burns st-before) (:epoch-burns st-after))
-                 (pos-delta (:epoch-settlement-takes st-before) (:epoch-settlement-takes st-after)))]
-    [(if (pos? delta)
-       (update st-after :total-burned (fnil + 0) delta)
+                 (pos-delta (:epoch-settlement-takes st-before) (:epoch-settlement-takes st-after)))
+        already-burned-delta (max 0 (- (long (or (:total-burned st-after) 0))
+                                       (long (or (:total-burned st-before) 0))))
+        missing-delta (max 0 (- delta already-burned-delta))]
+    [(if (pos? missing-delta)
+       (update st-after :total-burned (fnil + 0) missing-delta)
        st-after)
      delta]))
 
