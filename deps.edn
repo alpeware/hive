@@ -40,7 +40,8 @@
                             "-Xmx16g"]
                  :main-opts ["-m" "bitecho.hive.main"]}
            :test {:extra-paths ["test"]
-                  :extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}}
+                  :extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}
+                               clj-kondo/clj-kondo {:mvn/version "2026.01.19"}}
                   :jvm-opts ["-XX:+IgnoreUnrecognizedVMOptions"
                              "--sun-misc-unsafe-memory-access=allow"
                              "--enable-native-access=ALL-UNNAMED"
@@ -53,6 +54,8 @@
            :query {:main-opts ["-m" "bitecho.hive.query-cli"]}
            :preflight-cap {:main-opts ["-m" "bitecho.hive.preflight-worker"]}
            :agent {:main-opts ["-m" "bitecho.hive.agent-runner"]}
+           :metrics {:extra-deps {clj-kondo/clj-kondo {:mvn/version "2026.01.19"}}
+                     :main-opts ["-m" "bitecho.hive.unification-metrics"]}
            :lint {:replace-deps {clj-kondo/clj-kondo {:mvn/version "2026.01.19"}
                                  org.clojure/test.check {:mvn/version "1.1.1"}}
                   :main-opts ["-m" "clj-kondo.main" "--lint" "src" "test"]}

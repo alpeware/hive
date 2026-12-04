@@ -15,6 +15,7 @@
             [bitecho.hive.trace-viz-test]
             [bitecho.hive.twin-coordinator-test]
             [bitecho.hive.twin-stage1-test]
+            [bitecho.hive.unification-metrics-test]
             [clojure.test :as t]))
 
 (def ^:private all-test-namespaces
@@ -32,7 +33,8 @@
    'bitecho.hive.sim-utility-test
    'bitecho.hive.trace-viz-test
    'bitecho.hive.twin-coordinator-test
-   'bitecho.hive.twin-stage1-test])
+   'bitecho.hive.twin-stage1-test
+   'bitecho.hive.unification-metrics-test])
 
 (defn- parse-selected-namespaces
   [args]
