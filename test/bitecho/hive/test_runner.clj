@@ -20,6 +20,7 @@
             [bitecho.hive.twin-stage1-test]
             [bitecho.hive.unification-metrics-test]
             [bitecho.hive.wave4-red-before-green-test]
+            [bitecho.hive.wave5-red-before-green-test]
             [clojure.test :as t]))
 
 (def ^:private all-test-namespaces
@@ -42,7 +43,8 @@
    'bitecho.hive.twin-coordinator-test
    'bitecho.hive.twin-stage1-test
    'bitecho.hive.unification-metrics-test
-   'bitecho.hive.wave4-red-before-green-test])
+   'bitecho.hive.wave4-red-before-green-test
+   'bitecho.hive.wave5-red-before-green-test])
 
 (defn- parse-selected-namespaces
   [args]
