@@ -11,10 +11,18 @@
   (:require [clojure.string :as str]))
 
 (def ^:const forbidden-ambient-key-fields
-  "Command-map keys that carry ambient node/key material and are strictly forbidden
-   across attenuated caretaker boundaries."
+  "Normalized (`_` separator, lowercase) command-map keys that carry ambient node/key
+   material or CLI state-dir/file overrides and are strictly forbidden across attenuated
+   caretaker boundaries."
   #{"privkey" "privkey_hex" "private_key" "holder_privkey_hex"
-    "keystore" "keystore_path" "keystore_passphrase" "secret_key"})
+    "privkey_file" "key_file" "secret_key"
+    "keystore" "keystore_path" "keystore_passphrase" "keystore_passphrase_file"
+    "state_dir" "identity_dir" "cmd_file"})
+
+(def ^:private default-subnet-verbs
+  "Verbs whose `bindings/cmd-map->ctl-args` translation defaults an omitted subnet to
+   `\"hive/poc\"` and must therefore validate that effective target against `:allowed-subnets`."
+  #{"broadcast" "subscribe" "subscribe-subnets"})
 
 (defn make-caretaker-state
   "Pure constructor for a single-authority generation-tagged caretaker state map."
@@ -34,13 +42,54 @@
                  :caretaker-revoked 0
                  :stale-generation-ignored 0}})
 
+(defn- normalize-key-name
+  [k]
+  (-> (if (instance? clojure.lang.Named k) (name k) (str k))
+      str/lower-case
+      (str/replace "-" "_")))
+
 (defn- has-ambient-key-field?
-  [cmd-map]
-  (boolean
-   (and (map? cmd-map)
-        (some (fn [k]
-                (contains? forbidden-ambient-key-fields (str/lower-case (name k))))
-              (keys cmd-map)))))
+  [x]
+  (cond
+    (map? x)
+    (boolean
+     (some (fn [[k v]]
+             (or (contains? forbidden-ambient-key-fields (normalize-key-name k))
+                 (has-ambient-key-field? v)))
+           x))
+
+    (or (sequential? x) (set? x))
+    (boolean (some has-ambient-key-field? x))
+
+    :else false))
+
+(defn- parse-subnet-values
+  [raw]
+  (cond
+    (nil? raw) []
+    (string? raw) (->> (str/split raw #",")
+                       (map str/trim)
+                       (remove str/blank?)
+                       vec)
+    (or (sequential? raw) (set? raw)) (->> raw
+                                           (mapcat parse-subnet-values)
+                                           vec)
+    :else [(str raw)]))
+
+(defn- extract-target-subnets
+  [verb cmd-map]
+  (let [explicit (into []
+                       (comp (mapcat parse-subnet-values)
+                             (distinct))
+                       [(get cmd-map "subnet_id")
+                        (get cmd-map :subnet-id)
+                        (get cmd-map "subnet")
+                        (get cmd-map :subnet)
+                        (get cmd-map "subnets")
+                        (get cmd-map :subnets)])]
+    (if (and (empty? explicit) (contains? default-subnet-verbs verb))
+      ["hive/poc"]
+      explicit)))
 
 (defn- deny-call
   [state reason detail-map]
@@ -66,11 +115,13 @@
    Never drops silently; every denial emits a counted `:diagnose` effect."
   [state cmd-map now-ms]
   (let [verb (str (or (get cmd-map "cmd") (get cmd-map :cmd) ""))
-        subnet (or (get cmd-map "subnet_id") (get cmd-map :subnet-id))
+        target-subnets (extract-target-subnets verb cmd-map)
         max-calls (:max-calls state)
         expires-ms (:expires-ms state)
         allowed-verbs (:allowed-verbs state)
-        allowed-subnets (:allowed-subnets state)]
+        allowed-subnets (:allowed-subnets state)
+        disallowed-sub (when (some? allowed-subnets)
+                         (some #(when-not (contains? allowed-subnets %) %) target-subnets))]
     (cond
       (not (:active? state))
       (deny-call state :caretaker-revoked {:verb verb :revoked-reason (:revoked-reason state)})
@@ -87,11 +138,8 @@
       (and (some? allowed-verbs) (not (contains? allowed-verbs verb)))
       (deny-call state :verb-not-allowed {:verb verb})
 
-      (and (some? allowed-subnets)
-           (some? subnet)
-           (not (str/blank? (str subnet)))
-           (not (contains? allowed-subnets (str subnet))))
-      (deny-call state :subnet-not-allowed {:verb verb :subnet (str subnet)})
+      (some? disallowed-sub)
+      (deny-call state :subnet-not-allowed {:verb verb :subnet disallowed-sub})
 
       :else
       [(-> state

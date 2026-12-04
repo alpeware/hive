@@ -150,3 +150,56 @@
       (is (false? (:ok (handler {"cmd" "status"}))))
       (is (= 1 (count @seen)))
       (is (false? (:active? (status)))))))
+
+(deftest caretaker-lumen-review-m1-m2-l1-regression-test
+  (testing "M1: :allowed-subnets enforces subnets CSV/vector and fails closed when default hive/poc subnet is omitted"
+    (let [st (caretaker/make-caretaker-state
+              {:caretaker-id "ct-m1"
+               :allowed-verbs #{"broadcast" "subscribe" "subscribe-subnets"}
+               :allowed-subnets #{"bitecho.org/lab-01"}})]
+      ;; CSV containing disallowed subnet
+      (let [[_ r1 _] (caretaker/authorize-caretaker-call
+                      st {"cmd" "subscribe-subnets" "subnets" "bitecho.org/lab-01,global"} 100)]
+        (is (false? (:allow? r1)))
+        (is (= "subnet-not-allowed" (get-in r1 [:response :error]))))
+      ;; Vector containing disallowed subnet
+      (let [[_ r2 _] (caretaker/authorize-caretaker-call
+                      st {"cmd" "subscribe-subnets" "subnets" ["bitecho.org/lab-01" "bitecho.org/dev"]} 100)]
+        (is (false? (:allow? r2)))
+        (is (= "subnet-not-allowed" (get-in r2 [:response :error]))))
+      ;; Omitted subnet_id on broadcast defaults to hive/poc -> must fail closed when hive/poc not allowed
+      (let [[_ r3 _] (caretaker/authorize-caretaker-call
+                      st {"cmd" "broadcast" "message" "default-subnet-bypass"} 100)]
+        (is (false? (:allow? r3)))
+        (is (= "subnet-not-allowed" (get-in r3 [:response :error]))))
+      ;; Omitted subnet_id on subscribe defaults to hive/poc -> must fail closed
+      (let [[_ r4 _] (caretaker/authorize-caretaker-call
+                      st {"cmd" "subscribe"} 100)]
+        (is (false? (:allow? r4)))
+        (is (= "subnet-not-allowed" (get-in r4 [:response :error]))))
+      ;; Authorized subnet in CSV passes
+      (let [[_ r5 _] (caretaker/authorize-caretaker-call
+                      st {"cmd" "subscribe-subnets" "subnets" "bitecho.org/lab-01"} 100)]
+        (is (true? (:allow? r5))))))
+
+  (testing "M2: CLI override & key-file fields (state_dir, identity_dir, privkey_file, key_file, cmd_file) are rejected fail-closed"
+    (let [st (caretaker/make-caretaker-state {:caretaker-id "ct-m2" :allowed-verbs #{"status"}})]
+      (doseq [bad-key ["state_dir" "state-dir" "identity_dir" "identity-dir"
+                       "privkey_file" "privkey-file" "key_file" "key-file"
+                       "keystore_passphrase_file" "cmd_file" "cmd-file"]]
+        (let [[_ res _] (caretaker/authorize-caretaker-call st {"cmd" "status" bad-key "/tmp/pwn"} 100)]
+          (is (false? (:allow? res)) (str "Expected rejection for key: " bad-key))
+          (is (= "ambient-key-forbidden" (get-in res [:response :error])))))))
+
+  (testing "L1: non-Named keys do not throw and nested ambient key fields are caught recursively"
+    (let [st (caretaker/make-caretaker-state {:caretaker-id "ct-l1" :allowed-verbs #{"status"}})]
+      (let [[_ r-ok _] (caretaker/authorize-caretaker-call st {123 "numeric-key" "cmd" "status"} 100)]
+        (is (true? (:allow? r-ok))))
+      (let [[_ r-nested-map _] (caretaker/authorize-caretaker-call
+                                st {"cmd" "status" "meta" {"privkey" "deadbeef"}} 100)]
+        (is (false? (:allow? r-nested-map)))
+        (is (= "ambient-key-forbidden" (get-in r-nested-map [:response :error]))))
+      (let [[_ r-nested-vec _] (caretaker/authorize-caretaker-call
+                                st {"cmd" "status" "items" [{"state_dir" "/etc"}]} 100)]
+        (is (false? (:allow? r-nested-vec)))
+        (is (= "ambient-key-forbidden" (get-in r-nested-vec [:response :error])))))))
