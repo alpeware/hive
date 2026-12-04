@@ -413,7 +413,8 @@
                                      (stop-session! [_] nil))})]
       (try
         (is (= 0 (:cursor ctx)))
-        (let [after (runner/drain-agent-events! ctx {:max-events 10})
+        ;; L1: max-events 1 must NOT be exhausted by 2 skipped non-target events
+        (let [after (runner/drain-agent-events! ctx {:max-events 1})
               ignored (filter #(= :non-target-subnet-ignored (:reason %)) (:diagnostics-log after))]
           (is (= 2 (count ignored)))
           (is (= #{"global" "bitecho.org/dev"} (set (map :event-subnet-id ignored))))

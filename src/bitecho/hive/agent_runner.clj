@@ -303,10 +303,12 @@
    (drain-agent-events! agent-ctx {}))
   ([agent-ctx {:keys [max-events timeout-ms base-ts] :or {max-events 100 timeout-ms 0}}]
    (let [tx-bundle (:transport-bundle agent-ctx)
-         source (:event-source tx-bundle)]
+         source (:event-source tx-bundle)
+         max-skips (max 1000 (* 10 (long max-events)))]
      (loop [ctx agent-ctx
-            n 0]
-       (if (>= n (long max-events))
+            n 0
+            skips 0]
+       (if (or (>= n (long max-events)) (>= skips max-skips))
          ctx
          (let [prev-cursor (:cursor ctx)
                {:keys [event cursor diagnose]} (event-src/poll-event! source prev-cursor timeout-ms)
@@ -316,7 +318,7 @@
              (do
                (commit-cursor-if-advanced! tx-bundle prev-cursor cursor)
                (if (> (long cursor) (long prev-cursor))
-                 (recur (assoc ctx-diag :cursor cursor) (inc n))
+                 (recur (assoc ctx-diag :cursor cursor) n (inc skips))
                  (assoc ctx-diag :cursor cursor)))
              (let [now-ms (if base-ts (+ (long base-ts) (* n 1000)) (System/currentTimeMillis))
                    [mw' verdict] (event-src/apply-middleware (:middleware-state ctx-diag) event now-ms)
@@ -326,7 +328,7 @@
                                (step-agent-turn! ctx-mw event)
                                ctx-mw)]
                (commit-cursor-if-advanced! tx-bundle prev-cursor cursor)
-               (recur (assoc ctx-after :cursor cursor) (inc n))))))))))
+               (recur (assoc ctx-after :cursor cursor) (inc n) skips)))))))))
 
 (defn- make-live-transport-factory
   [opts]
