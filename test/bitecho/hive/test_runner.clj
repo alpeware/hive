@@ -5,8 +5,11 @@
             [bitecho.hive.caretaker-test]
             [bitecho.hive.core-test]
             [bitecho.hive.devnet-scenarios-test]
+            [bitecho.hive.executor-test]
             [bitecho.hive.fidelity-harness-test]
             [bitecho.hive.genesis-test]
+            [bitecho.hive.manifest-test]
+            [bitecho.hive.passivation-test]
             [bitecho.hive.rl-env-test]
             [bitecho.hive.rolling-upgrade-sim-test]
             [bitecho.hive.seed-to-round-test]
@@ -28,7 +31,10 @@
    'bitecho.hive.caretaker-test
    'bitecho.hive.core-test
    'bitecho.hive.devnet-scenarios-test
+   'bitecho.hive.executor-test
    'bitecho.hive.fidelity-harness-test
+   'bitecho.hive.manifest-test
+   'bitecho.hive.passivation-test
    'bitecho.hive.arena-bounty-test
    'bitecho.hive.rl-env-test
    'bitecho.hive.rolling-upgrade-sim-test
