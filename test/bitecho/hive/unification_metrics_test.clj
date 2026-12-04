@@ -33,30 +33,38 @@
 
 (deftest analyze-ast-metrics-purity-and-atoms-test
   (let [core-f "/repo/src/core.cljc"
-        shell-f "/repo/src/shell.clj"
-        file->role {core-f :core shell-f :shell}
+        shell-f "/repo/src/shell_a.clj"
+        shell-f2 "/repo/src/shell_b.cljs"
+        file->role {core-f :core shell-f :shell shell-f2 :shell}
         analysis {:var-definitions
                   [{:ns 'demo.core :name 'pure-step :defined-by 'clojure.core/defn :filename core-f :row 10 :end-row 15}
                    {:ns 'demo.core :name 'calls-swap :defined-by 'clojure.core/defn :filename core-f :row 17 :end-row 20}
                    {:ns 'demo.core :name 'cmd-spec :defined-by 'clojure.core/def :filename core-f :row 5 :end-row 8}
-                   {:ns 'demo.shell :name 'write-disk :defined-by 'clojure.core/defn :filename shell-f :row 5 :end-row 10}
-                   {:ns 'demo.shell :name 'wrapper-fn :defined-by 'clojure.core/defn :filename shell-f :row 12 :end-row 15}]
+                   {:ns 'demo.shell-a :name 'write-disk :defined-by 'clojure.core/defn :filename shell-f :row 5 :end-row 10}
+                   {:ns 'demo.shell-a :name 'wrapper-fn :defined-by 'clojure.core/defn :filename shell-f :row 12 :end-row 15}
+                   {:ns 'demo.shell-a :name 'shared-parse :defined-by 'clojure.core/defn :filename shell-f :row 20 :end-row 29}
+                   {:ns 'demo.shell-b :name 'shared-parse :defined-by 'clojure.core/defn :filename shell-f2 :row 10 :end-row 21}]
                   :var-usages
                   [{:from 'demo.core :from-var 'calls-swap :to 'clojure.core :name 'swap! :filename core-f :row 18 :col 5}
-                   {:from 'demo.shell :from-var 'state :to 'clojure.core :name 'atom :filename shell-f :row 3 :col 12}
-                   {:from 'demo.shell :from-var 'write-disk :to 'clojure.core :name 'spit :filename shell-f :row 7 :col 4}
-                   {:from 'demo.shell :from-var 'wrapper-fn :to 'demo.shell :name 'write-disk :filename shell-f :row 13 :col 4}]
+                   {:from 'demo.shell-a :from-var 'state :to 'clojure.core :name 'atom :filename shell-f :row 3 :col 12}
+                   {:from 'demo.shell-a :from-var 'write-disk :to 'clojure.core :name 'spit :filename shell-f :row 7 :col 4}
+                   {:from 'demo.shell-a :from-var 'wrapper-fn :to 'demo.shell-a :name 'write-disk :filename shell-f :row 13 :col 4}]
                   :java-class-usages []}
         m (um/analyze-ast-metrics analysis file->role)]
     (is (= 3 (get-in m [:primitives :total-public-core-defs])))
     (is (= 1 (get-in m [:atoms :total])))
     (is (= 0 (get-in m [:atoms :core])))
     (is (= 1 (get-in m [:atoms :shell])))
-    ;; pure-step is pure; calls-swap, write-disk, AND transitive wrapper-fn are effecting
-    (is (= 1 (get-in m [:purity :all :pure-fns])))
+    ;; pure-step & 2 shared-parse are pure; calls-swap, write-disk, AND transitive wrapper-fn are effecting
+    (is (= 3 (get-in m [:purity :all :pure-fns])))
     (is (= 3 (get-in m [:purity :all :effecting-fns])))
     ;; cljc interop-flagged audit catches `calls-swap` inside .cljc!
-    (is (= 1 (get-in m [:primitives :core-cljc-interop-flagged-fns])))))
+    (is (= 1 (get-in m [:primitives :core-cljc-interop-flagged-fns])))
+    ;; §A4 cross-shell duplication diet debt detects shared-parse across 2 shell files (10L + 12L -> 12L redundant above min-loc 10L)
+    (is (= 1 (get-in m [:shell-diet-debt :duplicate-fn-names])))
+    (is (= 1 (get-in m [:shell-diet-debt :redundant-def-instances])))
+    (is (= 12 (get-in m [:shell-diet-debt :redundant-loc-estimate])))
+    (is (= "shared-parse" (get-in m [:shell-diet-debt :top-duplicates 0 :fn-name])))))
 
 (deftest measure-global-state-size-deterministic-test
   (let [m1 (um/measure-global-state-size)

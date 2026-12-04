@@ -356,6 +356,48 @@
                             (str/ends-with? (str (:filename d)) ".cljc")
                             (contains? impure-fns [(:ns d) (:name d)]))))
              (count))
+        shell-fn-defs
+        (->> fn-defs
+             (filter (fn [d]
+                       (let [nm (name (:name d))]
+                         (and (= :shell (:role d))
+                              (not= "-main" nm)
+                              (not (str/starts-with? nm "->"))
+                              (not (str/starts-with? nm "map->")))))))
+        shell-dup-clusters
+        (->> shell-fn-defs
+             (group-by (comp name :name))
+             (keep (fn [[fn-name defs]]
+                     (let [distinct-files (set (map :filename defs))]
+                       (when (>= (count distinct-files) 2)
+                         (let [locs (map (fn [d]
+                                           (let [r (long (or (:row d) 0))
+                                                 er (long (or (:end-row d) r))]
+                                             (max 1 (inc (- er r)))))
+                                         defs)
+                               tot-loc (reduce + 0 locs)
+                               min-loc (apply min locs)
+                               rel-files (->> defs
+                                              (map #(let [p (str (:filename %))]
+                                                      (last (str/split p #"/src/"))))
+                                              (distinct)
+                                              (sort)
+                                              (vec))]
+                           {:fn-name fn-name
+                            :occurrences (count distinct-files)
+                            :def-instances (count defs)
+                            :total-loc tot-loc
+                            :redundant-loc (max 0 (- tot-loc min-loc))
+                            :files rel-files})))))
+             (sort-by (juxt (comp - :redundant-loc) (comp - :occurrences) :fn-name))
+             (vec))
+        shell-diet-debt
+        {:duplicate-fn-names (count shell-dup-clusters)
+         :duplicate-def-instances (reduce + 0 (map :def-instances shell-dup-clusters))
+         :redundant-def-instances (reduce + 0 (map #(max 0 (dec (long (:occurrences %)))) shell-dup-clusters))
+         :duplicate-total-loc (reduce + 0 (map :total-loc shell-dup-clusters))
+         :redundant-loc-estimate (reduce + 0 (map :redundant-loc shell-dup-clusters))
+         :top-duplicates (vec (take 15 shell-dup-clusters))}
         tally-purity
         (fn [defs]
           (let [tot (count defs)
@@ -380,7 +422,8 @@
              :mutation-sites (count atom-mutations)}
      :purity {:all (tally-purity fn-defs)
               :core (tally-purity (filterv #(= :core (:role %)) fn-defs))
-              :shell (tally-purity (filterv #(= :shell (:role %)) fn-defs))}}))
+              :shell (tally-purity (filterv #(= :shell (:role %)) fn-defs))}
+     :shell-diet-debt shell-diet-debt}))
 
 ;; =============================================================================
 ;; 2. Repo Git & File Scanners
@@ -478,7 +521,8 @@
                  :file-count (count files)
                  :primitives (:primitives ast)
                  :atoms (:atoms ast)
-                 :purity (:purity ast)}
+                 :purity (:purity ast)
+                 :shell-diet-debt (:shell-diet-debt ast)}
           flagship (assoc :flagship flagship))))))
 
 ;; =============================================================================
@@ -578,6 +622,8 @@
         tot-feat (when baseline (reduce + 0 (map #(or (get-in % [:git :feat-commits]) 0) present-repos)))
         tot-added (when baseline (reduce + 0 (map #(or (get-in % [:git :code-delta :added]) 0) present-repos)))
         tot-removed (when baseline (reduce + 0 (map #(or (get-in % [:git :code-delta :removed]) 0) present-repos)))
+        tot-dup-fns (reduce + 0 (map #(get-in % [:shell-diet-debt :duplicate-fn-names] 0) present-repos))
+        tot-dup-redundant-loc (reduce + 0 (map #(get-in % [:shell-diet-debt :redundant-loc-estimate] 0) present-repos))
         state-size (measure-global-state-size)]
     {:schema-version 1
      :repos-root (.getCanonicalPath (io/file repos-root))
@@ -597,7 +643,9 @@
                                :effecting-fns tot-eff
                                :pure-pct (if (pos? tot-fns)
                                            (/ (Math/round (* 1000.0 (/ (double tot-pure) tot-fns))) 10.0)
-                                           100.0)}}
+                                           100.0)}
+                      :shell-diet-debt {:duplicate-fn-names tot-dup-fns
+                                        :redundant-loc-estimate tot-dup-redundant-loc}}
                baseline (assoc :since-baseline
                                {:feat-commits tot-feat
                                 :feat-threshold feat-threshold
@@ -615,6 +663,7 @@
         cold (:cold-boot gs)
         warm (:post-exercise gs)
         b-flag (get-in ledger [:repos "bitecho" :flagship])
+        b-debt (get-in ledger [:repos "bitecho" :shell-diet-debt])
         sb (:since-baseline t)]
     (str/join
      "\n"
@@ -652,6 +701,15 @@
          (format "**Bitecho Flagship Shells Check:** `node_main.cljs` %d + `full_node_main.cljs` %d + `shell/light_node.clj` %d = **%d LOC** vs `light_node/core.cljc` **%d LOC**."
                  (:node-main-loc b-flag) (:full-node-main-loc b-flag) (:jvm-light-node-loc b-flag)
                  (:flagship-shells-loc b-flag) (:light-core-loc b-flag)))
+       (when b-debt
+         (format "**§A4 Cross-Shell Diet Debt (`bitecho`):** **%d** duplicated fn names across `>=2` shell files (**%d** redundant instances, **~%d** redundant LOC; 7-repo total **%d** duplicated names / **~%d** redundant LOC). Top clusters: %s."
+                 (:duplicate-fn-names b-debt)
+                 (:redundant-def-instances b-debt)
+                 (:redundant-loc-estimate b-debt)
+                 (get-in t [:shell-diet-debt :duplicate-fn-names] 0)
+                 (get-in t [:shell-diet-debt :redundant-loc-estimate] 0)
+                 (str/join ", " (map #(format "`%s` (%dx/%dL)" (:fn-name %) (:occurrences %) (:redundant-loc %))
+                                     (take 6 (:top-duplicates b-debt))))))
        (format "**Metric 4 — Global State Size:** Cold boot = **%d B** Fressian (**%d** keys, %d B EDN); Post-exercise = **%d B** Fressian (**%d** keys, +%d B delta)."
                (:fressian-bytes cold) (:top-level-key-count cold) (:edn-bytes cold)
                (:fressian-bytes warm) (:top-level-key-count warm) (:delta-fressian-bytes warm))
