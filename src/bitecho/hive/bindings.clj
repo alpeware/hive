@@ -5,7 +5,8 @@
 
    All concrete Bitecho and clj-einsum glue lives here in Hive so Mealy remains
    a 0-dependency pure harness."
-  (:require [clojure.data.json :as json]
+  (:require [bitecho.light-node.cli :as cli]
+            [clojure.data.json :as json]
             [clojure.java.shell :as sh]
             [clojure.string :as str]
             [mealy.intelligence.adapters.agy :as agy]
@@ -76,45 +77,82 @@
        :error (let [e (str/trim (or err ""))]
                 (if (str/blank? e) (str/trim (or out "ctl-failed")) e))})))
 
+(def ^:private hive-verb-aliases
+  "Hive-specific short verb aliases mapped to canonical `bitecho.light-node.cli` verbs."
+  {"subscribe" "subscribe-subnets"})
+
+(defn- key->cli-flag
+  [k]
+  (str "--" (str/replace (name k) "_" "-")))
+
+(defn- append-map-flags
+  [base-args m exclude-keys]
+  (reduce
+   (fn [acc [k v]]
+     (let [ks (name k)]
+       (if (or (contains? exclude-keys ks) (nil? v) (false? v))
+         acc
+         (let [flag (key->cli-flag ks)]
+           (cond
+             (true? v) (conj acc flag)
+             (or (sequential? v) (set? v)) (conj acc flag (str/join "," (map str v)))
+             :else (conj acc flag (str v)))))))
+   base-args
+   (sort-by (comp name key) m)))
+
+(defn cmd-map->ctl-args
+  "Pure H1 translator deriving supported verbs directly from
+   `bitecho.light-node.cli/supported-cli-verbs-set` (zero duplicated verb whitelist).
+   Returns `{:ok true :args [...]}` or `{:ok false :error \"unsupported-bitecho-verb:<v>\"}`."
+  [cmd-map]
+  (let [raw-verb (get cmd-map "cmd")
+        verb (get hive-verb-aliases raw-verb raw-verb)]
+    (if-not (contains? cli/supported-cli-verbs-set verb)
+      {:ok false :error (str "unsupported-bitecho-verb:" raw-verb)}
+      {:ok true
+       :args
+       (case raw-verb
+         "subscribe"
+         (append-map-flags
+          ["subscribe-subnets" "--subnets" (str (get cmd-map "subnet_id" "hive/poc"))]
+          cmd-map
+          #{"cmd" "subnet_id" "subnets"})
+
+         "broadcast"
+         (append-map-flags
+          ["broadcast"
+           "--subnet-id" (str (get cmd-map "subnet_id" "hive/poc"))
+           "--message" (str (get cmd-map "message" ""))
+           "--min-balance" (str (or (get cmd-map "min_balance") DEFAULT-MIN-BALANCE))]
+          cmd-map
+          #{"cmd" "subnet_id" "message" "min_balance"})
+
+         "send"
+         (let [sid (get cmd-map "session_id")
+               base (cond-> ["send"
+                             "--peer" (str (get cmd-map "peer" ""))
+                             "--message" (str (get cmd-map "message" ""))
+                             "--min-balance" (str (or (get cmd-map "min_balance") DEFAULT-MIN-BALANCE))]
+                      (and sid (not (str/blank? (str sid))))
+                      (into ["--session-id" (str sid)]))]
+           (append-map-flags base cmd-map #{"cmd" "peer" "message" "min_balance" "session_id"}))
+
+         "inbox"
+         (let [base (if (false? (get cmd-map "peek")) ["inbox"] ["inbox" "--peek"])]
+           (append-map-flags base cmd-map #{"cmd" "peek"}))
+
+         (append-map-flags [verb] cmd-map #{"cmd"}))})))
+
 (defn make-bitecho-ctl-handler
   "Constructs a live `:net/bitecho` `:handler-fn` translating canonical command maps
-   into `bitecho-light-node.cjs ctl` invocations with `--min-balance` enforcement."
+   into `bitecho-light-node.cjs ctl` invocations with `--min-balance` enforcement.
+   Derives its complete supported verb set from `bitecho.light-node.cli/supported-cli-verbs-set`."
   [cfg]
   (fn [cmd-map]
-    (let [verb (get cmd-map "cmd")]
-      (case verb
-        "status"
-        (run-bitecho-ctl! cfg "status")
-
-        "sync-account"
-        (run-bitecho-ctl! cfg "sync-account")
-
-        "subscribe"
-        (run-bitecho-ctl! cfg "subscribe-subnets" "--subnets" (str (get cmd-map "subnet_id" "hive/poc")))
-
-        "broadcast"
-        (run-bitecho-ctl! cfg "broadcast"
-                          "--subnet-id" (str (get cmd-map "subnet_id" "hive/poc"))
-                          "--message" (str (get cmd-map "message" ""))
-                          "--min-balance" (str (or (get cmd-map "min_balance") DEFAULT-MIN-BALANCE)))
-
-        "send"
-        (let [sid (get cmd-map "session_id")
-              args (cond-> ["send"
-                            "--peer" (str (get cmd-map "peer" ""))
-                            "--message" (str (get cmd-map "message" ""))
-                            "--min-balance" (str (or (get cmd-map "min_balance") DEFAULT-MIN-BALANCE))]
-                     (and sid (not (str/blank? (str sid))))
-                     (into ["--session-id" (str sid)]))]
-          (apply run-bitecho-ctl! cfg args))
-
-        "inbox"
-        (run-bitecho-ctl! cfg "inbox" "--peek")
-
-        "p2p-answer"
-        (run-bitecho-ctl! cfg "p2p-answer" "--session-id" (str (get cmd-map "session_id" "")))
-
-        {:ok false :error (str "unsupported-bitecho-verb:" verb)}))))
+    (let [{:keys [ok args error]} (cmd-map->ctl-args cmd-map)]
+      (if ok
+        (apply run-bitecho-ctl! cfg args)
+        {:ok false :error error}))))
 
 ;; =============================================================================
 ;; 2. clj-einsum Gemma 4 E2B IIntelligencePort Binding (M2 Contract)

@@ -3,6 +3,8 @@
   (:require [bitecho.hive.agent-runner-test]
             [bitecho.hive.arena-bounty-test]
             [bitecho.hive.core-test]
+            [bitecho.hive.devnet-scenarios-test]
+            [bitecho.hive.fidelity-harness-test]
             [bitecho.hive.genesis-test]
             [bitecho.hive.rl-env-test]
             [bitecho.hive.rolling-upgrade-sim-test]
@@ -21,6 +23,8 @@
 (def ^:private all-test-namespaces
   ['bitecho.hive.agent-runner-test
    'bitecho.hive.core-test
+   'bitecho.hive.devnet-scenarios-test
+   'bitecho.hive.fidelity-harness-test
    'bitecho.hive.arena-bounty-test
    'bitecho.hive.rl-env-test
    'bitecho.hive.rolling-upgrade-sim-test

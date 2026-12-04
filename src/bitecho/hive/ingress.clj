@@ -89,6 +89,25 @@
 
         nil))))
 
+(defn filter-event-by-target-subnet
+  "Pure H2 filter: when `target-subnet-id` is non-blank and `ev` is a `:broadcast`
+   whose `:subnet-id` does not match `target-subnet-id`, drops the event with a
+   counted Rule-5 `:diagnose` record (`:non-target-subnet-ignored`).
+   DMs (`:dm`) and `:p2p-offer` events pass through unchanged."
+  [target-subnet-id ev]
+  (if (and (map? ev)
+           (= :broadcast (:kind ev))
+           (some? target-subnet-id)
+           (not (str/blank? (str target-subnet-id)))
+           (not= (str (:subnet-id ev)) (str target-subnet-id)))
+    {:event nil
+     :diagnose {:effect :diagnose
+                :reason :non-target-subnet-ignored
+                :target-subnet-id (str target-subnet-id)
+                :event-subnet-id (:subnet-id ev)
+                :event-id (:id ev)}}
+    {:event ev}))
+
 (defn evaluate-offer-policy
   "Pure function evaluating a `p2p-offer-received` event against `policy`
    (`:roster-only` default, `:all`, or `:none`). Never drops silently: every
@@ -122,7 +141,7 @@
    `write-cursor!` AFTER processing completes so mid-turn crashes replay instead of losing events).
    Defaults to fail-closed `:offer-policy :roster-only` (F2) and emits explicit `:diagnose`
    on non-zero `wait-event` failures (F6)."
-  [{:keys [node-bin light-node-js state-dir events-file cursor-file offer-policy roster-set ctl-handler exec-fn]}]
+  [{:keys [node-bin light-node-js state-dir events-file cursor-file offer-policy roster-set ctl-handler exec-fn target-subnet-id]}]
   (let [ev-file (str (or events-file (str state-dir "/events.jsonl")))
         cur-file (io/file (or cursor-file (str state-dir "/ingress-cursor.edn")))
         exec (or exec-fn bindings/default-exec-fn)
@@ -175,5 +194,8 @@
                       (when (= :answer (:action decision))
                         (ctl-handler {"cmd" "p2p-answer" "session_id" (:session-id decision)}))
                       {:event nil :cursor next-cur :diagnose (:diagnose decision)})
-                    {:event norm :cursor next-cur})))))))
+                    (let [{filtered-ev :event diag :diagnose}
+                          (filter-event-by-target-subnet target-subnet-id norm)]
+                      (cond-> {:event filtered-ev :cursor next-cur}
+                        diag (assoc :diagnose diag))))))))))
       (close-source! [_] nil))))

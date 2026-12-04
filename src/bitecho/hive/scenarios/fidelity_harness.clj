@@ -12,7 +12,7 @@
      `bitecho.core.infra/default-infra-policy` + `bitecho.core.subnet/reduce-subnet` so real
      HTTP 403 MIME/ACL rejections surface identically in-memory.
    - D-D (Lagged finalization & interleaving): deterministic 1-epoch lagged mempool +
-     `trigger-auto-sync!` feeding pre-finalization snapshots into `bitecho.light-node.core/apply-account-sync`."
+     `trigger-auto-sync!` feeding pre-finalization snapshots into `bitecho.light-node.core/apply-verified-chain-state-snapshot`."
   (:require [bitecho.core.infra :as infra]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -159,7 +159,7 @@
 
 (defn trigger-auto-sync!
   "Interleaves a background `auto-sync` tick against `node` using `full-node`'s
-   CURRENT (pre-finalization) finalized `:ledger` snapshot via real `ln/apply-account-sync`."
+   CURRENT (pre-finalization) finalized `:ledger` snapshot via real `ln/apply-verified-chain-state-snapshot`."
   [full-node node]
   (let [acct (get-in full-node [:ledger (:pubkey node)] {:balance 0 :seq 0 :deps []})
         snap {:pubkey (:pubkey node)

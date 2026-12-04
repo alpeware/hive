@@ -315,7 +315,9 @@
            (if-not event
              (do
                (commit-cursor-if-advanced! tx-bundle prev-cursor cursor)
-               (assoc ctx-diag :cursor cursor))
+               (if (> (long cursor) (long prev-cursor))
+                 (recur (assoc ctx-diag :cursor cursor) (inc n))
+                 (assoc ctx-diag :cursor cursor)))
              (let [now-ms (if base-ts (+ (long base-ts) (* n 1000)) (System/currentTimeMillis))
                    [mw' verdict] (event-src/apply-middleware (:middleware-state ctx-diag) event now-ms)
                    ctx-mw (cond-> (assoc ctx-diag :middleware-state mw')
@@ -336,6 +338,7 @@
                                               :node-bin (:node-bin opts)
                                               :light-node-js (:light-node-js opts)
                                               :cursor-file cursor-file
+                                              :target-subnet-id (:subnet-id opts)
                                               :ctl-handler ctl-handler
                                               :offer-policy (or (:offer-policy opts) :roster-only)
                                               :roster-set (:allowed-broadcast-senders opts)})]

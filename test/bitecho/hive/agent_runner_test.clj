@@ -4,6 +4,8 @@
             [bitecho.hive.bindings :as bindings]
             [bitecho.hive.ingress :as ingress]
             [bitecho.hive.transport :as transport]
+            [bitecho.light-node.cli :as cli]
+            [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -339,3 +341,122 @@
       (is (nil? (:new-tokens r2)))
       (is (= 9000 (:cumulative-tokens r2)))
       (is (= :unavailable (:token-accounting r2))))))
+
+(defspec ^{:doc "H2 generative invariant: target-subnet filtering never leaks non-target broadcasts, preserves target broadcasts and DMs, and emits counted :non-target-subnet-ignored diagnostics for every dropped broadcast."}
+  prop-h2-target-subnet-filter-never-leaks-and-counts-diagnose
+  50
+  (prop/for-all [target-sub (gen/elements ["bitecho.org/lab-01" "hive/poc" "bitecho.org/dev"])
+                 events (gen/vector
+                         (gen/one-of
+                          [(gen/hash-map
+                            :kind (gen/return :broadcast)
+                            :subnet-id (gen/elements ["bitecho.org/lab-01" "hive/poc" "bitecho.org/dev" "global"])
+                            :id (gen/elements ["b1" "b2" "b3"])
+                            :text (gen/return "hello"))
+                           (gen/hash-map
+                            :kind (gen/return :dm)
+                            :subnet-id (gen/elements ["bitecho.org/dev" "global" nil])
+                            :id (gen/elements ["d1" "d2"])
+                            :text (gen/return "dm"))])
+                         1 12)]
+                (let [results (mapv #(ingress/filter-event-by-target-subnet target-sub %) events)
+                      expected-dropped (count (filter #(and (= :broadcast (:kind %))
+                                                            (not= (:subnet-id %) target-sub))
+                                                      events))
+                      actual-dropped (count (filter #(and (nil? (:event %))
+                                                          (= :non-target-subnet-ignored
+                                                             (get-in % [:diagnose :reason])))
+                                                    results))
+                      leaked (filter #(and (some? (:event %))
+                                           (= :broadcast (get-in % [:event :kind]))
+                                           (not= (get-in % [:event :subnet-id]) target-sub))
+                                     results)
+                      dms-in (count (filter #(= :dm (:kind %)) events))
+                      dms-out (count (filter #(= :dm (get-in % [:event :kind])) results))]
+                  (and (= expected-dropped actual-dropped)
+                       (empty? leaked)
+                       (= dms-in dms-out)))))
+
+(deftest h2-cold-ingress-cursor-filters-non-target-subnets-test
+  (testing "H2: cold ingress-cursor.edn skips non-target subscribed subnet broadcasts with counted :diagnose and still drains target subnet events"
+    (let [tmp-cur (io/file (System/getProperty "java.io.tmpdir")
+                           (str "hive-h2-cold-" (System/nanoTime) ".edn"))
+          feed (atom [{:event "broadcast-received" :subnet_id "global" :from "pk-other" :text "old global" :msg_id "g1" :timestamp_ms 100}
+                      {:event "broadcast-received" :subnet_id "bitecho.org/dev" :from "pk-other" :text "old dev" :msg_id "d1" :timestamp_ms 200}
+                      {:event "broadcast-received" :subnet_id "bitecho.org/lab-01" :from "pk-coord" :text "target msg" :msg_id "t1" :timestamp_ms 300}])
+          exec-fn (fn [_cmd]
+                    (let [nxt (first @feed)]
+                      (if nxt
+                        (do (swap! feed rest)
+                            {:exit 0 :out (json/write-str nxt) :err ""})
+                        {:exit 0 :out "{\"ok\":false,\"error\":\"timeout\"}" :err ""})))
+          src (ingress/make-bitecho-ingress
+               {:state-dir "/tmp/h2-cold"
+                :cursor-file tmp-cur
+                :target-subnet-id "bitecho.org/lab-01"
+                :exec-fn exec-fn})
+          tx-bundle {:transport :live
+                     :event-source src
+                     :bitecho-handler (fn [_] {:ok true :msg_id "reply-1"})
+                     :read-cursor-fn #(ingress/read-cursor tmp-cur)
+                     :commit-cursor-fn #(ingress/write-cursor! tmp-cur %)
+                     :balance-fn (constantly 25000)}
+          ctx (runner/init-agent-runtime!
+               {:agent-name "a1"
+                :self-pubkey "pk-a"
+                :subnet-id "bitecho.org/lab-01"
+                :allowed-broadcast-senders #{"pk-coord" "pk-other"}
+                :transport-bundle tx-bundle
+                :intelligence-port (reify intel-port/IIntelligencePort
+                                     (start-session! [this _] this)
+                                     (generate! [_ _] {:text "handled-target"})
+                                     (stop-session! [_] nil))})]
+      (try
+        (is (= 0 (:cursor ctx)))
+        (let [after (runner/drain-agent-events! ctx {:max-events 10})
+              ignored (filter #(= :non-target-subnet-ignored (:reason %)) (:diagnostics-log after))]
+          (is (= 2 (count ignored)))
+          (is (= #{"global" "bitecho.org/dev"} (set (map :event-subnet-id ignored))))
+          (is (= 300 (:cursor after)))
+          (is (= 300 (ingress/read-cursor tmp-cur)))
+          (is (= 1 (get-in after [:middleware-state :diagnostics :accepted]))))
+        (finally
+          (.delete tmp-cur))))))
+
+(defspec ^{:doc "H1+Rule 6 generative invariant: bindings/cmd-map->ctl-args accepts every verb in bitecho.light-node.cli/supported-cli-verbs and rejects unknown verbs fail-closed."}
+  prop-h1-bindings-derives-all-cli-verbs
+  50
+  (prop/for-all [verb (gen/elements cli/supported-cli-verbs)
+                 bogus (gen/elements ["bogus-verb" "evil-exec" "unknown-cmd" ""])]
+                (let [ok-res (bindings/cmd-map->ctl-args {"cmd" verb})
+                      bad-res (bindings/cmd-map->ctl-args {"cmd" bogus})]
+                  (and (:ok ok-res)
+                       (= verb (first (:args ok-res)))
+                       (false? (:ok bad-res))
+                       (str/starts-with? (str (:error bad-res)) "unsupported-bitecho-verb:")))))
+
+(deftest h1-bindings-s1-to-s10-verbs-translation-test
+  (testing "H1: make-bitecho-ctl-handler supports all S1-S10 domain verbs derived from cli.cljc"
+    (let [seen (atom [])
+          handler (bindings/make-bitecho-ctl-handler
+                   {:state-dir "/tmp/h1-test"
+                    :exec-fn (fn [cmd]
+                               (swap! seen conj cmd)
+                               {:exit 0 :out "{\"ok\":true}" :err ""})})]
+      (doseq [cmd-map [{"cmd" "capability-publish" "subnet_id" "bitecho.org/lab-01" "capability_id" "cap-1" "price_echo" 10}
+                       {"cmd" "spend-dac-issue" "dac_id" "dac-1" "holder" "pk-h" "max_amount" 5000 "allowed_ops" ["transfer" "lock"]}
+                       {"cmd" "directory-register" "nickname" "vec" "domain" "bitecho.org"}
+                       {"cmd" "transfer" "recipient" "pk-2" "amount" 100}
+                       {"cmd" "lock-intent" "escrow_id" "e1" "amount" 500}
+                       {"cmd" "release-intent" "escrow_id" "e1"}
+                       {"cmd" "puzzle-eval" "expr" "(+ 1 2)"}
+                       {"cmd" "anchor-subnet" "subnet_id" "bitecho.org/lab-01"}
+                       {"cmd" "storage-put" "subnet_id" "bitecho.org/lab-01" "slot" "s1" "text" "hello"}
+                       {"cmd" "artifact-list" "subnet_id" "bitecho.org/dev"}]]
+        (let [res (handler cmd-map)]
+          (is (true? (:ok res)) (str "Failed verb: " (get cmd-map "cmd")))))
+      (is (= 10 (count @seen)))
+      (let [dac-cmd (second @seen)
+            dac-pairs (set (partition 2 1 dac-cmd))]
+        (is (contains? dac-pairs ["--dac-id" "dac-1"]))
+        (is (contains? dac-pairs ["--allowed-ops" "transfer,lock"]))))))
