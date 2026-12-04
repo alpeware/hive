@@ -2,7 +2,8 @@
   "Unification IV Wave 5 §C #6 & §D #9 — Strict TDD generative & unit tests for
    isolated fuel-bounded executor boundary, code-as-CID verification, zero store-write
    authority, `:fuel-exhausted` fail-closed semantics, and deterministic tx trace replay."
-  (:require [bitecho.hive.executor :as exec]
+  (:require [bitecho.core.executor :as core-exec]
+            [bitecho.hive.executor :as exec]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -31,10 +32,11 @@
                   (and (string? c1)
                        (= 64 (count c1))
                        (= c1 c2)
+                       (= c1 (core-exec/compute-behavior-cid p1))
                        (not= c1 c-other)
                        (:ok? v-ok)
                        (false? (:ok? v-bad))
-                       (= :code-cid-mismatch (:failure-type v-bad))
+                       (= :behavior-cid-mismatch (:failure-type v-bad))
                        (= :diagnose (get-in v-bad [:diagnose :effect]))))))
 
 (defspec ^{:doc "§D #9 generative invariant: fuel budgets bound execution, :fuel-exhausted & :store-write-denied commit nothing and emit counted :diagnose, and successful tx traces replay bit-identically."}
@@ -108,4 +110,17 @@
       ;; Success commits proposal cleanly and returns declared :net/reply effect
       (is (= 6 (:counter st-ok)))
       (is (= 1 (count (:replies st-ok))))
-      (is (= :net/reply (:effect (first effects-ok)))))))
+      (is (= 1 (get-in st-ok [:diagnostics :executor-ok])))
+      (is (= :net/reply (:effect (first effects-ok))))))
+
+  (testing "Axiom L2: unknown step op fails closed with :unknown-step-op and nil proposal"
+    (let [prog {:id :bad-op :version 1 :steps [{:op :bogus-op :cost 1}]}
+          bcid (exec/compute-behavior-cid prog)
+          res (exec/execute-bounded-turn {:behavior-cid bcid
+                                          :program prog
+                                          :state {:counter 0}
+                                          :message {:id "m-bad" :text "x"}
+                                          :fuel-budget 10})]
+      (is (false? (:ok? res)))
+      (is (= :unknown-step-op (:failure-type res)))
+      (is (nil? (:proposal res))))))

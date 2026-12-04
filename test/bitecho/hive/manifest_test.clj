@@ -5,6 +5,7 @@
   (:require [bitecho.hive.caretaker :as caretaker]
             [bitecho.hive.executor :as exec]
             [bitecho.hive.manifest :as manifest]
+            [bitecho.hive.passivation :as passivation]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -88,4 +89,46 @@
       (is (false? (:ok? bad-schema)))
       (is (= :invalid-manifest-schema (:failure-type bad-schema)))
       (is (false? (:ok? dup-agents)))
-      (is (= :duplicate-agent-id (:failure-type dup-agents))))))
+      (is (= :duplicate-agent-id (:failure-type dup-agents))))
+    (let [blank-id (manifest/compile-manifest {:schema-version "hive.manifest/v1"
+                                               :swarm-id "s"
+                                               :agents [{:agent-id "  " :behavior-cid (apply str (repeat 64 "a"))}]})]
+      (is (false? (:ok? blank-id)))
+      (is (= :invalid-agent-id (:failure-type blank-id)))))
+
+  (testing "Axiom M3 + L4: compiled lab-01 manifest matches hand-built setup by state equality, denies undeclared subnet, and detects :max-calls drift"
+    (let [prog {:id :lab-01-mealy :version 1 :steps [{:op :inc-counter :cost 1} {:op :emit-reply :cost 1}]}
+          bcid (exec/compute-behavior-cid prog)
+          lab-manifest {:schema-version "hive.manifest/v1"
+                        :swarm-id "bitecho.org/lab-01"
+                        :agents [{:agent-id "vector-mealy-1"
+                                  :behavior-cid bcid
+                                  :subscriptions ["bitecho.org/lab-01"]
+                                  :capabilities {:allowed-verbs ["status" "broadcast" "send"]
+                                                 :allowed-subnets ["bitecho.org/lab-01"]
+                                                 :max-calls 20}}]}
+          compiled (manifest/compile-manifest lab-manifest)
+          hand-built {"vector-mealy-1"
+                      {:agent-id "vector-mealy-1"
+                       :behavior-cid bcid
+                       :subscriptions #{"bitecho.org/lab-01"}
+                       :actor (passivation/init-actor-lifecycle
+                               {:actor-id "vector-mealy-1"
+                                :behavior-cid bcid
+                                :durable-state {:cursor 0}})
+                       :caretaker-state (caretaker/make-caretaker-state
+                                         {:caretaker-id "bitecho.org/lab-01/vector-mealy-1"
+                                          :allowed-verbs #{"status" "broadcast" "send"}
+                                          :allowed-subnets #{"bitecho.org/lab-01"}
+                                          :max-calls 20})}}
+          ct (get-in compiled [:agents "vector-mealy-1" :caretaker-state])
+          [_ sub-denied _] (caretaker/authorize-caretaker-call
+                            ct {"cmd" "broadcast" "subnet_id" "global" "message" "leak"} 100)
+          drifted-budget (assoc-in compiled [:agents "vector-mealy-1" :caretaker-state :max-calls] 999)]
+      ;; M3: exact state equality between manifest-compiled and hand-built lab-01 graph
+      (is (= hand-built (:agents compiled)))
+      ;; L4: undeclared subnet fails closed
+      (is (false? (:allow? sub-denied)))
+      (is (= "subnet-not-allowed" (get-in sub-denied [:response :error])))
+      ;; L4: :max-calls drift detected
+      (is (= :capabilities-drift (:kind (first (:drifts (manifest/diff-running-vs-manifest lab-manifest drifted-budget)))))))))

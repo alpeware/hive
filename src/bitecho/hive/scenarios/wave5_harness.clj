@@ -93,7 +93,7 @@
                     (not= c1a c2)
                     (:ok? v-ok)
                     (false? (:ok? v-tampered))
-                    (= :code-cid-mismatch (:failure-type v-tampered))))
+                    (= :behavior-cid-mismatch (:failure-type v-tampered))))
          :evidence {:cid-p1 c1a
                     :cid-p2 c2
                     :deterministic? (= c1a c1b)

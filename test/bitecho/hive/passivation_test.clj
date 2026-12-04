@@ -79,10 +79,10 @@
                                    (and (nil? (:resident-runtime st'))
                                         (nil? (:pending-commit st')))
                                    true)
-                                 ;; Tampered wake must stay dormant and count :code-cid-mismatch
+                                 ;; Tampered wake must stay dormant and count :behavior-cid-mismatch
                                  (if (and (= :wake tag) (second cmd) (= :dormant (:phase st)))
                                    (and (= :dormant (:phase st'))
-                                        (some #(= :code-cid-mismatch (:reason %)) effects))
+                                        (some #(= :behavior-cid-mismatch (:reason %)) effects))
                                    true)
                                  ;; Crash during committing must never tear durable state
                                  (if (and (= :commit-crash tag) (= :committing (:phase st)))
@@ -133,7 +133,7 @@
                                                              :message {:id "m2" :text "pwn" :cursor 20}
                                                              :fuel-budget 10})]
               (is (false? (:ok? r-bad)))
-              (is (= :code-cid-mismatch (:failure-type r-bad)))
+              (is (= :behavior-cid-mismatch (:failure-type r-bad)))
               (is (= 1 (get-in (:actor r-bad) [:durable-state :counter]))))))
         (finally
           (when (.exists st-file) (.delete st-file))

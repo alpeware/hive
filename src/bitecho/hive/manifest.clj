@@ -8,7 +8,8 @@
    - Compiles deterministically to dormant `#3` actor lifecycles + `#7` caretaker states
      (zero ambient capabilities: grants not in the manifest do not exist at runtime).
    - `diff-running-vs-manifest` reads back a running swarm graph and flags any drift."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.core.executor :as core-exec]
+            [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hive.caretaker :as caretaker]
             [bitecho.hive.passivation :as passivation]
@@ -59,12 +60,14 @@
       (str/blank? (str (:swarm-id manifest)))
       {:ok? false :error "missing-swarm-id" :failure-type :missing-swarm-id}
 
+      (some (fn [a] (str/blank? (str (:agent-id a)))) agents)
+      {:ok? false :error "invalid-agent-id" :failure-type :invalid-agent-id}
+
       (not= (count ids) (count (distinct ids)))
       {:ok? false :error "duplicate-agent-id" :failure-type :duplicate-agent-id}
 
       (some (fn [a]
-              (let [cid (:behavior-cid a)]
-                (not (and (string? cid) (= 64 (count (str/trim cid)))))))
+              (not (core-exec/valid-cid64? (:behavior-cid a))))
             agents)
       {:ok? false :error "invalid-behavior-cid" :failure-type :invalid-behavior-cid}
 
@@ -138,7 +141,11 @@
                          exp-verbs (get-in ea [:caretaker-state :allowed-verbs])
                          run-verbs (get-in ra [:caretaker-state :allowed-verbs])
                          exp-cap-subs (get-in ea [:caretaker-state :allowed-subnets])
-                         run-cap-subs (get-in ra [:caretaker-state :allowed-subnets])]
+                         run-cap-subs (get-in ra [:caretaker-state :allowed-subnets])
+                         exp-max (get-in ea [:caretaker-state :max-calls])
+                         run-max (get-in ra [:caretaker-state :max-calls])
+                         exp-exp (get-in ea [:caretaker-state :expires-ms])
+                         run-exp (get-in ra [:caretaker-state :expires-ms])]
                      (cond-> acc
                        (not= exp-cid run-cid)
                        (conj {:kind :behavior-cid-drift :agent-id aid :expected exp-cid :actual run-cid})
@@ -146,10 +153,15 @@
                        (not= exp-subs run-subs)
                        (conj {:kind :subscriptions-drift :agent-id aid :expected exp-subs :actual run-subs})
 
-                       (or (not= exp-verbs run-verbs) (not= exp-cap-subs run-cap-subs))
+                       (or (not= exp-verbs run-verbs)
+                           (not= exp-cap-subs run-cap-subs)
+                           (not= exp-max run-max)
+                           (not= exp-exp run-exp))
                        (conj {:kind :capabilities-drift :agent-id aid
-                              :expected {:allowed-verbs exp-verbs :allowed-subnets exp-cap-subs}
-                              :actual {:allowed-verbs run-verbs :allowed-subnets run-cap-subs}}))))))
+                              :expected {:allowed-verbs exp-verbs :allowed-subnets exp-cap-subs
+                                         :max-calls exp-max :expires-ms exp-exp}
+                              :actual {:allowed-verbs run-verbs :allowed-subnets run-cap-subs
+                                       :max-calls run-max :expires-ms run-exp}}))))))
              []
              all-ids)]
         {:ok? true

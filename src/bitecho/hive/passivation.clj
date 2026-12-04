@@ -10,7 +10,9 @@
      (never torn) and emits a counted `:diagnose` record."
   (:require [bitecho.hive.executor :as exec]
             [clojure.edn :as edn]
-            [clojure.java.io :as io]))
+            [clojure.java.io :as io]
+            [clojure.string :as str])
+  (:import [java.nio.file CopyOption Files StandardCopyOption]))
 
 ;; =============================================================================
 ;; 1. Pure Lifecycle State Machine (Rules 2, 4, 5)
@@ -34,7 +36,7 @@
    :telemetry {:wakeups 0
                :update-cycles 0
                :durable-state-bytes (estimate-state-bytes durable-state)}
-   :diagnostics {:code-cid-mismatch 0
+   :diagnostics {:behavior-cid-mismatch 0
                  :commit-crashed 0
                  :stale-generation-ignored 0
                  :invalid-transition 0}})
@@ -69,7 +71,7 @@
           (invalid-transition state ev)
           (let [cid-check (exec/verify-behavior-cid (:behavior-cid state) (:program ev))]
             (if-not (:ok? cid-check)
-              [(update-in state [:diagnostics :code-cid-mismatch] (fnil inc 0))
+              [(update-in state [:diagnostics :behavior-cid-mismatch] (fnil inc 0))
                [(:diagnose cid-check)]]
               [(-> state
                    (assoc :phase :activating
@@ -147,7 +149,8 @@
 ;; =============================================================================
 
 (defn save-dormant-actor!
-  "Atomically persists actor durable state + behavior-cid + telemetry via temp-file rename."
+  "Atomically persists actor durable state + behavior-cid + telemetry via temp-file move.
+   Fails loudly (throws) if the atomic move fails (Rule 5)."
   [state-file actor]
   (let [f (io/file state-file)
         parent (.getParentFile f)]
@@ -157,22 +160,38 @@
                    :durable-state (:durable-state actor)
                    :telemetry (:telemetry actor)
                    :diagnostics (:diagnostics actor)}
-          tmp (io/file (or parent (io/file ".")) (str (.getName f) ".tmp"))]
+          tmp (.toFile (Files/createTempFile (.toPath (or parent (io/file ".")))
+                                             (str (.getName f) ".")
+                                             ".tmp"
+                                             (make-array java.nio.file.attribute.FileAttribute 0)))]
       (spit tmp (pr-str payload))
-      (.renameTo tmp f))
+      (Files/move (.toPath tmp)
+                  (.toPath f)
+                  ^"[Ljava.nio.file.CopyOption;"
+                  (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING StandardCopyOption/ATOMIC_MOVE])))
     actor))
 
 (defn load-dormant-actor
-  "Loads a persisted actor from `state-file` directly into `:dormant` (nil runtime)."
+  "Loads and schema-validates a persisted actor from `state-file` directly into
+   `:dormant` (nil runtime). Throws loudly on malformed persisted state."
   [state-file]
   (let [raw (edn/read-string (slurp (io/file state-file)))]
+    (when-not (and (map? raw)
+                   (string? (:actor-id raw))
+                   (not (str/blank? (:actor-id raw)))
+                   (string? (:behavior-cid raw))
+                   (= 64 (count (str/trim (:behavior-cid raw))))
+                   (map? (:durable-state raw)))
+      (throw (ex-info "Invalid persisted dormant actor schema"
+                      {:state-file (str state-file)
+                       :keys (when (map? raw) (keys raw))})))
     (-> (init-actor-lifecycle {:actor-id (:actor-id raw)
                                :behavior-cid (:behavior-cid raw)
                                :durable-state (:durable-state raw)})
         (assoc :telemetry (merge {:wakeups 0 :update-cycles 0
                                   :durable-state-bytes (estimate-state-bytes (:durable-state raw))}
                                  (:telemetry raw))
-               :diagnostics (merge {:code-cid-mismatch 0 :commit-crashed 0
+               :diagnostics (merge {:behavior-cid-mismatch 0 :commit-crashed 0
                                     :stale-generation-ignored 0 :invalid-transition 0}
                                    (:diagnostics raw))))))
 
@@ -201,6 +220,8 @@
                                   (some? (:cursor message)) (assoc :cursor (:cursor message)))]
         (if-not (:ok? exec-res)
           (let [[a-pass _] (transition-lifecycle (assoc a2 :durable-state next-st) {:event :passivate})]
+            (when state-file
+              (save-dormant-actor! state-file a-pass))
             {:ok? false
              :failure-type (:failure-type exec-res)
              :actor a-pass
