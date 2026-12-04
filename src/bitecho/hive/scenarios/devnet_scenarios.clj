@@ -1,0 +1,615 @@
+(ns bitecho.hive.scenarios.devnet-scenarios
+  "Overnight 10-Scenario Hive In-Memory Verification Suite (`S1`–`S10`).
+   Exercises real Bitecho Sans-IO reducers (`light-node.core`, `core.data`, `core.storage`,
+   `core.delta`, `index.datalog`, `economy.spend-dac`, `economy.puzzle`, `economy.account`,
+   `core.subnet`) across multiple in-memory light nodes + validator state so any divergence
+   between in-memory execution and live devnet Mealy-agent runs is immediately visible."
+  (:require [bitecho.core.data :as data]
+            [bitecho.core.storage :as storage]
+            [bitecho.crypto :as crypto]
+            [bitecho.economy.account :as account]
+            [bitecho.fressian :as fressian]
+            [bitecho.index.datalog :as ridx]
+            [bitecho.light-node.core :as ln]
+            [clojure.string :as str]))
+
+;; =============================================================================
+;; Shared In-Memory Multi-Node Harness
+;; =============================================================================
+
+(defn make-in-memory-node
+  "Creates a deterministic in-memory Bitecho light node with Ed25519 keypair,
+   initial balance, and subscribed subnets."
+  [node-name & [{:keys [seed subnet-id subscribed-subnets balance epoch directory-pubkey]
+                 :or {subnet-id "bitecho.org/lab-01"
+                      subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev" "global"}
+                      balance 100000
+                      epoch 10}}]]
+  (let [kp (if seed (crypto/generate-keypair seed) (crypto/generate-keypair))
+        pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
+        priv-hex (str/lower-case (fressian/bytes->hex (:private kp)))
+        st (-> (ln/init-light-state {:pubkey pub-hex}
+                                    (cond-> {:subnet-id subnet-id
+                                             :subscribed-subnets subscribed-subnets
+                                             :epoch epoch}
+                                      directory-pubkey (assoc :directory-pubkey directory-pubkey)))
+               (assoc :account {:balance (long balance)
+                                :spendable (long balance)
+                                :nonce 0
+                                :seq 0}))]
+    {:name node-name
+     :pubkey pub-hex
+     :privkey (:private kp)
+     :privkey-hex priv-hex
+     :state st}))
+
+(defn exec-cmd
+  "Executes a Bitecho light-node command on `node`, returning `[updated-node result]`."
+  [node cmd-map]
+  (let [res (ln/handle-command (:state node) cmd-map (:privkey node))]
+    [(assoc node :state (:state res)) res]))
+
+(defn deliver-envelopes
+  "Delivers wire envelopes emitted by a sender to `target-node` via `ln/handle-wire-payload`."
+  [target-node envelopes]
+  (reduce (fn [[n evts] env]
+            (let [r (ln/handle-wire-payload (:state n) env (:privkey n))]
+              [(assoc n :state (:state r))
+               (into evts (or (:stdout-events r) []))]))
+          [target-node []]
+          envelopes))
+
+;; =============================================================================
+;; S1: Capability Publish + Resolve (BIP-034 Derived Datalog Index)
+;; =============================================================================
+
+(defn run-s1-capability-publish-resolve
+  "S1: Alpha publishes a capability; replicated to Beta; Beta lists & resolves
+   via BIP-034 derived `bitecho.index.datalog` with verified-once zero re-verify."
+  []
+  (let [alpha (make-in-memory-node :alpha {:seed "s1-alpha"})
+        beta (make-in-memory-node :beta {:seed "s1-beta"})
+        [alpha1 pub-res] (exec-cmd alpha {"cmd" "capability-publish"
+                                          "subnet_id" "bitecho.org/lab-01"
+                                          "capability_id" "s20261204-cap-01"
+                                          "capability_type" "storage/blob-pinning"
+                                          "price_echo" 25
+                                          "burn_floor" 5
+                                          "seq" 1})
+        [beta1 _] (deliver-envelopes beta (:net-envelopes pub-res))
+        unpack-calls (atom 0)
+        [beta2 list-res] (with-redefs [storage/unpack-capability-descriptor
+                                       (fn [& _]
+                                         (swap! unpack-calls inc)
+                                         (throw (ex-info "Must not re-verify indexed capability!" {})))]
+                           (exec-cmd beta1 {"cmd" "capability-list"
+                                            "subnet_id" "bitecho.org/lab-01"
+                                            "capability_type" "storage/blob-pinning"
+                                            "max_price_echo" 50}))
+        [_ resolve-res] (with-redefs [storage/unpack-capability-descriptor
+                                      (fn [& _]
+                                        (swap! unpack-calls inc)
+                                        (throw (ex-info "Must not re-verify indexed capability!" {})))]
+                          (exec-cmd beta2 {"cmd" "capability-resolve"
+                                           "subnet_id" "bitecho.org/lab-01"
+                                           "capability_id" "s20261204-cap-01"
+                                           "provider" (:pubkey alpha1)}))
+        ok? (and (true? (get-in pub-res [:response "ok"]))
+                 (= 1 (get-in list-res [:response "count"]))
+                 (= "s20261204-cap-01" (get-in list-res [:response "capabilities" 0 "capability_id"]))
+                 (true? (get-in resolve-res [:response "ok"]))
+                 (= "s20261204-cap-01" (get-in resolve-res [:response "descriptor" "capability_id"]))
+                 (zero? @unpack-calls))]
+    {:scenario :S1
+     :name "capability-publish-resolve"
+     :ok? ok?
+     :evidence {:publish-cid (get-in pub-res [:response "cid"])
+                :list-count (get-in list-res [:response "count"])
+                :resolve-ok (get-in resolve-res [:response "ok"])
+                :unpack-reverify-calls @unpack-calls}}))
+
+;; =============================================================================
+;; S2: Spend DAC Lifecycle (Allowed Op PASS, Disallowed Op & Post-Revoke FAIL)
+;; =============================================================================
+
+(defn run-s2-spend-dac-lifecycle
+  "S2: Issuer creates purpose-scoped Spend DAC (`allowed_ops: [\"transfer\"]`),
+   holder executes allowed op (PASS), attempts disallowed op (FAIL closed),
+   then issuer revokes DAC and subsequent spend fails closed."
+  []
+  (let [issuer (make-in-memory-node :issuer {:seed "s2-issuer" :balance 50000})
+        holder (make-in-memory-node :holder {:seed "s2-holder" :balance 1000})
+        [issuer1 issue-res] (exec-cmd issuer {"cmd" "spend-dac-issue"
+                                              "dac_id" "s20261204-dac-01"
+                                              "holder" (:pubkey holder)
+                                              "cap" 5000
+                                              "ttl_epochs" 100
+                                              "allowed_ops" ["transfer"]})
+        ;; Allowed op: transfer 1000 ECH signed by holder
+        [issuer2 allow-res] (exec-cmd issuer1 {"cmd" "spend-dac-spend"
+                                               "dac_id" "s20261204-dac-01"
+                                               "op" "transfer"
+                                               "recipient" (:pubkey holder)
+                                               "amount" 1000
+                                               "nonce" "n-allow-1"
+                                               "holder_privkey_hex" (:privkey-hex holder)})
+        ;; Disallowed op: storage-put MUST fail closed
+        [issuer3 disallow-res] (exec-cmd issuer2 {"cmd" "spend-dac-spend"
+                                                  "dac_id" "s20261204-dac-01"
+                                                  "op" "storage-put"
+                                                  "recipient" (:pubkey holder)
+                                                  "amount" 100
+                                                  "nonce" "n-disallow-1"
+                                                  "holder_privkey_hex" (:privkey-hex holder)})
+        ;; Over-cap spend MUST fail closed (remaining is 4000)
+        [issuer4 overcap-res] (exec-cmd issuer3 {"cmd" "spend-dac-spend"
+                                                 "dac_id" "s20261204-dac-01"
+                                                 "op" "transfer"
+                                                 "recipient" (:pubkey holder)
+                                                 "amount" 4500
+                                                 "nonce" "n-overcap-1"
+                                                 "holder_privkey_hex" (:privkey-hex holder)})
+        ;; Revoke DAC -> subsequent allowed op MUST fail closed
+        [issuer5 revoke-res] (exec-cmd issuer4 {"cmd" "spend-dac-revoke"
+                                                "dac_id" "s20261204-dac-01"})
+        [_ post-rev-res] (exec-cmd issuer5 {"cmd" "spend-dac-spend"
+                                            "dac_id" "s20261204-dac-01"
+                                            "op" "transfer"
+                                            "recipient" (:pubkey holder)
+                                            "amount" 100
+                                            "nonce" "n-post-rev-1"
+                                            "holder_privkey_hex" (:privkey-hex holder)})
+        ok? (and (true? (get-in issue-res [:response "ok"]))
+                 (true? (get-in allow-res [:response "ok"]))
+                 (= 1000 (get-in allow-res [:response "spent"]))
+                 (= 4000 (get-in allow-res [:response "remaining"]))
+                 (false? (get-in disallow-res [:response "ok"]))
+                 (false? (get-in overcap-res [:response "ok"]))
+                 (true? (get-in revoke-res [:response "ok"]))
+                 (false? (get-in post-rev-res [:response "ok"])))]
+    {:scenario :S2
+     :name "spend-dac-lifecycle"
+     :ok? ok?
+     :evidence {:issue-ok (get-in issue-res [:response "ok"])
+                :allow-spent (get-in allow-res [:response "spent"])
+                :disallow-error (get-in disallow-res [:response "error"])
+                :overcap-error (get-in overcap-res [:response "error"])
+                :post-revoke-error (get-in post-rev-res [:response "error"])}}))
+
+;; =============================================================================
+;; S3: Directory Register + Cold Lookup & Verify
+;; =============================================================================
+
+(defn run-s3-directory-register-cold-lookup
+  "S3: Alpha registers nickname with PoP; directory authority signs descriptor;
+   cold Beta (empty `:directory-cache`) verifies & looks up nickname."
+  []
+  (let [dir-kp (crypto/generate-keypair "s3-dir-authority")
+        dir-pub (str/lower-case (fressian/bytes->hex (:public dir-kp)))
+        alpha (make-in-memory-node :alpha {:seed "s3-alpha" :directory-pubkey dir-pub})
+        beta (make-in-memory-node :beta {:seed "s3-beta" :directory-pubkey dir-pub})
+        [_ reg-res] (exec-cmd alpha {"cmd" "directory-register"
+                                     "nickname" "s20261204-vec-nick"
+                                     "domain" "bitecho.org"})
+        pop-map (get-in reg-res [:response "pop"])
+        ;; Directory authority verifies PoP and signs descriptor
+        pop-kw {:domain (get pop-map "domain")
+                :nickname (get pop-map "nickname")
+                :pubkey (get pop-map "pubkey")
+                :home-set (get pop-map "home_set")
+                :epoch (long (get pop-map "epoch"))
+                :pop-signature (get pop-map "pop_signature")}
+        signed-desc (ln/sign-directory-descriptor (:private dir-kp) dir-pub pop-kw
+                                                  {:issued-epoch 10 :expires-epoch 730})
+        ;; Cold Beta starts with empty `:directory-cache` -> cold miss first
+        [beta1 miss-res] (exec-cmd beta {"cmd" "directory-lookup"
+                                         "nickname" "s20261204-vec-nick"})
+        ;; Cold lookup with fetched descriptor verifies signature & populates cache
+        [beta2 lookup-res] (exec-cmd beta1 {"cmd" "directory-lookup"
+                                            "nickname" "s20261204-vec-nick"
+                                            "descriptor" signed-desc})
+        [_ verify-res] (exec-cmd beta2 {"cmd" "directory-verify"
+                                        "nickname" "s20261204-vec-nick"
+                                        "descriptor" signed-desc})
+        ok? (and (true? (get-in reg-res [:response "ok"]))
+                 (false? (get-in miss-res [:response "ok"]))
+                 (= "directory-entry-not-found" (get-in miss-res [:response "error"]))
+                 (true? (get-in lookup-res [:response "ok"]))
+                 (= (:pubkey alpha) (:pubkey (get-in lookup-res [:response "descriptor"])))
+                 (true? (get-in verify-res [:response "ok"])))]
+    {:scenario :S3
+     :name "directory-register-cold-lookup"
+     :ok? ok?
+     :evidence {:uri (get-in reg-res [:response "uri"])
+                :cold-miss-error (get-in miss-res [:response "error"])
+                :lookup-ok (get-in lookup-res [:response "ok"])
+                :verify-ok (get-in verify-res [:response "ok"])}}))
+
+;; =============================================================================
+;; S4: Plain ECH Transfers & Finalized Accounting Conservation
+;; =============================================================================
+
+(defn run-s4-transfers
+  "S4: Plain ECH transfer from Alpha to Beta via `transfer` + canonical ledger
+   `account/apply-transfer`, asserting exact conservation on both sides."
+  []
+  (let [alpha (make-in-memory-node :alpha {:seed "s4-alpha" :balance 50000})
+        beta (make-in-memory-node :beta {:seed "s4-beta" :balance 10000})
+        amt 12500
+        burn-fee 50
+        [_ tx-res] (exec-cmd alpha {"cmd" "transfer"
+                                    "receiver" (:pubkey beta)
+                                    "amount" amt
+                                    "burn" burn-fee})
+        tx-env (first (:net-envelopes tx-res))
+        payload-bytes (get-in tx-env [:event :message :payload])
+        decoded-tx (when payload-bytes (fressian/decode-wire payload-bytes))
+        tx-obj (or (:transfer decoded-tx) decoded-tx)
+        ledger0 {(:pubkey alpha) {:balance 50000 :seq 0 :deps []}
+                 (:pubkey beta) {:balance 10000 :seq 0 :deps []}}
+        ledger1 (account/apply-transfer ledger0 tx-obj)
+        a-bal (get-in ledger1 [(:pubkey alpha) :balance])
+        b-bal (get-in ledger1 [(:pubkey beta) :balance])
+        ok? (and (true? (get-in tx-res [:response "ok"]))
+                 (some? tx-env)
+                 (= a-bal (- 50000 amt))
+                 (= b-bal (+ 10000 amt))
+                 (= (+ a-bal b-bal) (+ 50000 10000)))]
+    {:scenario :S4
+     :name "transfers"
+     :ok? ok?
+     :evidence {:tx-ok (get-in tx-res [:response "ok"])
+                :alpha-after a-bal
+                :beta-after b-bal
+                :burned burn-fee}}))
+
+;; =============================================================================
+;; S5: SCI Puzzles (puzzle-hash + puzzle-eval + lock-intent + settle-intent)
+;; =============================================================================
+
+(defn run-s5-sci-puzzles
+  "S5: End-to-end SCI puzzle creation (`puzzle-hash`), evaluation (`puzzle-eval`
+   with both valid and invalid solutions), escrow lock (`lock-intent`), and
+   settlement (`settle-intent`)."
+  []
+  (let [payer (make-in-memory-node :payer {:seed "s5-payer" :balance 50000})
+        worker (make-in-memory-node :worker {:seed "s5-worker" :balance 1000})
+        puzzle-src "(if (= (:secret solution) \"bitecho-42\") [{:type :release :receiver (:receiver env) :amount (:amount env)}] [])"
+        [payer1 hash-res] (exec-cmd payer {"cmd" "puzzle-hash"
+                                           "puzzle_source" puzzle-src})
+        p-hash (get-in hash-res [:response "puzzle_hash"])
+        [payer2 good-eval] (exec-cmd payer1 {"cmd" "puzzle-eval"
+                                             "puzzle_source" puzzle-src
+                                             "solution" "{:secret \"bitecho-42\"}"
+                                             "amount" 2500
+                                             "payer" (:pubkey payer1)
+                                             "receiver" (:pubkey worker)})
+        [payer3 bad-eval] (exec-cmd payer2 {"cmd" "puzzle-eval"
+                                            "puzzle_source" puzzle-src
+                                            "solution" "{:secret \"wrong\"}"
+                                            "amount" 2500
+                                            "payer" (:pubkey payer2)
+                                            "receiver" (:pubkey worker)})
+        [payer4 lock-res] (exec-cmd payer3 {"cmd" "lock-intent"
+                                            "receiver" (:pubkey worker)
+                                            "amount" 2500
+                                            "puzzle_hash" p-hash
+                                            "timeout_epoch" 200})
+        intent-id (or (get-in lock-res [:response "intent_id"])
+                      (get-in lock-res [:response "escrow_id"]))
+        [_ settle-res] (exec-cmd payer4 {"cmd" "release-intent"
+                                         "intent_id" intent-id
+                                         "puzzle_source" puzzle-src
+                                         "solution" "{:secret \"bitecho-42\"}"})
+        ok? (and (true? (get-in hash-res [:response "ok"]))
+                 (= 64 (count p-hash))
+                 (true? (get-in good-eval [:response "valid"]))
+                 (false? (get-in bad-eval [:response "valid"]))
+                 (true? (get-in lock-res [:response "ok"]))
+                 (true? (get-in settle-res [:response "ok"])))]
+    {:scenario :S5
+     :name "sci-puzzles"
+     :ok? ok?
+     :evidence {:puzzle-hash p-hash
+                :good-valid (get-in good-eval [:response "valid"])
+                :bad-valid (get-in bad-eval [:response "valid"])
+                :lock-ok (get-in lock-res [:response "ok"])
+                :settle-ok (get-in settle-res [:response "ok"])}}))
+
+;; =============================================================================
+;; S6: Subcircles (Child Subnet Anchor + Isolation from Parent)
+;; =============================================================================
+
+(defn run-s6-subcircles
+  "S6: Creates & anchors child subnet `bitecho.org/lab-01/s20261204-sub`,
+   verifies anchor on parent, posts inside child, and verifies zero leakage
+   into a parent-only subscriber."
+  []
+  (let [child-sub "bitecho.org/lab-01/s20261204-sub"
+        parent-sub "bitecho.org/lab-01"
+        child-a (make-in-memory-node :child-a {:seed "s6-child-a"
+                                               :subnet-id child-sub
+                                               :subscribed-subnets #{child-sub parent-sub}})
+        child-b (make-in-memory-node :child-b {:seed "s6-child-b"
+                                               :subnet-id child-sub
+                                               :subscribed-subnets #{child-sub}})
+        parent-only (make-in-memory-node :parent-only {:seed "s6-parent-only"
+                                                       :subnet-id parent-sub
+                                                       :subscribed-subnets #{parent-sub}})
+        [child-a1 anchor-res] (exec-cmd child-a {"cmd" "anchor-subnet"
+                                                 "subnet_id" child-sub
+                                                 "parent_subnet" parent-sub})
+        [child-a2 verify-res] (exec-cmd child-a1 {"cmd" "verify-subnet-anchor"
+                                                  "subnet_id" child-sub
+                                                  "parent_subnet" parent-sub})
+        [_ bcast-res] (exec-cmd child-a2 {"cmd" "broadcast"
+                                          "subnet_id" child-sub
+                                          "text" "s20261204-child-only-secret"
+                                          "burn" 0})
+        [child-b1 _] (deliver-envelopes child-b (:net-envelopes bcast-res))
+        [parent1 _] (deliver-envelopes parent-only (:net-envelopes bcast-res))
+        [_ child-inbox] (exec-cmd child-b1 {"cmd" "inbox" "subnet_id" child-sub "peek" true})
+        [_ parent-inbox] (exec-cmd parent1 {"cmd" "inbox" "subnet_id" parent-sub "peek" true})
+        child-msgs (or (get-in child-inbox [:response "broadcasts"])
+                       (get-in child-inbox [:response "messages"]) [])
+        parent-msgs (or (get-in parent-inbox [:response "broadcasts"])
+                        (get-in parent-inbox [:response "messages"]) [])
+        dropped-count (long (or (get-in (:state parent1) [:diagnostics :subnet-mismatch-dropped]) 0))
+        ok? (and (true? (get-in anchor-res [:response "ok"]))
+                 (true? (get-in verify-res [:response "ok"]))
+                 (true? (get-in verify-res [:response "verified"]))
+                 (= 1 (count child-msgs))
+                 (zero? (count parent-msgs))
+                 (pos? dropped-count))]
+    {:scenario :S6
+     :name "subcircles"
+     :ok? ok?
+     :evidence {:anchor-ok (get-in anchor-res [:response "ok"])
+                :verify-ok (get-in verify-res [:response "ok"])
+                :child-received (count child-msgs)
+                :parent-received (count parent-msgs)
+                :parent-dropped dropped-count}}))
+
+;; =============================================================================
+;; S7: P2P Connections (Offer/Answer + Zero-Burn Send + Drop & Re-Establish)
+;; =============================================================================
+
+(defn run-s7-p2p-connections
+  "S7: Establishes sealed session + direct P2P leg (including HTTPS relay
+   candidate), executes zero-burn send, simulates channel drop + re-establish,
+   and verifies delivery."
+  []
+  (let [alpha (make-in-memory-node :alpha {:seed "s7-alpha" :balance 50000})
+        beta (make-in-memory-node :beta {:seed "s7-beta" :balance 50000})
+        ;; 1. Sealed session offer -> accept
+        [alpha1 offer-res] (exec-cmd alpha {"cmd" "offer"
+                                            "callee" (:pubkey beta)
+                                            "price" 10
+                                            "burn" 100})
+        sid (get-in offer-res [:response "session_id"])
+        [beta1 _] (deliver-envelopes beta (:net-envelopes offer-res))
+        [beta2 accept-res] (exec-cmd beta1 {"cmd" "accept"
+                                            "session_id" sid})
+        [alpha2 _] (deliver-envelopes alpha1 (:net-envelopes accept-res))
+        ;; 2. P2P offer (with UDP + HTTPS relay candidate) -> P2P answer -> connected
+        [alpha3 p2p-off] (exec-cmd alpha2 {"cmd" "p2p-offer"
+                                           "session_id" sid
+                                           "candidates" "a=candidate:1 1 udp 2122260223 192.0.2.1 5042 typ host\na=candidate:2 1 tcp 1015021823 35.212.172.159 443 typ relay"})
+        [beta3 _] (deliver-envelopes beta2 (:net-envelopes p2p-off))
+        [beta4 p2p-ans] (exec-cmd beta3 {"cmd" "p2p-answer"
+                                         "session_id" sid
+                                         "candidates" "a=candidate:1 1 udp 2122260223 198.51.100.2 5043 typ host"})
+        [alpha4 _] (deliver-envelopes alpha3 (:net-envelopes p2p-ans))
+        [alpha5 _] (exec-cmd alpha4 {"cmd" "p2p-channel-state" "session_id" sid "connected" true})
+        [beta5 _] (exec-cmd beta4 {"cmd" "p2p-channel-state" "session_id" sid "connected" true})
+        ;; 3. Zero-burn P2P send #1
+        [alpha6 send1] (exec-cmd alpha5 {"cmd" "send"
+                                         "session_id" sid
+                                         "text" "s20261204-p2p-msg-1"
+                                         "burn" 0})
+        [beta6 _] (deliver-envelopes beta5 (:net-envelopes send1))
+        ;; 4. Simulate drop -> re-establish -> send #2
+        [alpha7 drop-res] (exec-cmd alpha6 {"cmd" "p2p-channel-state" "session_id" sid "connected" false "error" "ice-disconnected"})
+        [alpha8 re-res] (exec-cmd alpha7 {"cmd" "p2p-channel-state" "session_id" sid "connected" true})
+        [_ send2] (exec-cmd alpha8 {"cmd" "send"
+                                    "session_id" sid
+                                    "text" "s20261204-p2p-msg-2"
+                                    "burn" 0})
+        [beta7 _] (deliver-envelopes beta6 (:net-envelopes send2))
+        [_ inbox-res] (exec-cmd beta7 {"cmd" "inbox" "peek" true})
+        texts (mapv #(or (get % "text") (:text %)) (get-in inbox-res [:response "messages"]))
+        ok? (and (true? (get-in offer-res [:response "ok"]))
+                 (true? (get-in accept-res [:response "ok"]))
+                 (true? (get-in p2p-off [:response "ok"]))
+                 (true? (get-in p2p-ans [:response "ok"]))
+                 (true? (get-in send1 [:response "ok"]))
+                 (true? (get-in drop-res [:response "ok"]))
+                 (true? (get-in re-res [:response "ok"]))
+                 (true? (get-in send2 [:response "ok"]))
+                 (= ["s20261204-p2p-msg-1" "s20261204-p2p-msg-2"] texts))]
+    {:scenario :S7
+     :name "p2p-connections"
+     :ok? ok?
+     :evidence {:session-id sid
+                :delivered-texts texts}}))
+
+;; =============================================================================
+;; S8: BIP-035 Delta Chain, Full Depth, Cold-Restart, Cross-Node & Auto-Compaction
+;; =============================================================================
+
+(defn run-s8-bip035-delta-chain
+  "S8: reset -> swap -> swap -> swap (depth 3), validator apply-pointer pin
+   accounting, cold-restart encode/decode + Tier-2 hydration read-back,
+   cross-node replicated read, and auto-compaction trigger."
+  []
+  (let [alpha (make-in-memory-node :alpha {:seed "s8-alpha"})
+        beta (make-in-memory-node :beta {:seed "s8-beta"})
+        sub "bitecho.org/lab-01"
+        slot "s20261204-delta"
+        ;; 1. reset (seq 1) -> swap (seq 2, depth 1) -> swap (seq 3, depth 2) -> swap (seq 4, depth 3)
+        d0 {:items (vec (for [i (range 25)] {:id i :label (str "entry-" i) :pad "aaaaaaaaaa"}))
+            :step 0}
+        d1 (assoc d0 :step 1)
+        d2 (assoc d1 :step 2)
+        d3 (assoc d2 :step 3)
+        [a1 r1] (exec-cmd alpha {"cmd" "storage-put" "subnet_id" sub "slot" slot "mode" "reset" "local_only" true "data" d0})
+        [a2 r2] (exec-cmd a1 {"cmd" "storage-put" "subnet_id" sub "slot" slot "mode" "swap" "local_only" true "data" d1})
+        [a3 r3] (exec-cmd a2 {"cmd" "storage-put" "subnet_id" sub "slot" slot "mode" "swap" "local_only" true "data" d2})
+        [a4 r4] (exec-cmd a3 {"cmd" "storage-put" "subnet_id" sub "slot" slot "mode" "swap" "local_only" true "data" d3})
+        ;; 2. Validator apply-pointer across all 4 pointers (verifying v2 CAS + pin accounting)
+        val-ctx {:subnet-id sub
+                 :path-acl [{:pattern "storage/*"
+                             :principal {:type :pubkey :pubkey (:pubkey alpha)}}]}
+        val-res (reduce (fn [v-st r]
+                          (let [blob (get-in r [:response "blob"])
+                                ptr (get-in r [:response "pointer"])
+                                v1 (update v-st :blobs #(or (:state (data/put-blob % blob)) (data/put-blob % blob)))
+                                ap (data/apply-pointer v1 ptr val-ctx)]
+                            (if (:ok? ap) (:state ap) (reduced ap))))
+                        (data/init-data-state)
+                        [r1 r2 r3 r4])
+        p4 (get-in r4 [:response "pointer"])
+        val-chain (get-in val-res [:pointer-chains [(or (:pointer/subnet p4) sub) (:pointer/path p4)]])
+        ;; 3. Cold-restart read-back (strip volatile caches via encode/decode, re-attach Tier-2 disk blobs)
+        disk-blobs (:storage-blobs (:state a4))
+        wire-bytes (ln/encode-light-state (:state a4))
+        decoded-raw (fressian/decode-local-persistence-wire wire-bytes)
+        decoded-st (-> (ln/decode-light-state wire-bytes)
+                       (assoc :storage-blobs disk-blobs :blobs disk-blobs))
+        cold-a (assoc a4 :state decoded-st)
+        [_ cold-get] (exec-cmd cold-a {"cmd" "storage-get" "subnet_id" sub "slot" slot})
+        ;; 4. Cross-node replicated read on Beta (delivering all 4 wire envelopes)
+        all-envs (vec (mapcat :net-envelopes [r1 r2 r3 r4]))
+        [beta1 _] (deliver-envelopes beta all-envs)
+        beta-ptr (get-in (:state beta1) [:storage-pointers [sub (get-in r4 [:response "path"])]])
+        ;; 5. Auto-compaction trigger (rewrite 100% of payload so delta >= 0.75 * full -> emits :full)
+        d-big {:completely-replaced (vec (for [i (range 40)] {:k i :v (str "new-payload-" i "-" (* i i))}))}
+        [_ r-auto] (exec-cmd a4 {"cmd" "storage-put" "subnet_id" sub "slot" slot "mode" "auto" "local_only" true "data" d-big})
+        ;; 6. BIP-034 read index check on cold state
+        indexed-stor (ridx/query-pointers (:read-index decoded-st) {:kind :storage :subnet sub})
+        ok? (and (= "full" (get-in r1 [:response "mode"]))
+                 (= "delta" (get-in r2 [:response "mode"]))
+                 (= "delta" (get-in r3 [:response "mode"]))
+                 (= "delta" (get-in r4 [:response "mode"]))
+                 (= 4 (count val-chain))
+                 (not (contains? decoded-raw :storage-read-cache))
+                 (not (contains? decoded-raw :read-index))
+                 (true? (get-in cold-get [:response "ok"]))
+                 (= d3 (get-in cold-get [:response "data"]))
+                 (some? beta-ptr)
+                 (= 4 (:pointer/seq beta-ptr))
+                 (= "full" (get-in r-auto [:response "mode"]))
+                 (= 1 (count indexed-stor))
+                 (= :delta (:pointer/mode (first indexed-stor)))
+                 (= 3 (:pointer/chain-depth (first indexed-stor))))]
+    {:scenario :S8
+     :name "bip035-delta-chain-full-depth"
+     :ok? ok?
+     :evidence {:modes [(get-in r1 [:response "mode"])
+                        (get-in r2 [:response "mode"])
+                        (get-in r3 [:response "mode"])
+                        (get-in r4 [:response "mode"])
+                        (get-in r-auto [:response "mode"])]
+                :validator-chain-len (count val-chain)
+                :cold-read-ok (get-in cold-get [:response "ok"])
+                :beta-replicated-seq (:pointer/seq beta-ptr)
+                :datalog-depth (:pointer/chain-depth (first indexed-stor))}}))
+
+;; =============================================================================
+;; S9: Artifact Publish + Fetch by CID with SHA-256 Verification
+;; =============================================================================
+
+(defn run-s9-artifact-publish-fetch
+  "S9: Alpha publishes an artifact to `bitecho.org/dev`; replicated to Beta;
+   Beta fetches by path & CID and verifies SHA-256 content integrity."
+  []
+  (let [alpha (make-in-memory-node :alpha {:seed "s9-alpha"})
+        beta (make-in-memory-node :beta {:seed "s9-beta"})
+        payload "Bitecho overnight scenario S9 artifact payload 2026-12-04"
+        payload-hex (fressian/bytes->hex (fressian/utf8->bytes payload))
+        [_ put-res] (exec-cmd alpha {"cmd" "artifact-put"
+                                     "subnet_id" "bitecho.org/dev"
+                                     "path" "lab/s20261204-art.txt"
+                                     "hex" payload-hex
+                                     "seq" 1})
+        cid (get-in put-res [:response "cid"])
+        [beta1 _] (deliver-envelopes beta (:net-envelopes put-res))
+        [_ get-res] (exec-cmd beta1 {"cmd" "artifact-get"
+                                     "subnet_id" "bitecho.org/dev"
+                                     "path" "lab/s20261204-art.txt"})
+        got-cid (get-in get-res [:response "cid"])
+        got-hex (get-in get-res [:response "data_hex"])
+        ok? (and (true? (get-in put-res [:response "ok"]))
+                 (= 64 (count cid))
+                 (true? (get-in get-res [:response "ok"]))
+                 (= cid got-cid)
+                 (= payload-hex got-hex))]
+    {:scenario :S9
+     :name "artifact-publish-fetch"
+     :ok? ok?
+     :evidence {:cid cid
+                :got-cid got-cid
+                :bytes-match? (= payload-hex got-hex)}}))
+
+;; =============================================================================
+;; S10: Broadcast Delivery (BIP-027 No-Silent-Drop + Unsubscribed Isolation)
+;; =============================================================================
+
+(defn run-s10-broadcast-delivery
+  "S10: Alpha broadcasts to `bitecho.org/lab-01`; all subscribed nodes (Beta,
+   Gamma) receive the exact broadcast with 0 silent drops; unsubscribed Delta
+   drops cleanly with counted `:subnet-mismatch-dropped`."
+  []
+  (let [alpha (make-in-memory-node :alpha {:seed "s10-alpha"})
+        beta (make-in-memory-node :beta {:seed "s10-beta" :subscribed-subnets #{"bitecho.org/lab-01"}})
+        gamma (make-in-memory-node :gamma {:seed "s10-gamma" :subscribed-subnets #{"bitecho.org/lab-01"}})
+        delta (make-in-memory-node :delta {:seed "s10-delta"
+                                           :subnet-id "global"
+                                           :subscribed-subnets #{"global"}})
+        [_ bcast-res] (exec-cmd alpha {"cmd" "broadcast"
+                                       "subnet_id" "bitecho.org/lab-01"
+                                       "text" "s20261204-bcast-01"
+                                       "burn" 0})
+        envs (:net-envelopes bcast-res)
+        [beta1 _] (deliver-envelopes beta envs)
+        [gamma1 _] (deliver-envelopes gamma envs)
+        [delta1 _] (deliver-envelopes delta envs)
+        [_ b-in] (exec-cmd beta1 {"cmd" "inbox" "subnet_id" "bitecho.org/lab-01" "peek" true})
+        [_ g-in] (exec-cmd gamma1 {"cmd" "inbox" "subnet_id" "bitecho.org/lab-01" "peek" true})
+        [_ d-in] (exec-cmd delta1 {"cmd" "inbox" "subnet_id" "bitecho.org/lab-01" "peek" true})
+        extract-text #(or (get % "text") (:text %))
+        b-texts (mapv extract-text (get-in b-in [:response "broadcasts"]))
+        g-texts (mapv extract-text (get-in g-in [:response "broadcasts"]))
+        d-texts (mapv extract-text (get-in d-in [:response "broadcasts"]))
+        d-dropped (long (or (get-in (:state delta1) [:diagnostics :subnet-mismatch-dropped]) 0))
+        ok? (and (true? (get-in bcast-res [:response "ok"]))
+                 (= ["s20261204-bcast-01"] b-texts)
+                 (= ["s20261204-bcast-01"] g-texts)
+                 (empty? d-texts)
+                 (pos? d-dropped))]
+    {:scenario :S10
+     :name "broadcast-delivery"
+     :ok? ok?
+     :evidence {:beta-texts b-texts
+                :gamma-texts g-texts
+                :delta-texts d-texts
+                :delta-dropped d-dropped}}))
+
+(defn run-all-devnet-scenarios
+  "Runs all 10 in-memory Hive scenarios (`S1`–`S10`) and returns a structured summary."
+  []
+  (let [results [(run-s1-capability-publish-resolve)
+                 (run-s2-spend-dac-lifecycle)
+                 (run-s3-directory-register-cold-lookup)
+                 (run-s4-transfers)
+                 (run-s5-sci-puzzles)
+                 (run-s6-subcircles)
+                 (run-s7-p2p-connections)
+                 (run-s8-bip035-delta-chain)
+                 (run-s9-artifact-publish-fetch)
+                 (run-s10-broadcast-delivery)]
+        passed (count (filter :ok? results))]
+    {:ok? (= passed (count results))
+     :passed passed
+     :total (count results)
+     :scenarios results}))
