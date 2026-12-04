@@ -5,7 +5,8 @@
 
    All concrete Bitecho and clj-einsum glue lives here in Hive so Mealy remains
    a 0-dependency pure harness."
-  (:require [bitecho.light-node.cli :as cli]
+  (:require [bitecho.hive.caretaker :as caretaker]
+            [bitecho.light-node.cli :as cli]
             [clojure.data.json :as json]
             [clojure.java.shell :as sh]
             [clojure.string :as str]
@@ -153,6 +154,15 @@
       (if ok
         (apply run-bitecho-ctl! cfg args)
         {:ok false :error error}))))
+
+(defn make-attenuated-bitecho-ctl-handler
+  "Unification IV Wave 4 §B #7: Constructs an attenuated caretaker-wrapped `:net/bitecho`
+   broker handle (`{:handler fn :stop! fn :status fn}`) for Mealy daemons with explicit
+   verb/subnet allowlists, call budgets, zero ambient node keys, and irreversible `(stop!)`."
+  [cfg caretaker-opts]
+  (caretaker/wrap-handler-with-caretaker
+   (make-bitecho-ctl-handler cfg)
+   caretaker-opts))
 
 ;; =============================================================================
 ;; 2. clj-einsum Gemma 4 E2B IIntelligencePort Binding (M2 Contract)

@@ -2,6 +2,7 @@
   "Test runner for Bitecho Hive (`alpeware/hive`)."
   (:require [bitecho.hive.agent-runner-test]
             [bitecho.hive.arena-bounty-test]
+            [bitecho.hive.caretaker-test]
             [bitecho.hive.core-test]
             [bitecho.hive.devnet-scenarios-test]
             [bitecho.hive.fidelity-harness-test]
@@ -18,10 +19,12 @@
             [bitecho.hive.twin-coordinator-test]
             [bitecho.hive.twin-stage1-test]
             [bitecho.hive.unification-metrics-test]
+            [bitecho.hive.wave4-red-before-green-test]
             [clojure.test :as t]))
 
 (def ^:private all-test-namespaces
   ['bitecho.hive.agent-runner-test
+   'bitecho.hive.caretaker-test
    'bitecho.hive.core-test
    'bitecho.hive.devnet-scenarios-test
    'bitecho.hive.fidelity-harness-test
@@ -38,7 +41,8 @@
    'bitecho.hive.trace-viz-test
    'bitecho.hive.twin-coordinator-test
    'bitecho.hive.twin-stage1-test
-   'bitecho.hive.unification-metrics-test])
+   'bitecho.hive.unification-metrics-test
+   'bitecho.hive.wave4-red-before-green-test])
 
 (defn- parse-selected-namespaces
   [args]
