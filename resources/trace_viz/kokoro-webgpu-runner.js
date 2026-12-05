@@ -1346,7 +1346,7 @@ export class KokoroWebGpuRunner {
   dispatchDynamic(enc, name, storageBufs, uniformBytes, gx, gy, gz, temps) {
     const pipe = this.dynPipelineCache.get(name);
     if (!pipe) throw new Error(`Missing clj-einsum dynamic WGSL pipeline: ${name}`);
-    const uBuf = this.makeUniform(uniformBytes);
+    const uBuf = this.makeUniformU32F32(uniformBytes);
     if (temps) temps.push(uBuf);
     const entries = storageBufs.map((buf, idx) => ({
       binding: idx,
