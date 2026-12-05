@@ -62,7 +62,7 @@
    - Fails closed on unknown step ops (`:unknown-step-op`, `:proposal nil`).
    - Records a deterministic small-step `:tx-trace` reproducible via `replay-tx-trace`."
   [{:keys [behavior-cid program state message fuel-budget]
-    :or {fuel-budget 100}}]
+    :or {fuel-budget core-exec/default-fuel-budget}}]
   (let [cid-check (verify-behavior-cid behavior-cid program)]
     (if-not (:ok? cid-check)
       (assoc cid-check :proposal nil :fuel-used 0 :tx-trace [])
@@ -75,12 +75,18 @@
                fuel-used 0
                trace []]
           (if (empty? rem-steps)
-            {:ok? true
-             :behavior-cid (:behavior-cid cid-check)
-             :fuel-used fuel-used
-             :fuel-remaining (- budget fuel-used)
-             :proposal {:state cur-st :effects effects}
-             :tx-trace trace}
+            (let [outcome-cid (core-exec/compute-behavior-cid
+                               {:behavior-cid (:behavior-cid cid-check)
+                                :state cur-st
+                                :effects effects
+                                :tx-trace trace})]
+              {:ok? true
+               :behavior-cid (:behavior-cid cid-check)
+               :fuel-used fuel-used
+               :fuel-remaining (- budget fuel-used)
+               :proposal {:state cur-st :effects effects}
+               :tx-trace trace
+               :outcome-cid outcome-cid})
             (let [step (first rem-steps)
                   op (:op step)
                   cost (long (max 1 (long (or (:cost step) 1))))
@@ -143,38 +149,77 @@
                          (conj trace tx-entry)))))))))))
 
 (defn replay-tx-trace
-  "Stretch `#9`: Deterministic small-step tx trace replayer reproducing the exact
-   committed state and declared effects from `initial-state`, `program`, and `tx-trace`."
-  [initial-state program tx-trace]
-  (let [bcid (compute-behavior-cid program)]
-    (loop [rem-tx (vec (or tx-trace []))
-           cur-st (or initial-state {})
-           effects []]
-      (if (empty? rem-tx)
-        {:ok? true :behavior-cid bcid :state cur-st :effects effects}
-        (let [{:keys [op message]} (first rem-tx)]
-          (cond
-            (= :write-store op)
-            {:ok? false :error "store-write-denied" :failure-type :store-write-denied}
+  "Stretch `#9` + Wave 6 A4-hive L3: Deterministic small-step tx trace replayer
+   reconciling every trace entry's op/order against `(:steps program)` and, when
+   `expected-outcome-cid` is supplied, verifying `:outcome-cid` fail-closed."
+  ([initial-state program tx-trace]
+   (replay-tx-trace initial-state program tx-trace nil))
+  ([initial-state program tx-trace expected-outcome-cid]
+   (let [bcid (compute-behavior-cid program)
+         prog-steps (vec (or (:steps program) []))
+         trace-vec (vec (or tx-trace []))]
+     (if-not (and (= (count prog-steps) (count trace-vec))
+                  (every? (fn [[ps te]] (= (:op ps) (:op te)))
+                          (map vector prog-steps trace-vec)))
+       {:ok? false
+        :error "trace-op-mismatch"
+        :failure-type :trace-op-mismatch
+        :trace-verified? false}
+       (loop [rem-tx trace-vec
+              cur-st (or initial-state {})
+              effects []]
+         (if (empty? rem-tx)
+           (let [actual-cid (core-exec/compute-behavior-cid
+                             {:behavior-cid bcid
+                              :state cur-st
+                              :effects effects
+                              :tx-trace trace-vec})]
+             (if (and (some? expected-outcome-cid)
+                      (not= (core-exec/normalize-cid64 expected-outcome-cid) actual-cid))
+               {:ok? false
+                :error "trace-cid-mismatch"
+                :failure-type :trace-cid-mismatch
+                :expected-outcome-cid expected-outcome-cid
+                :actual-outcome-cid actual-cid
+                :trace-verified? false}
+               {:ok? true
+                :behavior-cid bcid
+                :state cur-st
+                :effects effects
+                :outcome-cid actual-cid
+                :trace-verified? (boolean (or (nil? expected-outcome-cid)
+                                              (= (core-exec/normalize-cid64 expected-outcome-cid) actual-cid)))}))
+           (let [{:keys [op message]} (first rem-tx)]
+             (cond
+               (= :write-store op)
+               {:ok? false :error "store-write-denied" :failure-type :store-write-denied :trace-verified? false}
 
-            (not (contains? known-step-ops op))
-            {:ok? false :error "unknown-step-op" :failure-type :unknown-step-op}
+               (not (contains? known-step-ops op))
+               {:ok? false :error "unknown-step-op" :failure-type :unknown-step-op :trace-verified? false}
 
-            :else
-            (let [[next-st next-effects] (apply-step cur-st effects message {:op op})]
-              (recur (rest rem-tx) next-st next-effects))))))))
+               :else
+               (let [[next-st next-effects] (apply-step cur-st effects message {:op op})]
+                 (recur (rest rem-tx) next-st next-effects))))))))))
 
-(defn commit-executor-outcome
-  "Pure runtime commit reducer (BIP-037 §2.1 directionality):
-   Only the runtime commits executor proposals. On success, increments
-   `[:diagnostics :executor-ok]`; on failure (`:fuel-exhausted`, `:store-write-denied`,
-   `:behavior-cid-mismatch`, `:unknown-step-op`), leaves actor state untouched,
-   increments `[:diagnostics failure-type]`, and emits the `:diagnose` effect."
+(defn commit-executor-outcome-map
+  "Pure runtime commit reducer returning the canonical `bitecho.core.executor` map shape
+   `{:state <st> :committed? <bool> :proposal <prop|nil> :effects [...]}`."
   [actor-state outcome]
   (if (:ok? outcome)
-    [(update-in (get-in outcome [:proposal :state]) [:diagnostics :executor-ok] (fnil inc 0))
-     (vec (or (get-in outcome [:proposal :effects]) []))]
+    {:state (update-in (get-in outcome [:proposal :state]) [:diagnostics :executor-ok] (fnil inc 0))
+     :committed? true
+     :proposal (:proposal outcome)
+     :effects (vec (or (get-in outcome [:proposal :effects]) []))}
     (let [reason (or (:failure-type outcome) :executor-failed)
           diag (or (:diagnose outcome) {:effect :diagnose :reason reason})]
-      [(update-in actor-state [:diagnostics reason] (fnil inc 0))
-       [diag]])))
+      {:state (update-in actor-state [:diagnostics reason] (fnil inc 0))
+       :committed? false
+       :proposal nil
+       :effects [diag]})))
+
+(defn commit-executor-outcome
+  "Pure runtime commit reducer returning `[new-state effects]` (tuple wrapper over
+   `commit-executor-outcome-map` for Hive passivation/turn callers)."
+  [actor-state outcome]
+  (let [{:keys [state effects]} (commit-executor-outcome-map actor-state outcome)]
+    [state effects]))

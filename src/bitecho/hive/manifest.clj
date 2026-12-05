@@ -71,6 +71,18 @@
             agents)
       {:ok? false :error "invalid-behavior-cid" :failure-type :invalid-behavior-cid}
 
+      (some (fn [a]
+              (let [mc (get-in a [:capabilities :max-calls])]
+                (and (some? mc) (not (and (integer? mc) (>= (long mc) 0))))))
+            agents)
+      {:ok? false :error "invalid-max-calls" :failure-type :invalid-max-calls}
+
+      (some (fn [a]
+              (let [ex (get-in a [:capabilities :expires-ms])]
+                (and (some? ex) (not (and (integer? ex) (pos? (long ex)))))))
+            agents)
+      {:ok? false :error "invalid-expires-ms" :failure-type :invalid-expires-ms}
+
       :else
       {:ok? true})))
 
