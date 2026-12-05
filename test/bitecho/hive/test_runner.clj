@@ -10,6 +10,7 @@
             [bitecho.hive.genesis-test]
             [bitecho.hive.manifest-test]
             [bitecho.hive.mealy-bip002-hive-test]
+            [bitecho.hive.org-evolution-test]
             [bitecho.hive.passivation-test]
             [bitecho.hive.rl-env-test]
             [bitecho.hive.rolling-upgrade-sim-test]
@@ -36,6 +37,7 @@
    'bitecho.hive.fidelity-harness-test
    'bitecho.hive.manifest-test
    'bitecho.hive.mealy-bip002-hive-test
+   'bitecho.hive.org-evolution-test
    'bitecho.hive.passivation-test
    'bitecho.hive.arena-bounty-test
    'bitecho.hive.rl-env-test
