@@ -515,7 +515,12 @@
                  model-name (:model role-info)
                  mock-fn (make-seeded-arena-output-fn role)
                  wrapped-compute-fn (fn wcfn
-                                      ([prompt] (wcfn nil prompt {}))
+                                      ([prompt-or-req]
+                                       (if (map? prompt-or-req)
+                                         (wcfn (:session prompt-or-req)
+                                               (:prompt prompt-or-req)
+                                               (or (:opts prompt-or-req) {}))
+                                         (wcfn nil prompt-or-req {})))
                                       ([sess prompt] (wcfn sess prompt {}))
                                       ([sess prompt eff-opts]
                                        (compute-fn sess prompt

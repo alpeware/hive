@@ -237,3 +237,59 @@
       (is (= "ok-3" (:text r3)))
       (is (= true (:delta-mode? (nth @sent-reqs 2))))
       (is (= "D3" (:prompt (nth @sent-reqs 2)))))))
+
+(deftest mealy-bip002-a1-full-prompt-after-mid-session-restart-test
+  (testing "A1 (Axiom M1): after Turn 1 succeeds and Turn 2 times out mid-session, Turn 3 MUST re-send the FULL prompt (delta-mode? false), then Turn 4 resumes delta framing"
+    (let [calls (atom 0)
+          sent-reqs (atom [])
+          port (twin-runner/make-streaming-agy-seat-port
+                {:seat-id :vector
+                 :model-selector "gemini-4-neon-high"
+                 :working-dir "/tmp/ws-a1-m1"
+                 :send-fn (fn [req]
+                            (swap! sent-reqs conj req)
+                            (let [n (swap! calls inc)]
+                              (if (= 2 n)
+                                (throw (ex-info "Mid-session timeout" {:timed-out? true}))
+                                {:ok true
+                                 :events [{:event "result"
+                                           :result {:status "SUCCESS"
+                                                    :response (str "ok-" n)}}]})))})
+          r1 (intel-port/generate! port {:prompt "FULL-T1" :delta-prompt "D1"})
+          r2 (intel-port/generate! port {:prompt "FULL-T2" :delta-prompt "D2"})
+          r3 (intel-port/generate! port {:prompt "FULL-T3" :delta-prompt "D3"})
+          r4 (intel-port/generate! port {:prompt "FULL-T4" :delta-prompt "D4"})]
+      (is (= "ok-1" (:text r1)))
+      (is (false? (:delta-mode? (nth @sent-reqs 0))))
+      (is (true? (:error r2)))
+      (is (true? (:delta-mode? (nth @sent-reqs 1))))
+      ;; Turn 3 is on a freshly restarted agy process -> MUST send FULL-T3, NOT D3!
+      (is (= "ok-3" (:text r3)))
+      (is (false? (:delta-mode? (nth @sent-reqs 2)))
+          "M1: restarted agy process after mid-session crash must receive full prompt")
+      (is (= "FULL-T3" (:prompt (nth @sent-reqs 2))))
+      ;; Turn 4 on the warmed restarted process resumes delta framing!
+      (is (= "ok-4" (:text r4)))
+      (is (true? (:delta-mode? (nth @sent-reqs 3))))
+      (is (= "D4" (:prompt (nth @sent-reqs 3))))))
+
+  (testing "A1 (bindings/make-agy-port): after stop-session!, next generate! forces full prompt even when caller passes :initialized? true"
+    (let [sent-reqs (atom [])
+          port (bindings/make-agy-port
+                {:seat-id :vector
+                 :model "gemini-4-neon-high"
+                 :working-dir "/tmp/ws-a1-bind"
+                 :send-fn (fn [req]
+                            (swap! sent-reqs conj req)
+                            {:ok true
+                             :events [{:event "result"
+                                       :result {:status "SUCCESS" :response "ok"}}]})
+                 :stop-fn (fn [_] nil)})]
+      (intel-port/generate! port {:prompt "FULL-1" :delta-prompt "D1" :turn-index 0})
+      (intel-port/generate! port {:prompt "FULL-2" :delta-prompt "D2" :turn-index 1 :initialized? true})
+      (intel-port/stop-session! port)
+      (intel-port/generate! port {:prompt "FULL-3" :delta-prompt "D3" :turn-index 2 :initialized? true})
+      (is (= "FULL-1" (:prompt (nth @sent-reqs 0))))
+      (is (= "D2" (:prompt (nth @sent-reqs 1))))
+      (is (= "FULL-3" (:prompt (nth @sent-reqs 2)))
+          "M1: bindings/make-agy-port must send full prompt after stop-session!"))))

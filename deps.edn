@@ -11,8 +11,8 @@
                               :git/sha "18886c3f72f2140aa3d2f23a073efac28036cfef"}
         alpeware/bitecho {:git/url "https://github.com/alpeware/bitecho.git"
                           :git/sha "f91bd284f649bf7570eff86af279df9c17bfa2ed"}
-        alpeware/mealy {:git/url "https://bitecho.org/git/mealy.git"
-                        :git/sha "c9758a6e44140a945bf29a8c3d7e563888f770f8"}
+        alpeware/mealy {:git/url "https://github.com/alpeware/mealy.git"
+                        :git/sha "bc12382ff4cf919b136a9f8b48fd87d3fa1e4f5c"}
         alpeware/clj-einsum {:git/url "https://bitecho.org/git/clj-einsum.git"
                              :git/sha "ade3aacc7b0edcc7846015fda0086f583775c909"}
         elle/elle {:mvn/version "0.2.1"}
