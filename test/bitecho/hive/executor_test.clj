@@ -124,3 +124,39 @@
       (is (false? (:ok? res)))
       (is (= :unknown-step-op (:failure-type res)))
       (is (nil? (:proposal res))))))
+
+(deftest wave6-a4-hive-l1-l3-alignment-and-trace-reconciliation-test
+  (testing "A4-hive L1: default fuel budget aligns with bitecho.core.executor/default-fuel-budget and commit-executor-outcome-map matches bitecho map shape"
+    (let [prog {:id :default-fuel :version 1 :steps [{:op :inc-counter :cost 2}]}
+          bcid (exec/compute-behavior-cid prog)
+          res (exec/execute-bounded-turn {:behavior-cid bcid
+                                          :program prog
+                                          :state {:counter 0}
+                                          :message {:id "m-df" :text "ok"}})
+          committed (exec/commit-executor-outcome-map {:counter 0} res)]
+      (is (= core-exec/default-fuel-budget (+ (:fuel-used res) (:fuel-remaining res))))
+      (is (true? (:committed? committed)))
+      (is (= 1 (get-in committed [:state :counter])))
+      (is (= 1 (get-in committed [:state :diagnostics :executor-ok])))))
+
+  (testing "A4-hive L3: replay-tx-trace rejects reordered ops against program steps and verifies :outcome-cid fail-closed"
+    (let [prog {:id :ordered :version 1 :steps [{:op :inc-counter :cost 1} {:op :emit-reply :cost 1}]}
+          bcid (exec/compute-behavior-cid prog)
+          st0 {:counter 0 :replies [] :diagnostics {}}
+          res (exec/execute-bounded-turn {:behavior-cid bcid
+                                          :program prog
+                                          :state st0
+                                          :message {:id "m-ord" :text "hi"}
+                                          :fuel-budget 10})
+          good-replay (exec/replay-tx-trace st0 prog (:tx-trace res) (:outcome-cid res))
+          reordered-trace (vec (reverse (:tx-trace res)))
+          bad-order (exec/replay-tx-trace st0 prog reordered-trace (:outcome-cid res))
+          bad-cid (exec/replay-tx-trace st0 prog (:tx-trace res) (apply str (repeat 64 "0")))]
+      (is (string? (:outcome-cid res)))
+      (is (= 64 (count (:outcome-cid res))))
+      (is (true? (:ok? good-replay)))
+      (is (true? (:trace-verified? good-replay)))
+      (is (false? (:ok? bad-order)))
+      (is (= :trace-op-mismatch (:failure-type bad-order)))
+      (is (false? (:ok? bad-cid)))
+      (is (= :trace-cid-mismatch (:failure-type bad-cid))))))

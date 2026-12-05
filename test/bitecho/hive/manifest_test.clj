@@ -132,3 +132,22 @@
       (is (= "subnet-not-allowed" (get-in sub-denied [:response :error])))
       ;; L4: :max-calls drift detected
       (is (= :capabilities-drift (:kind (first (:drifts (manifest/diff-running-vs-manifest lab-manifest drifted-budget)))))))))
+
+(deftest wave6-a4-hive-l2-max-calls-validation-test
+  (testing "A4-hive L2: validate-manifest rejects negative or non-integer :max-calls and non-positive :expires-ms fail-closed"
+    (let [bcid (apply str (repeat 64 "a"))
+          base (fn [caps]
+                 {:schema-version "hive.manifest/v1"
+                  :swarm-id "s1"
+                  :agents [{:agent-id "a1" :behavior-cid bcid :capabilities caps}]})
+          r-neg (manifest/compile-manifest (base {:allowed-verbs ["status"] :max-calls -1}))
+          r-str (manifest/compile-manifest (base {:allowed-verbs ["status"] :max-calls "5"}))
+          r-zero (manifest/compile-manifest (base {:allowed-verbs ["status"] :max-calls 0}))
+          r-bad-exp (manifest/compile-manifest (base {:allowed-verbs ["status"] :expires-ms 0}))]
+      (is (false? (:ok? r-neg)))
+      (is (= :invalid-max-calls (:failure-type r-neg)))
+      (is (false? (:ok? r-str)))
+      (is (= :invalid-max-calls (:failure-type r-str)))
+      (is (true? (:ok? r-zero)))
+      (is (false? (:ok? r-bad-exp)))
+      (is (= :invalid-expires-ms (:failure-type r-bad-exp))))))
