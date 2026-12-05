@@ -123,7 +123,7 @@
           [st-ok _] (org/spend-faucet-dac st-bad :user-newcomer-1 :relay-burn 10000)
           ;; Expiry check: advance 721 epochs -> unused DAC returns to ecosystem-vault
           [st-exp _] (org/advance-epochs st-ok 721)
-          [st-exp-spend eff-exp] (org/spend-faucet-dac st-exp :user-newcomer-1 :relay-burn 1000)
+          [_st-exp-spend eff-exp] (org/spend-faucet-dac st-exp :user-newcomer-1 :relay-burn 1000)
           ;; Steady + Viral sweeps
           steady (org/run-o3-faucet-sweep cfg {:profile :steady-state :epochs 60 :seed 42})
           viral (org/run-o3-faucet-sweep cfg {:profile :viral-wave :epochs 60 :seed 42})]
