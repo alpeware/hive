@@ -1011,43 +1011,58 @@ function g2pFallback(word) {
   return out;
 }
 
-function phonemizeWord(rawWord) {
-  const w = rawWord.toLowerCase();
+let EXTERNAL_LEXICON = null;
+
+export function setExternalLexicon(lex) {
+  EXTERNAL_LEXICON = lex || null;
+}
+
+function lookupLexicon(w) {
+  if (EXTERNAL_LEXICON && Object.prototype.hasOwnProperty.call(EXTERNAL_LEXICON, w)) {
+    return EXTERNAL_LEXICON[w];
+  }
   if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, w)) {
     return KOKORO_LEXICON[w];
   }
+  return null;
+}
+
+function phonemizeWord(rawWord) {
+  const w = rawWord.toLowerCase();
+  const exact = lookupLexicon(w);
+  if (exact !== null) return exact;
   if (/^\d+$/.test(w)) {
-    return [...w].map((d) => KOKORO_LEXICON[d] || "").join(" ");
+    return [...w].map((d) => lookupLexicon(d) || "").join(" ");
+  }
+  if (w.length > 2 && w.endsWith("'s")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 2));
+    if (stem !== null) return stem + "z";
+  }
+  if (w.length > 4 && w.endsWith("ing")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 3));
+    if (stem !== null) return stem + "ɪŋ";
+  }
+  if (w.length > 3 && w.endsWith("ed")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 2));
+    if (stem !== null) return stem + "d";
+  }
+  if (w.length > 3 && w.endsWith("es")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 2));
+    if (stem !== null) return stem + "z";
+  }
+  if (w.length > 2 && w.endsWith("s")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 1));
+    if (stem !== null) return stem + "z";
+  }
+  if (w.length > 3 && w.endsWith("ly")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 2));
+    if (stem !== null) return stem + "li";
   }
   if (w.length > 4 && w.endsWith("tion")) {
     return g2pFallback(w.slice(0, w.length - 4)) + "ʃən";
   }
   if (w.length > 4 && w.endsWith("sion")) {
     return g2pFallback(w.slice(0, w.length - 4)) + "ʒən";
-  }
-  if (w.length > 4 && w.endsWith("ing")) {
-    const stem = w.slice(0, w.length - 3);
-    if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, stem)) {
-      return KOKORO_LEXICON[stem] + "ɪŋ";
-    }
-  }
-  if (w.length > 3 && w.endsWith("ed")) {
-    const stem = w.slice(0, w.length - 2);
-    if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, stem)) {
-      return KOKORO_LEXICON[stem] + "d";
-    }
-  }
-  if (w.length > 2 && w.endsWith("s")) {
-    const stem = w.slice(0, w.length - 1);
-    if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, stem)) {
-      return KOKORO_LEXICON[stem] + "z";
-    }
-  }
-  if (w.length > 3 && w.endsWith("ly")) {
-    const stem = w.slice(0, w.length - 2);
-    if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, stem)) {
-      return KOKORO_LEXICON[stem] + "li";
-    }
   }
   return g2pFallback(w);
 }
@@ -1172,6 +1187,27 @@ export class KokoroWebGpuRunner {
     const ab = await res.arrayBuffer();
     this.weights = parseSafetensors(ab);
     return this.weights;
+  }
+
+  async loadLexicon(lexUrl = `${this.baseUrl}/kokoro-lexicon-us.json.gz`) {
+    if (EXTERNAL_LEXICON) return EXTERNAL_LEXICON;
+    try {
+      const res = await fetch(lexUrl);
+      if (!res.ok) return null;
+      let data;
+      if (lexUrl.endsWith(".gz") && typeof DecompressionStream !== "undefined" && res.body) {
+        const ds = new DecompressionStream("gzip");
+        data = await new Response(res.body.pipeThrough(ds)).json();
+      } else {
+        data = await res.json();
+      }
+      if (data && typeof data === "object") {
+        EXTERNAL_LEXICON = data;
+      }
+    } catch (_err) {
+      // Graceful fallback to built-in KOKORO_LEXICON
+    }
+    return EXTERNAL_LEXICON;
   }
 
   async loadVoice(voiceId = "af_heart") {
@@ -1993,6 +2029,7 @@ export class KokoroWebGpuRunner {
   // 100% browser-side sentence chunking + pure-JS phonemizer + dynamic-uniform WebGPU synthesis
   // Handles arbitrary-length turns (> 512 phonemes) with ZERO server phonemize/shader calls!
   async synthesizeText(text, voiceId = "af_heart", opts = {}) {
+    await this.loadLexicon();
     const clean = String(text || "").replace(/\s+/g, " ").trim() || "Hello from Bitecho Hive.";
     const maxChars = opts.maxChunkChars || 120;
     const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);

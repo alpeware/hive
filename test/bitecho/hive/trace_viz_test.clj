@@ -342,6 +342,7 @@
           (is (str/includes? chat-js "synthesizeText"))
           (is (str/includes? viz-js "synthesizeText"))
           (is (contains? (:assets res) :kokoro-webgpu-dynamic-bundle))
+          (is (contains? (:assets res) :kokoro-lexicon-us))
           (is (str/includes? chat-js "/app/vendor/kokoro-js.mjs"))
           (is (str/includes? chat-js "/app/vendor/transformers.mjs"))
           (is (str/includes? chat-js "/app/vendor/vad-web.mjs"))
