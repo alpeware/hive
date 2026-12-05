@@ -1072,8 +1072,7 @@ async function speakText(text, voiceId) {
       if (!einsumWebGpuRunner) {
         einsumWebGpuRunner = new KokoroWebGPURunner("");
       }
-      const ph = KokoroWebGPURunner.textToInputIds(text);
-      const out = await einsumWebGpuRunner.synthesize(ph.inputIds, voice, { speed: 1.0 });
+      const out = await einsumWebGpuRunner.synthesizeText(text, voice, { speed: 1.0 });
       unlockAudioSync();
       const buf = audioCtx.createBuffer(1, out.pcm.length, out.sampleRate || 24000);
       buf.getChannelData(0).set(out.pcm);

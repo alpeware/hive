@@ -1146,9 +1146,12 @@ export class KokoroWebGpuRunner {
       );
     }
 
-    // Pre-upload CustomSTFT inverse basis [22, 1, 20]
+    // Pre-upload CustomSTFT inverse basis [22, 1, 20] + 4-byte zero dummy buffer for no-bias convs
     const basis = customIstftBasis(20);
     this.istftBasisGpu = this.uploadF32(basis, "istft_basis");
+    this.zeroF32Buf = this.uploadF32(new Float32Array([0]), "zero_dummy");
+    this.dynPipelineCache = new Map();
+    this.dynamicBundle = null;
     return this;
   }
 
@@ -1172,14 +1175,31 @@ export class KokoroWebGpuRunner {
     return entry;
   }
 
-  async loadBundle(tTok, fFrames) {
-    const key = `${tTok}_${fFrames}`;
-    if (this.bundleCache.has(key)) return this.bundleCache.get(key);
-    const res = await fetch(`${this.baseUrl}/api/kokoro-webgpu-full-bundle?t_tok=${tTok}&f_frames=${fFrames}`);
-    if (!res.ok) throw new Error(`Bundle fetch failed: HTTP ${res.status}`);
+  async loadDynamicBundle(bundleUrl = `${this.baseUrl}/kokoro-webgpu-dynamic-bundle.json`) {
+    if (this.dynamicBundle) return this.dynamicBundle;
+    const res = await fetch(bundleUrl);
+    if (!res.ok) throw new Error(`Dynamic WGSL bundle fetch failed: HTTP ${res.status}`);
     const bundle = await res.json();
-    // Compile all deduplicated clj-einsum :uop-webgpu WGSL shaders into cached pipelines
-    for (const [skey, src] of Object.entries(bundle.shaders)) {
+    // Compile the 4 uniform-parameterized dynamic WGSL shaders
+    for (const [dkey, src] of Object.entries(bundle["dynamic-shaders"] || {})) {
+      if (this.dynPipelineCache.has(dkey)) continue;
+      const mod = this.device.createShaderModule({ label: `dyn_${dkey}`, code: src });
+      const info = await mod.getCompilationInfo();
+      const errs = info.messages.filter((m) => m.type === "error");
+      if (errs.length > 0) {
+        throw new Error(`clj-einsum dynamic WGSL error in ${dkey}: ${errs.map((e) => `L${e.lineNum}:${e.message}`).join("; ")}`);
+      }
+      this.dynPipelineCache.set(
+        dkey,
+        this.device.createComputePipeline({
+          label: `pipe_dyn_${dkey}`,
+          layout: "auto",
+          compute: { module: mod, entryPoint: "main" }
+        })
+      );
+    }
+    // Compile UOp-generated fixed-shape shaders (lstm_cell_256)
+    for (const [skey, src] of Object.entries(bundle.shaders || {})) {
       if (this.uopPipelineCache.has(skey)) continue;
       const mod = this.device.createShaderModule({ label: `uop_${skey}`, code: src });
       const info = await mod.getCompilationInfo();
@@ -1196,8 +1216,12 @@ export class KokoroWebGpuRunner {
         })
       );
     }
-    this.bundleCache.set(key, bundle);
+    this.dynamicBundle = bundle;
     return bundle;
+  }
+
+  async loadBundle(_tTok, _fFrames) {
+    return this.loadDynamicBundle();
   }
 
   wCpu(name) {
@@ -1318,36 +1342,76 @@ export class KokoroWebGpuRunner {
     return outputs;
   }
 
-  // GPU helper wrappers
-  gpuLinear(enc, bundle, xBuf, rows, inDim, outDim, wKey, bKey, temps) {
-    const name = `linear_${rows}_${inDim}_${outDim}`;
-    return this.dispatchUop(enc, bundle, name, { X: xBuf, W: this.wGpu(wKey), B: this.wGpu(bKey) }, temps).Y;
+  // Generic dispatcher for clj-einsum Option B uniform-parameterized dynamic WGSL pipelines
+  dispatchDynamic(enc, name, storageBufs, uniformBytes, gx, gy, gz, temps) {
+    const pipe = this.dynPipelineCache.get(name);
+    if (!pipe) throw new Error(`Missing clj-einsum dynamic WGSL pipeline: ${name}`);
+    const uBuf = this.makeUniform(uniformBytes);
+    if (temps) temps.push(uBuf);
+    const entries = storageBufs.map((buf, idx) => ({
+      binding: idx,
+      resource: { buffer: buf }
+    }));
+    entries.push({ binding: storageBufs.length, resource: { buffer: uBuf } });
+    const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(gx, gy, gz);
+    pass.end();
   }
 
-  gpuConv1d(enc, bundle, xBuf, cIn, cOut, tIn, k, s, p, d, g, wKey, bKey, temps) {
-    const hasBias = !!bKey;
-    const name = `conv1d_${cIn}_${cOut}_${tIn}_k${k}_s${s}_p${p}_d${d}_g${g}_${hasBias ? "b" : "nb"}`;
-    const inputs = hasBias
-      ? { X: xBuf, W: this.wGpu(wKey), B: this.wGpu(bKey) }
-      : { X: xBuf, W: this.wGpu(wKey) };
-    return this.dispatchUop(enc, bundle, name, inputs, temps).Y;
+  // GPU helper wrappers (Option B: uniform-parameterized dynamic WGSL shaders)
+  gpuLinearBuf(enc, xBuf, rows, inDim, outDim, wBuf, bBuf, temps) {
+    const total = rows * outDim;
+    const out = this.allocGpu(total);
+    const u = new Uint32Array([rows, inDim, outDim, 0]);
+    const [gx, gy] = grid1d(total);
+    this.dispatchDynamic(enc, "linear_dyn", [out, xBuf, wBuf, bBuf], new Uint8Array(u.buffer), gx, gy, 1, temps);
+    return out;
   }
 
-  gpuConvT1d(enc, bundle, xBuf, cIn, cOut, tIn, k, s, p, op, g, wBufOrKey, bKey, temps) {
+  gpuLinear(enc, _bundle, xBuf, rows, inDim, outDim, wKey, bKey, temps) {
+    return this.gpuLinearBuf(enc, xBuf, rows, inDim, outDim, this.wGpu(wKey), this.wGpu(bKey), temps);
+  }
+
+  gpuConv1d(enc, _bundle, xBuf, cIn, cOut, tIn, k, s, p, d, g, wKey, bKey, temps) {
     const hasBias = !!bKey;
-    const name = `convt1d_${cIn}_${cOut}_${tIn}_k${k}_s${s}_p${p}_op${op}_g${g}_${hasBias ? "b" : "nb"}`;
+    const tOut = Math.floor((tIn + 2 * p - d * (k - 1) - 1) / s) + 1;
+    const total = cOut * tOut;
+    const out = this.allocGpu(total);
+    const u = new Uint32Array([cIn, cOut, tIn, tOut, k, s, p, d, g, hasBias ? 1 : 0, 0, 0]);
+    const [gx, gy] = grid1d(total);
+    const bBuf = hasBias ? this.wGpu(bKey) : this.zeroF32Buf;
+    this.dispatchDynamic(enc, "conv1d_dyn", [out, xBuf, this.wGpu(wKey), bBuf], new Uint8Array(u.buffer), gx, gy, 1, temps);
+    return out;
+  }
+
+  gpuConvT1d(enc, _bundle, xBuf, cIn, cOut, tIn, k, s, p, op, g, wBufOrKey, bKey, temps) {
+    const hasBias = !!bKey;
+    const tOut = (tIn - 1) * s - 2 * p + (k - 1) + op + 1;
+    const total = cOut * tOut;
+    const out = this.allocGpu(total);
     const wBuf = typeof wBufOrKey === "string" ? this.wGpu(wBufOrKey) : wBufOrKey;
-    const inputs = hasBias ? { X: xBuf, W: wBuf, B: this.wGpu(bKey) } : { X: xBuf, W: wBuf };
-    return this.dispatchUop(enc, bundle, name, inputs, temps).Y;
+    const bBuf = hasBias ? this.wGpu(bKey) : this.zeroF32Buf;
+    const u = new Uint32Array([cIn, cOut, tIn, tOut, k, s, p, g, hasBias ? 1 : 0, 0, 0, 0]);
+    const [gx, gy] = grid1d(total);
+    this.dispatchDynamic(enc, "convt1d_dyn", [out, xBuf, wBuf, bBuf], new Uint8Array(u.buffer), gx, gy, 1, temps);
+    return out;
   }
 
-  gpuAdain1d(enc, bundle, xBuf, c, t, sVec, fcWKey, fcBKey, temps) {
+  gpuAdain1d(enc, _bundle, xBuf, c, t, sVec, fcWKey, fcBKey, temps) {
     const h = runLinear1dCpu(sVec, 128, this.wCpu(fcWKey), 2 * c, this.wCpu(fcBKey));
     const gBuf = this.uploadF32(h.subarray(0, c), "adain_g");
     const bBuf = this.uploadF32(h.subarray(c, 2 * c), "adain_b");
     temps.push(gBuf, bBuf);
-    const name = `adain1d_${c}_${t}`;
-    return this.dispatchUop(enc, bundle, name, { X: xBuf, G: gBuf, B: bBuf }, temps).Y;
+    const out = this.allocGpu(c * t);
+    const u = new ArrayBuffer(16);
+    new Uint32Array(u, 0, 2).set([c, t]);
+    new Float32Array(u, 8, 1)[0] = 1e-5;
+    new Uint32Array(u, 12, 1)[0] = 0;
+    this.dispatchDynamic(enc, "adain1d_dyn", [out, xBuf, gBuf, bBuf], new Uint8Array(u), c, 1, 1, temps);
+    return out;
   }
 
   gpuLeakyRelu(enc, xBuf, n, slope, temps) {
@@ -1485,13 +1549,7 @@ export class KokoroWebGpuRunner {
       const wIh = this.wGpu(`${prefix}.weight_ih${sfx}`);
       const wHh = this.wGpu(`${prefix}.weight_hh${sfx}`);
       const bSum = this.biasPairGpu(`${prefix}.bias_ih${sfx}`, `${prefix}.bias_hh${sfx}`);
-      const preAll = this.dispatchUop(
-        enc,
-        bundle,
-        `linear_${seqLen}_${inDim}_${h4}`,
-        { X: xBuf, W: wIh, B: bSum },
-        temps
-      ).Y;
+      const preAll = this.gpuLinearBuf(enc, xBuf, seqLen, inDim, h4, wIh, bSum, temps);
       temps.push(preAll);
 
       const preStep = this.allocGpu(h4);
@@ -1883,10 +1941,77 @@ export class KokoroWebGpuRunner {
         glue2HnNsfStftMs: glue2Ms,
         stage4DecoderGenMs: performance.now() - tStage4
       },
-      shaderCount: Object.keys(bundle.shaders).length,
-      kernelTemplateCount: Object.keys(bundle.kernels).length,
+      shaderCount: Object.keys(bundle["dynamic-shaders"] || {}).length + Object.keys(bundle.shaders || {}).length,
+      kernelTemplateCount: Object.keys(bundle["dynamic-shaders"] || {}).length + Object.keys(bundle.kernels || {}).length,
       adapter: this.adapterInfo,
       intermediates
+    };
+  }
+
+  // 100% browser-side sentence chunking + pure-JS phonemizer + dynamic-uniform WebGPU synthesis
+  // Handles arbitrary-length turns (> 512 phonemes) with ZERO server phonemize/shader calls!
+  async synthesizeText(text, voiceId = "af_heart", opts = {}) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim() || "Hello from Bitecho Hive.";
+    const maxChars = opts.maxChunkChars || 260;
+    const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
+    const chunks = [];
+    let cur = "";
+    for (const s of sentences) {
+      if (s.length > maxChars) {
+        if (cur) { chunks.push(cur); cur = ""; }
+        const words = s.split(/\s+/);
+        let wbuf = "";
+        for (const w of words) {
+          if (wbuf && (wbuf.length + 1 + w.length) > maxChars) {
+            chunks.push(wbuf);
+            wbuf = w;
+          } else {
+            wbuf = wbuf ? `${wbuf} ${w}` : w;
+          }
+        }
+        if (wbuf) chunks.push(wbuf);
+      } else if (cur && (cur.length + 1 + s.length) > maxChars) {
+        chunks.push(cur);
+        cur = s;
+      } else {
+        cur = cur ? `${cur} ${s}` : s;
+      }
+    }
+    if (cur) chunks.push(cur);
+
+    const t0 = performance.now();
+    const parts = [];
+    let totalSamples = 0;
+    let lastOut = null;
+    const gapSamples = Math.floor(24000 * 0.12);
+    for (let i = 0; i < chunks.length; i++) {
+      const ph = textToInputIds(chunks[i]);
+      const ids = ph.inputIds.length > KOKORO_MAX_CONTEXT_LENGTH
+        ? [...ph.inputIds.slice(0, KOKORO_MAX_CONTEXT_LENGTH - 1), 0]
+        : ph.inputIds;
+      const out = await this.synthesize(ids, voiceId, opts);
+      parts.push(out.pcm);
+      totalSamples += out.pcm.length + (i + 1 < chunks.length ? gapSamples : 0);
+      lastOut = out;
+    }
+    const pcm = new Float32Array(totalSamples);
+    let offset = 0;
+    for (let i = 0; i < parts.length; i++) {
+      pcm.set(parts[i], offset);
+      offset += parts[i].length + (i + 1 < parts.length ? gapSamples : 0);
+    }
+    const latencyMs = performance.now() - t0;
+    const durationSec = pcm.length / 24000.0;
+    return {
+      pcm,
+      sampleRate: 24000,
+      durationSec,
+      latencyMs,
+      rtf: (latencyMs / 1000.0) / Math.max(1e-6, durationSec),
+      chunks: chunks.length,
+      shaderCount: lastOut ? lastOut.shaderCount : 7,
+      kernelTemplateCount: lastOut ? lastOut.kernelTemplateCount : 5,
+      adapter: this.adapterInfo
     };
   }
 }
