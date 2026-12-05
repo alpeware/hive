@@ -261,16 +261,18 @@
         (let [t0 (System/nanoTime)
               cur-sess0 @sess-atom
               ;; MEALY-BIP-002 Axiom M1: If prior turn closed the session on timeout/error,
-              ;; cleanly advance generation (:start -> :started) so subsequent turns never wedge.
+              ;; cleanly advance generation (:start -> :started) and reset :turns-in-generation to 0
+              ;; so the freshly restarted agy process ALWAYS receives the full prompt.
               cur-sess (if (= :closed (:phase cur-sess0))
                          (let [[s1 _] (sb-session/transition cur-sess0 {:event :start})
-                               [s2 _] (sb-session/transition s1 {:event :started :generation (:generation s1)})]
-                           (reset! sess-atom s2)
-                           s2)
+                               [s2 _] (sb-session/transition s1 {:event :started :generation (:generation s1)})
+                               s2' (assoc s2 :turns-in-generation 0)]
+                           (reset! sess-atom s2')
+                           s2')
                          cur-sess0)
-              turn-idx (long (:turns-completed cur-sess))
+              turn-idx (long (or (:turns-in-generation cur-sess) 0))
               [s-req req-effs] (sb-session/transition cur-sess {:event :turn-request :prompt (:prompt req)})
-              _ (reset! sess-atom s-req)
+              _ (reset! sess-atom (assoc s-req :turns-in-generation turn-idx))
               req-diags (filterv #(= :diagnose (first %)) req-effs)
               agy-req (cond-> (agy/build-request (:prompt req)
                                                  (cond-> {:model model-selector
@@ -290,7 +292,7 @@
                 (:error parsed)
                 (let [[s-err err-effs] (sb-session/transition @sess-atom {:event :timeout :generation (:generation @sess-atom)})
                       all-diags (into req-diags (filter #(= :diagnose (first %)) err-effs))]
-                  (reset! sess-atom s-err)
+                  (reset! sess-atom (assoc s-err :turns-in-generation 0))
                   {:error true
                    :reason :twin-seat-error
                    :detail (str (:reason parsed))
@@ -310,7 +312,7 @@
                                                                         :generation (:generation @sess-atom)
                                                                         :text (str (:response parsed))})
                       all-diags (into req-diags (filter #(= :diagnose (first %)) ok-effs))]
-                  (reset! sess-atom s-ok)
+                  (reset! sess-atom (assoc s-ok :turns-in-generation (inc turn-idx)))
                   {:error true
                    :reason :twin-seat-denied-action
                    :text (str (:response parsed))
@@ -331,7 +333,7 @@
                                                                         :generation (:generation @sess-atom)
                                                                         :text (str (:response parsed))})
                       all-diags (into req-diags (filter #(= :diagnose (first %)) ok-effs))]
-                  (reset! sess-atom s-ok)
+                  (reset! sess-atom (assoc s-ok :turns-in-generation (inc turn-idx)))
                   (cond-> {:text (str (or (:response parsed) ""))
                            :model model-selector
                            :model-ms ms
@@ -345,7 +347,7 @@
                     [s-err err-effs] (sb-session/transition @sess-atom {:event :timeout :generation (:generation @sess-atom)})
                     all-diags (into req-diags (filter #(= :diagnose (first %)) err-effs))
                     ms (/ (- (System/nanoTime) t0) 1e6)]
-                (reset! sess-atom s-err)
+                (reset! sess-atom (assoc s-err :turns-in-generation 0))
                 {:error true
                  :reason reason
                  :detail (str (.getMessage e))
@@ -361,7 +363,7 @@
                             :detail (str (.getMessage e))}})))))
       (stop-session! [_]
         (let [[s-closed _] (sb-session/transition @sess-atom {:event :close})]
-          (reset! sess-atom s-closed))
+          (reset! sess-atom (assoc s-closed :turns-in-generation 0)))
         (try (eff-stop {:seat-id seat-id :working-dir working-dir :model model-selector})
              (catch Exception _ nil))
         nil))))

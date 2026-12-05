@@ -240,12 +240,14 @@
         session-key (:session-key opts)
         timeout-ms (long (or (:timeout-ms opts) agy/default-timeout-ms))
         send-fn (or (:send-fn opts) agy-proc/send-agy-turn!)
-        stop-fn (or (:stop-fn opts) agy-proc/stop-agy-session!)]
+        stop-fn (or (:stop-fn opts) agy-proc/stop-agy-session!)
+        restart-required-atom (atom false)]
     (reify intel-port/IIntelligencePort
       (start-session! [this _start-opts] this)
 
       (generate! [_ req]
         (let [t0 (System/nanoTime)
+              force-full? @restart-required-atom
               agy-req (agy/build-request (:prompt req)
                                          (cond-> {:model (or (:model req) model)
                                                   :working-dir working-dir
@@ -254,34 +256,43 @@
                                            (assoc :seat-id (or (:seat-id req) seat-id))
                                            (some? (or (:session-key req) session-key))
                                            (assoc :session-key (or (:session-key req) session-key))
-                                           (some? (:turn-index req))
+                                           (and (not force-full?) (some? (:turn-index req)))
                                            (assoc :turn-index (:turn-index req))
-                                           (some? (:initialized? req))
+                                           (and (not force-full?) (some? (:initialized? req)))
                                            (assoc :initialized? (:initialized? req))
-                                           (some? (:delta-prompt req))
+                                           (and (not force-full?) (some? (:delta-prompt req)))
                                            (assoc :delta-prompt (:delta-prompt req))))
-              raw (send-fn agy-req)
+              raw (try
+                    (send-fn agy-req)
+                    (catch Exception e
+                      (reset! restart-required-atom true)
+                      (throw e)))
               parsed (agy/parse-response {:status 200 :body raw})
               ms (/ (- (System/nanoTime) t0) 1e6)]
           (if (:error parsed)
-            {:error true :reason (:reason parsed) :model-ms ms}
-            (let [in-toks (:input-tokens parsed)
-                  out-toks (:output-tokens parsed)
-                  real-split? (and (number? in-toks) (number? out-toks))
-                  denied (vec (or (:denied-actions parsed) []))]
-              (cond-> {:text (str (or (:response parsed) ""))
-                       :model (or (:model req) model)
-                       :prompt-tokens (when real-split? (long in-toks))
-                       :new-tokens (when real-split? (long out-toks))
-                       :token-accounting (if real-split? :real :unavailable)
-                       :tool-calls (long (or (:tool-calls parsed) 0))
-                       :denied-actions denied
-                       :has-denied-actions? (boolean (seq denied))
-                       :model-ms ms}
-                (number? (:tokens parsed))
-                (assoc :cumulative-tokens (long (:tokens parsed))))))))
+            (do
+              (reset! restart-required-atom true)
+              {:error true :reason (:reason parsed) :model-ms ms})
+            (do
+              (reset! restart-required-atom false)
+              (let [in-toks (:input-tokens parsed)
+                    out-toks (:output-tokens parsed)
+                    real-split? (and (number? in-toks) (number? out-toks))
+                    denied (vec (or (:denied-actions parsed) []))]
+                (cond-> {:text (str (or (:response parsed) ""))
+                         :model (or (:model req) model)
+                         :prompt-tokens (when real-split? (long in-toks))
+                         :new-tokens (when real-split? (long out-toks))
+                         :token-accounting (if real-split? :real :unavailable)
+                         :tool-calls (long (or (:tool-calls parsed) 0))
+                         :denied-actions denied
+                         :has-denied-actions? (boolean (seq denied))
+                         :model-ms ms}
+                  (number? (:tokens parsed))
+                  (assoc :cumulative-tokens (long (:tokens parsed)))))))))
 
       (stop-session! [_]
+        (reset! restart-required-atom true)
         (try (stop-fn (cond-> {:working-dir working-dir :model model}
                         (some? seat-id) (assoc :seat-id seat-id)
                         (some? session-key) (assoc :session-key session-key)))
