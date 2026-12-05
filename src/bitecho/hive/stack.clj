@@ -659,8 +659,12 @@
          (fn [aid]
            (let [slug (agent-slug aid)
                  compute-fn (fn cfn
-                              ([prompt]
-                               (cfn nil prompt {}))
+                              ([prompt-or-req]
+                               (if (map? prompt-or-req)
+                                 (cfn (:session prompt-or-req)
+                                      (:prompt prompt-or-req)
+                                      (or (:opts prompt-or-req) {}))
+                                 (cfn nil prompt-or-req {})))
                               ([_sess prompt]
                                (cfn nil prompt {}))
                               ([_sess prompt eff-opts]
