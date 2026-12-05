@@ -681,3 +681,129 @@
      :regime regime
      :refinement-proposals proposals
      :epoch-series series}))
+
+(def ^:private four-circle-capability-offers
+  "All 4 circles represented as capability providers for the v2 endogenous counterfactual."
+  [{:provider-id :vector-twin :circle :incubation     :capability :capability-publish :base-price 4000 :base-burn 200 :success-rate 0.96 :base-cost 0.35 :base-latency 0.25 :sla-score 0.94}
+   {:provider-id :nexus-twin  :circle :infrastructure :capability :canary-roll        :base-price 5000 :base-burn 250 :success-rate 0.98 :base-cost 0.45 :base-latency 0.20 :sla-score 0.97}
+   {:provider-id :lumen-twin  :circle :treasury       :capability :audit-ledger       :base-price 3500 :base-burn 175 :success-rate 0.95 :base-cost 0.28 :base-latency 0.30 :sla-score 0.93}
+   {:provider-id :axiom-twin  :circle :infrastructure :capability :anchor-consent     :base-price 4500 :base-burn 225 :success-rate 0.97 :base-cost 0.40 :base-latency 0.28 :sla-score 0.96}
+   {:provider-id :simon-twin  :circle :outreach       :capability :onboarding         :base-price 3800 :base-burn 190 :success-rate 0.96 :base-cost 0.32 :base-latency 0.26 :sla-score 0.95}])
+
+(defn- endogenous-offers
+  "Computes live congestion-adjusted `:price`, `:burn`, `:norm-cost`, and `:norm-latency`
+   from each provider's recent utilization count so HIVE-BIP-003 utility curves respond
+   endogenously to load concentration (closes Axiom M2/M3 in v2 counterfactual)."
+  [offers load-by-provider congestion-slope]
+  (let [total-load (max 1.0 (double (reduce + 0 (vals load-by-provider))))
+        slope (double congestion-slope)]
+    (mapv (fn [o]
+            (let [pid (:provider-id o)
+                  share (/ (double (get load-by-provider pid 0)) total-load)
+                  mult (+ 1.0 (* slope share))
+                  price (long (Math/round (* (double (:base-price o)) mult)))
+                  burn (long (Math/round (* (double (:base-burn o)) (* mult mult))))]
+              (assoc o
+                     :price price
+                     :burn burn
+                     :norm-cost (min 1.0 (* (double (:base-cost o)) mult))
+                     :norm-latency (min 1.0 (* (double (:base-latency o)) mult)))))
+          offers)))
+
+(defn run-o5-endogenous-counterfactual
+  "v2 Counterfactual Experiment (preserves v1 `run-o5-accumulation-watch` untouched):
+   Tests the 3 mechanism-design refinements proposed for Simon's morning report:
+   1. Endogenous congestion pricing & latency (`norm-cost`/`norm-latency` rise with provider load)
+      plus quadratic progressive burn on congested providers;
+   2. Full 4-circle economic participation (including `:outreach`);
+   3. Closed-loop buyer income recycling from `:emission-reserve` (strictly conserving 42B ECH)."
+  [cfg {:keys [profile epochs seed congestion-slope buyer-stipend]
+        :or {profile :viral-wave epochs 750 seed 2026 congestion-slope 2.5 buyer-stipend 12000}}]
+  (let [base (instantiate-genesis cfg)
+        init-entities (concat (keys (filter #(= :probabilistic (:nature (val %))) (:nodes base)))
+                              (keys (:agents base)))
+        st0 (reduce (fn [s eid] (fund-entity-from-bucket s :bootstrap eid 400000))
+                    base
+                    init-entities)
+        agent-ids (vec (sort (keys (:agents st0))))
+        {:keys [st series circle-revs]}
+        (loop [ep 0
+               rng (long seed)
+               s st0
+               load-map {}
+               c-revs {:root 0 :treasury 0 :outreach 0 :incubation 0 :infrastructure 0}
+               acc [(snapshot-accumulation st0)]]
+          (if (>= ep (long epochs))
+            {:st s :series acc :circle-revs c-revs}
+            (let [viral-burst? (and (= profile :viral-wave) (<= 20 ep 45))
+                  ;; 1. Faucet claims + relay burns (identical to v1)
+                  faucet-arrivals (if viral-burst? 180 2)
+                  [s1 rng1]
+                  (loop [i 0
+                         s' s
+                         r rng]
+                    (if (>= i faucet-arrivals)
+                      [s' r]
+                      (let [[r' u] (lcg-next r)
+                            holder (keyword (str "o5v2-user-" ep "-" i))
+                            req (if viral-burst? 1000000 (+ 100000 (long (* u 250000))))
+                            [s-iss _] (issue-faucet-dac s' holder req)
+                            b-amt (min 15000 (long (get-in s-iss [:spend-dacs holder :remaining] 0)))
+                            [s-b _] (if (pos? b-amt)
+                                      (spend-faucet-dac s-iss holder :relay-burn b-amt)
+                                      [s-iss []])]
+                        (recur (inc i) s-b r'))))
+                  ;; 2. Closed-loop buyer income recycling from :emission-reserve (42B conserved)
+                  s2 (reduce (fn [st-acc aid]
+                               (fund-entity-from-bucket st-acc :emission-reserve aid buyer-stipend))
+                             s1
+                             agent-ids)
+                  ;; 3. Endogenous congestion-priced capability invocations across all 4 circles
+                  cap-rounds (if viral-burst? 6 3)
+                  [s3 rng2 load' c-revs']
+                  (loop [k 0
+                         s' s2
+                         r rng1
+                         lm load-map
+                         cr c-revs]
+                    (if (>= k cap-rounds)
+                      [s' r lm cr]
+                      (let [[r' u] (lcg-next r)
+                            aid (nth agent-ids (mod (int (* u (count agent-ids))) (count agent-ids)))
+                            ag (get-in s' [:agents aid])
+                            live-offers (endogenous-offers four-circle-capability-offers lm congestion-slope)
+                            chosen (select-provider-by-utility ag live-offers)
+                            [s-cap _] (settle-capability-invocation
+                                       s' aid (:provider-id chosen)
+                                       (:capability chosen)
+                                       (:price chosen)
+                                       (:burn chosen))
+                            ok? (> (:burned-cumulative s-cap) (:burned-cumulative s'))
+                            s-next (if ok?
+                                     (assoc-in s-cap [:agents aid :current-provider] (:provider-id chosen))
+                                     s-cap)]
+                        (recur (inc k)
+                               s-next
+                               r'
+                               (if ok? (update lm (:provider-id chosen) (fnil inc 0)) lm)
+                               (if ok? (update cr (:circle chosen) (fnil + 0) (:price chosen)) cr)))))
+                  ;; Decay load window slowly each epoch so congestion tracks recent utilization
+                  decayed-load (into {} (map (fn [[k v]] [k (* 0.90 (double v))])) load')
+                  [s4 _] (advance-epochs s3 1)]
+              (recur (inc ep) rng2 s4 decayed-load c-revs' (conj acc (snapshot-accumulation s4))))))
+        final-snap (peek series)
+        regime (classify-regime final-snap)]
+    {:profile profile
+     :model :v2-endogenous-congestion-4circle
+     :epochs epochs
+     :conservation-ok? (every? :conservation-ok? series)
+     :total-ech (total-ech st)
+     :final-gini (:gini final-snap)
+     :top1-share (:top1-share final-snap)
+     :top3-share (:top3-share final-snap)
+     :burned-cumulative (:burned-cumulative final-snap)
+     :vault-remaining (:vault-remaining final-snap)
+     :vault-remaining-pct (:vault-remaining-pct final-snap)
+     :per-node-balances (participant-balances st)
+     :circle-revenues circle-revs
+     :regime regime}))

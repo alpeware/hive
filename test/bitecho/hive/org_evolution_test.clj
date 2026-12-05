@@ -154,4 +154,16 @@
       (is (<= 0.0 (double (:top1-share o5-steady)) 1.0))
       (is (#{:utopia :watch :dystopia} (:regime o5-steady)))
       (is (#{:utopia :watch :dystopia} (:regime o5-viral)))
-      (is (= 121 (count (:epoch-series o5-steady)))))))
+      (is (= 121 (count (:epoch-series o5-steady))))))
+
+  (testing "O5 v2 counterfactual: endogenous congestion pricing + 4-circle offers + buyer recycling strictly reduces long-horizon Gini while conserving 42B"
+    (let [cfg (load-canonical-genesis)
+          v1 (org/run-o5-accumulation-watch cfg {:profile :viral-wave :epochs 750 :seed 2026})
+          v2 (org/run-o5-endogenous-counterfactual cfg {:profile :viral-wave :epochs 750 :seed 2026})]
+      (is (true? (:conservation-ok? v1)))
+      (is (true? (:conservation-ok? v2)))
+      (is (= 42000000000 (:total-ech v2)))
+      (is (< (double (:final-gini v2)) (double (:final-gini v1)))
+          (str "Expected v2 endogenous Gini < v1 static Gini: " (:final-gini v2) " vs " (:final-gini v1)))
+      (is (pos? (get-in v2 [:circle-revenues :outreach] 0))
+          "Outreach circle earns non-zero capability revenue in v2"))))
