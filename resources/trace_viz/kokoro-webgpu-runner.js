@@ -1127,6 +1127,16 @@ export class KokoroWebGpuRunner {
       description: info.description || ""
     };
     this.device = await adapter.requestDevice();
+    this.device.lost.then(() => {
+      this.device = null;
+      this.helperPipelines.clear();
+      this.uopPipelineCache.clear();
+      this.dynPipelineCache = new Map();
+      this.dynamicBundle = null;
+      this.weightGpuCache.clear();
+      this.biasPairGpuCache.clear();
+      this.hannNormGpuCache.clear();
+    });
 
     // Compile GPU-resident helper shaders once
     for (const [name, code] of Object.entries(WGSL_HELPERS)) {
@@ -1604,21 +1614,33 @@ export class KokoroWebGpuRunner {
     return out;
   }
 
-  gpuAdainResBlock1(enc, bundle, prefix, xBuf, c, t, k, dilations, sVec, temps) {
+  async flushEncoder(enc, temps = null) {
+    this.device.queue.submit([enc.finish()]);
+    await this.device.queue.onSubmittedWorkDone();
+    if (temps && temps.length > 0) {
+      for (const b of temps) b.destroy();
+      temps.length = 0;
+    }
+  }
+
+  async gpuAdainResBlock1(bundle, prefix, xBuf, c, t, k, dilations, sVec) {
     let cur = xBuf;
     for (let j = 0; j < 3; j++) {
+      const enc = this.device.createCommandEncoder();
+      const stepTemps = [];
       const d = dilations[j];
       const pad1 = ((k * d) - d) >> 1;
       const pad2 = (k - 1) >> 1;
-      const xt1 = this.gpuAdain1d(enc, bundle, cur, c, t, sVec, `${prefix}.adain1.${j}.fc.weight`, `${prefix}.adain1.${j}.fc.bias`, temps);
-      const xt2 = this.gpuSnake1d(enc, xt1, c, t, `${prefix}.alpha1.${j}`, temps);
-      const xt3 = this.gpuConv1d(enc, bundle, xt2, c, c, t, k, 1, pad1, d, 1, `${prefix}.convs1.${j}.weight`, `${prefix}.convs1.${j}.bias`, temps);
-      const xt4 = this.gpuAdain1d(enc, bundle, xt3, c, t, sVec, `${prefix}.adain2.${j}.fc.weight`, `${prefix}.adain2.${j}.fc.bias`, temps);
-      const xt5 = this.gpuSnake1d(enc, xt4, c, t, `${prefix}.alpha2.${j}`, temps);
-      const xt6 = this.gpuConv1d(enc, bundle, xt5, c, c, t, k, 1, pad2, 1, 1, `${prefix}.convs2.${j}.weight`, `${prefix}.convs2.${j}.bias`, temps);
-      const next = this.gpuAdd(enc, cur, xt6, c * t, 1.0, temps);
-      temps.push(xt1, xt2, xt3, xt4, xt5, xt6);
-      if (j > 0) temps.push(cur);
+      const xt1 = this.gpuAdain1d(enc, bundle, cur, c, t, sVec, `${prefix}.adain1.${j}.fc.weight`, `${prefix}.adain1.${j}.fc.bias`, stepTemps);
+      const xt2 = this.gpuSnake1d(enc, xt1, c, t, `${prefix}.alpha1.${j}`, stepTemps);
+      const xt3 = this.gpuConv1d(enc, bundle, xt2, c, c, t, k, 1, pad1, d, 1, `${prefix}.convs1.${j}.weight`, `${prefix}.convs1.${j}.bias`, stepTemps);
+      const xt4 = this.gpuAdain1d(enc, bundle, xt3, c, t, sVec, `${prefix}.adain2.${j}.fc.weight`, `${prefix}.adain2.${j}.fc.bias`, stepTemps);
+      const xt5 = this.gpuSnake1d(enc, xt4, c, t, `${prefix}.alpha2.${j}`, stepTemps);
+      const xt6 = this.gpuConv1d(enc, bundle, xt5, c, c, t, k, 1, pad2, 1, 1, `${prefix}.convs2.${j}.weight`, `${prefix}.convs2.${j}.bias`, stepTemps);
+      const next = this.gpuAdd(enc, cur, xt6, c * t, 1.0, stepTemps);
+      stepTemps.push(xt1, xt2, xt3, xt4, xt5, xt6);
+      if (j > 0) stepTemps.push(cur);
+      await this.flushEncoder(enc, stepTemps);
       cur = next;
     }
     return cur;
@@ -1832,14 +1854,14 @@ export class KokoroWebGpuRunner {
     const har = runForwardStft(harSource);
     const glue2Ms = performance.now() - tGlue2;
 
-    // ---- Stage 4: Decoder + iSTFTNet Generator + CustomSTFT (100% GPU-resident!) ----
+    // ---- Stage 4: Decoder + iSTFTNet Generator + CustomSTFT (batched GPU submits to prevent Vulkan TDR) ----
     const tStage4 = performance.now();
     const temps4 = [];
-    const enc4 = this.device.createCommandEncoder();
+    let enc4 = this.device.createCommandEncoder();
 
     const asrGpu = this.uploadF32(asrCt, "asr");
     const harGpu = this.uploadF32(har, "har");
-    temps4.push(asrGpu, harGpu, f0PredGpu, nPredGpu);
+    temps4.push(asrGpu, f0PredGpu, nPredGpu);
 
     const f0C = this.gpuConv1d(enc4, bundle, f0PredGpu, 1, 1, f2, 3, 2, 1, 1, 1, "decoder.F0_conv.weight", "decoder.F0_conv.bias", temps4);
     const nC = this.gpuConv1d(enc4, bundle, nPredGpu, 1, 1, f2, 3, 2, 1, 1, 1, "decoder.N_conv.weight", "decoder.N_conv.bias", temps4);
@@ -1857,32 +1879,52 @@ export class KokoroWebGpuRunner {
     const decDecode = this.gpuAdainResBlk1d(enc4, bundle, "decoder.decode.3", d3In, 1090, 512, f, sDec, true, temps4);
     temps4.push(f0C, nC, xEncIn, asrRes, d0In, d0, d1In, d1, d2In, d2, d3In);
     if (!returnIntermediates) temps4.push(decEncode);
+    await this.flushEncoder(enc4, temps4);
 
     // Generator Upsample Stage 0: [512, 2F] -> [256, 20F]
+    enc4 = this.device.createCommandEncoder();
     const x0 = this.gpuLeakyRelu(enc4, decDecode, 512 * f2, 0.1, temps4);
     const xs0C = this.gpuConv1d(enc4, bundle, harGpu, 22, 256, l1, 12, 6, 3, 1, 1, "decoder.generator.noise_convs.0.weight", "decoder.generator.noise_convs.0.bias", temps4);
-    const xs0 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.noise_res.0", xs0C, 256, l0, 7, [1, 3, 5], sDec, temps4);
     const up0 = this.gpuConvT1d(enc4, bundle, x0, 512, 256, f2, 20, 10, 5, 0, 1, "decoder.generator.ups.0.weight", "decoder.generator.ups.0.bias", temps4);
-    const x0Sum = this.gpuAdd(enc4, up0, xs0, 256 * l0, 1.0, temps4);
-    const rb0 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.0", x0Sum, 256, l0, 3, [1, 3, 5], sDec, temps4);
-    const rb1 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.1", x0Sum, 256, l0, 7, [1, 3, 5], sDec, temps4);
-    const rb2 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.2", x0Sum, 256, l0, 11, [1, 3, 5], sDec, temps4);
-    const x0Out = this.gpuAvg3(enc4, rb0, rb1, rb2, 256 * l0, temps4);
-    temps4.push(x0, xs0C, xs0, up0, x0Sum, rb0, rb1, rb2);
+    temps4.push(x0);
     if (!returnIntermediates) temps4.push(decDecode);
+    await this.flushEncoder(enc4, temps4);
+
+    const xs0 = await this.gpuAdainResBlock1(bundle, "decoder.generator.noise_res.0", xs0C, 256, l0, 7, [1, 3, 5], sDec);
+    enc4 = this.device.createCommandEncoder();
+    const x0Sum = this.gpuAdd(enc4, up0, xs0, 256 * l0, 1.0, temps4);
+    temps4.push(xs0C, xs0, up0);
+    await this.flushEncoder(enc4, temps4);
+
+    const rb0 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.0", x0Sum, 256, l0, 3, [1, 3, 5], sDec);
+    const rb1 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.1", x0Sum, 256, l0, 7, [1, 3, 5], sDec);
+    const rb2 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.2", x0Sum, 256, l0, 11, [1, 3, 5], sDec);
+    enc4 = this.device.createCommandEncoder();
+    const x0Out = this.gpuAvg3(enc4, rb0, rb1, rb2, 256 * l0, temps4);
+    temps4.push(x0Sum, rb0, rb1, rb2);
+    await this.flushEncoder(enc4, temps4);
 
     // Generator Upsample Stage 1: [256, 20F] -> [128, 120F + 1]
+    enc4 = this.device.createCommandEncoder();
     const x1 = this.gpuLeakyRelu(enc4, x0Out, 256 * l0, 0.1, temps4);
     const xs1C = this.gpuConv1d(enc4, bundle, harGpu, 22, 128, l1, 1, 1, 0, 1, 1, "decoder.generator.noise_convs.1.weight", "decoder.generator.noise_convs.1.bias", temps4);
-    const xs1 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.noise_res.1", xs1C, 128, l1, 11, [1, 3, 5], sDec, temps4);
     const up1 = this.gpuConvT1d(enc4, bundle, x1, 256, 128, l0, 12, 6, 3, 0, 1, "decoder.generator.ups.1.weight", "decoder.generator.ups.1.bias", temps4);
     const up1Pad = this.gpuReflectionPadLeft1(enc4, up1, 128, l1 - 1, temps4);
+    temps4.push(harGpu, x0Out, x1, up1);
+    await this.flushEncoder(enc4, temps4);
+
+    const xs1 = await this.gpuAdainResBlock1(bundle, "decoder.generator.noise_res.1", xs1C, 128, l1, 11, [1, 3, 5], sDec);
+    enc4 = this.device.createCommandEncoder();
     const x1Sum = this.gpuAdd(enc4, up1Pad, xs1, 128 * l1, 1.0, temps4);
-    const rb3 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.3", x1Sum, 128, l1, 3, [1, 3, 5], sDec, temps4);
-    const rb4 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.4", x1Sum, 128, l1, 7, [1, 3, 5], sDec, temps4);
-    const rb5 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.5", x1Sum, 128, l1, 11, [1, 3, 5], sDec, temps4);
+    temps4.push(xs1C, xs1, up1Pad);
+    await this.flushEncoder(enc4, temps4);
+
+    const rb3 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.3", x1Sum, 128, l1, 3, [1, 3, 5], sDec);
+    const rb4 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.4", x1Sum, 128, l1, 7, [1, 3, 5], sDec);
+    const rb5 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.5", x1Sum, 128, l1, 11, [1, 3, 5], sDec);
+    enc4 = this.device.createCommandEncoder();
     const x1Out = this.gpuAvg3(enc4, rb3, rb4, rb5, 128 * l1, temps4);
-    temps4.push(x0Out, x1, xs1C, xs1, up1, up1Pad, x1Sum, rb3, rb4, rb5);
+    temps4.push(x1Sum, rb3, rb4, rb5);
 
     // Post Conv + exp/sin + CustomSTFT Inverse + Hann overlap-add norm
     const xPostIn = this.gpuLeakyRelu(enc4, x1Out, 128 * l1, 0.01, temps4);
@@ -1901,7 +1943,7 @@ export class KokoroWebGpuRunner {
     this.dispatchHelper(enc4, "istft_hann_norm", [audioGpu, rawWaveGpu, hannNormGpu], new Uint32Array([outSamples, 0, 0, 0]), agx, agy, 1, temps4);
     temps4.push(x1Out, xPostIn, xPost, specGpu, rawWaveGpu);
 
-    this.device.queue.submit([enc4.finish()]);
+    await this.flushEncoder(enc4, temps4);
 
     const pcm = await this.readbackF32(audioGpu, outSamples);
     const intermediates = returnIntermediates
@@ -1952,7 +1994,7 @@ export class KokoroWebGpuRunner {
   // Handles arbitrary-length turns (> 512 phonemes) with ZERO server phonemize/shader calls!
   async synthesizeText(text, voiceId = "af_heart", opts = {}) {
     const clean = String(text || "").replace(/\s+/g, " ").trim() || "Hello from Bitecho Hive.";
-    const maxChars = opts.maxChunkChars || 260;
+    const maxChars = opts.maxChunkChars || 120;
     const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
     const chunks = [];
     let cur = "";
