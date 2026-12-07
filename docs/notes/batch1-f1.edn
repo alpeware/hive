@@ -1,0 +1,19 @@
+{:measurement/id :batch1-f1-inline-dac
+ :recorded-at "2026-12-06T18:03:08-06:00"
+ :bitecho-commit "ab3d7c9a84c4cb9fe9ddb522eacdbbdfed1f341e"
+ :live-bundle-sha256 "5dc1eff937db5cef5fbe7b8e7a46107883488808d1fc0b83b7c0703874469469"
+ :measured-by :vector
+ :cases [{:mode :inline-dac
+          :command "node ~/.local/share/bitecho/bitecho-light-node.cjs ctl put --state-dir ~/.bitecho/light-node --dac '{\"type\":\"spend-dac\",\"dac_id\":\"probe-20\",\"cap\":100}'"
+          :input "{\"type\":\"spend-dac\",\"dac_id\":\"probe-20\",\"cap\":100}"
+          :observed {"ok" false "error" "wrong-dac-schema-use-spend-dac"}}
+         {:mode :inline-dac-spaced
+          :command "node ~/.local/share/bitecho/bitecho-light-node.cjs ctl put --state-dir ~/.bitecho/light-node --dac '{\"type\": \"spend-dac\", \"dac_id\": \"probe-20\", \"cap\": 100}'"
+          :input "{\"type\": \"spend-dac\", \"dac_id\": \"probe-20\", \"cap\": 100}"
+          :observed {"ok" false "error" "wrong-dac-schema-use-spend-dac"}}
+         {:mode :dac-file
+          :command "node ~/.local/share/bitecho/bitecho-light-node.cjs ctl put --state-dir ~/.bitecho/light-node --dac-file /tmp/probe-20-spend-dac.json"
+          :input "{\"type\":\"spend-dac\",\"dac_id\":\"probe-20\",\"cap\":100}"
+          :observed {"ok" false "error" "wrong-dac-schema-use-spend-dac"}}]
+ :divergence? false
+ :conclusion "Both inline --dac JSON and --dac-file return wrong-dac-schema-use-spend-dac on live 5dc1eff9; :s11/inline-dac is NOT added to :expected-red."}
