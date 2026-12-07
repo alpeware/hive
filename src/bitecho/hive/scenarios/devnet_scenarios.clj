@@ -5,11 +5,13 @@
    `core.subnet`) across multiple in-memory light nodes + validator state so any divergence
    between in-memory execution and live devnet Mealy-agent runs is immediately visible."
   (:require [bitecho.core.data :as data]
+            [bitecho.core.infra :as infra]
             [bitecho.core.storage :as storage]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.index.datalog :as ridx]
+            [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as ln]
             [clojure.string :as str]))
 
@@ -59,13 +61,51 @@
           [target-node []]
           envelopes))
 
+(defn envelope-subnet-id
+  "Extracts the target subnet-id from a wire envelope, if present."
+  [env]
+  (or (:subnet-id env)
+      (get-in env [:event :subnet-id])
+      (get-in env [:event :message :subnet-id])
+      (get-in env [:event :pointer :pointer/subnet])
+      (get-in env [:pointer :pointer/subnet])))
+
+(defn filter-envelopes-by-subscription
+  "Pure Sans-IO subscription filter matching live relay subnet filtering (Lock 2, Rule 5).
+   Drops envelopes whose target subnet is not in `subscribed-subnets`, emitting a counted
+   `:diagnose` record `{:effect :diagnose :reason :not-subscribed :subnet-id ...}` for every drop."
+  [subscribed-subnets envelopes]
+  (let [subs (set subscribed-subnets)]
+    (reduce (fn [acc env]
+              (let [sub (envelope-subnet-id env)]
+                (if (or (nil? sub) (contains? subs sub))
+                  (update acc :delivered conj env)
+                  (-> acc
+                      (update :dropped inc)
+                      (update :diagnostics conj {:effect :diagnose
+                                                 :reason :not-subscribed
+                                                 :subnet-id sub})))))
+            {:delivered [] :dropped 0 :diagnostics []}
+            envelopes)))
+
+(defn deliver-envelopes-filtered
+  "Delivers only envelopes matching `target-node`'s `:subscribed-subnets`, returning
+   `[updated-node {:events [...] :dropped n :diagnostics [...]}]` with zero silent drops."
+  [target-node envelopes]
+  (let [subs (or (get-in target-node [:state :subscribed-subnets]) #{})
+        {:keys [delivered dropped diagnostics]} (filter-envelopes-by-subscription subs envelopes)
+        [n' evts] (deliver-envelopes target-node delivered)]
+    [n' {:events evts :dropped dropped :diagnostics diagnostics}]))
+
 ;; =============================================================================
-;; S1: Capability Publish + Resolve (BIP-034 Derived Datalog Index)
+;; S1: Capability Publish + Resolve (BIP-034 Derived Datalog Index + Lock 2)
 ;; =============================================================================
 
 (defn run-s1-capability-publish-resolve
-  "S1: Alpha publishes a capability; replicated to Beta; Beta lists & resolves
-   via BIP-034 derived `bitecho.index.datalog` with verified-once zero re-verify."
+  "S1 (Lock 2): Alpha publishes a capability on lab-01; subscribed Beta lists & resolves
+   with 0 re-verify unpacks. Welcome-pub publishes on `bitecho.org/welcome-01`;
+   unsubscribed Gamma drops all welcome-01 envelopes with counted `:not-subscribed`
+   diagnostics and sees 0 capabilities (`missing-artifact`), then subscribes and resolves."
   []
   (let [alpha (make-in-memory-node :alpha {:seed "s1-alpha"})
         beta (make-in-memory-node :beta {:seed "s1-beta"})
@@ -76,7 +116,7 @@
                                           "price_echo" 25
                                           "burn_floor" 5
                                           "seq" 1})
-        [beta1 _] (deliver-envelopes beta (:net-envelopes pub-res))
+        [beta1 _] (deliver-envelopes-filtered beta (:net-envelopes pub-res))
         unpack-calls (atom 0)
         [beta2 list-res] (with-redefs [storage/unpack-capability-descriptor
                                        (fn [& _]
@@ -94,19 +134,81 @@
                                            "subnet_id" "bitecho.org/lab-01"
                                            "capability_id" "s20261204-cap-01"
                                            "provider" (:pubkey alpha1)}))
-        ok? (and (true? (get-in pub-res [:response "ok"]))
-                 (= 1 (get-in list-res [:response "count"]))
-                 (= "s20261204-cap-01" (get-in list-res [:response "capabilities" 0 "capability_id"]))
-                 (true? (get-in resolve-res [:response "ok"]))
-                 (= "s20261204-cap-01" (get-in resolve-res [:response "descriptor" "capability_id"]))
-                 (zero? @unpack-calls))]
+        subscribed-ok? (and (true? (get-in pub-res [:response "ok"]))
+                            (= 1 (get-in list-res [:response "count"]))
+                            (= "s20261204-cap-01" (get-in list-res [:response "capabilities" 0 "capability_id"]))
+                            (true? (get-in resolve-res [:response "ok"]))
+                            (= "s20261204-cap-01" (get-in resolve-res [:response "descriptor" "capability_id"]))
+                            (zero? @unpack-calls))
+        ;; Lock 2: subscribe-only visibility on bitecho.org/welcome-01
+        welcome-sub "bitecho.org/welcome-01"
+        welcome-pub (make-in-memory-node :welcome-pub {:seed "s1-welcome-pub"
+                                                       :subnet-id welcome-sub
+                                                       :subscribed-subnets #{welcome-sub}})
+        gamma (make-in-memory-node :gamma {:seed "s1-gamma"
+                                           :subnet-id "global"
+                                           :subscribed-subnets #{"global"}})
+        [wpub1 wpub-res] (exec-cmd welcome-pub {"cmd" "capability-publish"
+                                                "subnet_id" welcome-sub
+                                                "capability_id" "sci-invite-kit-v1"
+                                                "capability_type" "onboarding/invite"
+                                                "price_echo" 0
+                                                "burn_floor" 0
+                                                "seq" 1})
+        w-envs (mapv #(assoc % :subnet-id welcome-sub) (:net-envelopes wpub-res))
+        [gamma1 drop-info] (deliver-envelopes-filtered gamma w-envs)
+        [gamma2 unsub-list] (exec-cmd gamma1 {"cmd" "capability-list"
+                                              "subnet_id" welcome-sub})
+        [gamma3 unsub-resolve] (exec-cmd gamma2 {"cmd" "capability-resolve"
+                                                 "subnet_id" welcome-sub
+                                                 "capability_id" "sci-invite-kit-v1"
+                                                 "provider" (:pubkey wpub1)})
+        unsub-hidden? (and (true? (get-in wpub-res [:response "ok"]))
+                           (= (count w-envs) (:dropped drop-info))
+                           (pos? (:dropped drop-info))
+                           (= 0 (get-in unsub-list [:response "count"]))
+                           (false? (get-in unsub-resolve [:response "ok"])))
+        ;; Gamma subscribes to welcome-01 and receives replicated envelopes -> resolves with 0 re-verify unpacks
+        [gamma4 sub-res] (exec-cmd gamma3 {"cmd" "subscribe-subnets"
+                                           "subnets" [welcome-sub]})
+        [gamma5 post-info] (deliver-envelopes-filtered gamma4 w-envs)
+        post-unpack-calls (atom 0)
+        [gamma6 post-list] (with-redefs [storage/unpack-capability-descriptor
+                                         (fn [& _]
+                                           (swap! post-unpack-calls inc)
+                                           (throw (ex-info "Must not re-verify indexed capability!" {})))]
+                             (exec-cmd gamma5 {"cmd" "capability-list"
+                                               "subnet_id" welcome-sub}))
+        [_ post-resolve] (with-redefs [storage/unpack-capability-descriptor
+                                       (fn [& _]
+                                         (swap! post-unpack-calls inc)
+                                         (throw (ex-info "Must not re-verify indexed capability!" {})))]
+                           (exec-cmd gamma6 {"cmd" "capability-resolve"
+                                             "subnet_id" welcome-sub
+                                             "capability_id" "sci-invite-kit-v1"
+                                             "provider" (:pubkey wpub1)}))
+        post-sub-ok? (and (true? (get-in sub-res [:response "ok"]))
+                          (zero? (:dropped post-info))
+                          (= 1 (get-in post-list [:response "count"]))
+                          (true? (get-in post-resolve [:response "ok"]))
+                          (= "sci-invite-kit-v1" (get-in post-resolve [:response "descriptor" "capability_id"]))
+                          (zero? @post-unpack-calls))
+        checks {:s1/subscribed-resolve subscribed-ok?
+                :s1/unsubscribed-hidden unsub-hidden?
+                :s1/post-subscribe-resolve post-sub-ok?}
+        ok? (every? true? (vals checks))]
     {:scenario :S1
      :name "capability-publish-resolve"
      :ok? ok?
+     :checks checks
      :evidence {:publish-cid (get-in pub-res [:response "cid"])
                 :list-count (get-in list-res [:response "count"])
                 :resolve-ok (get-in resolve-res [:response "ok"])
-                :unpack-reverify-calls @unpack-calls}}))
+                :unpack-reverify-calls @unpack-calls
+                :unsubscribed-dropped (:dropped drop-info)
+                :unsubscribed-diagnostics (:diagnostics drop-info)
+                :unsubscribed-list-count (get-in unsub-list [:response "count"])
+                :post-subscribe-list-count (get-in post-list [:response "count"])}}))
 
 ;; =============================================================================
 ;; S2: Spend DAC Lifecycle (Allowed Op PASS, Disallowed Op & Post-Revoke FAIL)
@@ -317,35 +419,91 @@
                 :settle-ok (get-in settle-res [:response "ok"])}}))
 
 ;; =============================================================================
-;; S6: Subcircles (Child Subnet Anchor + Isolation from Parent)
+;; S6: Subcircles (Child Subnet Anchor + Lock 1 ns1 ACL Parity + Isolation)
 ;; =============================================================================
 
+(defn- apply-anchor-against-infra-policy
+  "Extracts the anchor blob & pointer emitted by `anchor-subnet` and validates them
+   through the real `bitecho.core.data/apply-pointer` against `infra/default-infra-policy`
+   (NO synthetic local allowlist — Lock 1 parity)."
+  [anchor-res parent-sub infra-policy parent-auth-pubkey & [extra-ctx]]
+  (let [effs (or (:effects anchor-res) [])
+        blob (or (:blob (first (filter #(= :put-blob (:type %)) effs)))
+                 (get-in anchor-res [:response "anchor" :blob]))
+        ptr (or (:pointer (first (filter #(= :publish-pointer (:type %)) effs)))
+                (get-in anchor-res [:response "anchor" :pointer]))
+        v0 (data/init-data-state)
+        v1 (if blob
+             (let [put-res (data/put-blob (:blobs v0) blob)]
+               (assoc v0 :blobs (or (:state put-res) put-res)))
+             v0)
+        val-ctx (merge {:subnet-id parent-sub
+                        :path-acl (:subnet/path-acl infra-policy)
+                        :trust-anchors #{parent-auth-pubkey}
+                        :admitted-members #{parent-auth-pubkey}}
+                       (when blob {:blob blob})
+                       extra-ctx)]
+    (if (and ptr blob)
+      (data/apply-pointer v1 ptr val-ctx)
+      {:ok? false :error :missing-anchor-pointer-or-blob})))
+
 (defn run-s6-subcircles
-  "S6: Creates & anchors child subnet `bitecho.org/lab-01/s20261204-sub`,
-   verifies anchor on parent, posts inside child, and verifies zero leakage
-   into a parent-only subscriber."
+  "S6 (Lock 1 #15): Models real ns1 `infra/default-infra-policy` ACL via `data/apply-pointer`
+   across 3 principals (unauthorized third party -> 403 GREEN, parent authority -> RED on ab3d7c9,
+   parent-issued anchor-DAC holder -> RED on ab3d7c9), plus child-to-parent broadcast isolation."
   []
   (let [child-sub "bitecho.org/lab-01/s20261204-sub"
         parent-sub "bitecho.org/lab-01"
-        child-a (make-in-memory-node :child-a {:seed "s6-child-a"
-                                               :subnet-id child-sub
-                                               :subscribed-subnets #{child-sub parent-sub}})
+        parent-auth (make-in-memory-node :parent-auth {:seed "s6-parent-auth"
+                                                       :subnet-id child-sub
+                                                       :subscribed-subnets #{child-sub parent-sub}})
+        stranger (make-in-memory-node :stranger {:seed "s6-stranger"
+                                                 :subnet-id child-sub
+                                                 :subscribed-subnets #{child-sub parent-sub}})
+        dac-holder (make-in-memory-node :dac-holder {:seed "s6-dac-holder"
+                                                     :subnet-id child-sub
+                                                     :subscribed-subnets #{child-sub parent-sub}})
         child-b (make-in-memory-node :child-b {:seed "s6-child-b"
                                                :subnet-id child-sub
                                                :subscribed-subnets #{child-sub}})
         parent-only (make-in-memory-node :parent-only {:seed "s6-parent-only"
                                                        :subnet-id parent-sub
                                                        :subscribed-subnets #{parent-sub}})
-        [child-a1 anchor-res] (exec-cmd child-a {"cmd" "anchor-subnet"
-                                                 "subnet_id" child-sub
-                                                 "parent_subnet" parent-sub})
-        [child-a2 verify-res] (exec-cmd child-a1 {"cmd" "verify-subnet-anchor"
-                                                  "subnet_id" child-sub
-                                                  "parent_subnet" parent-sub})
-        [_ bcast-res] (exec-cmd child-a2 {"cmd" "broadcast"
-                                          "subnet_id" child-sub
-                                          "text" "s20261204-child-only-secret"
-                                          "burn" 0})
+        infra-policy (infra/default-infra-policy {:subnet-id parent-sub
+                                                  :trust-anchors #{(:pubkey parent-auth)}})
+        ;; 1. Unauthorized third party attempts anchor publish -> MUST fail closed (403)
+        [_ stranger-anchor] (exec-cmd stranger {"cmd" "anchor-subnet"
+                                                "subnet_id" child-sub
+                                                "parent_subnet" parent-sub})
+        stranger-acl (apply-anchor-against-infra-policy stranger-anchor parent-sub infra-policy (:pubkey parent-auth))
+        unauth-rejected? (false? (:ok? stranger-acl))
+        ;; 2. Parent-subnet authority attempts anchor publish -> Lock 1 expects PASS (RED on ab3d7c9)
+        [pa1 pa-anchor] (exec-cmd parent-auth {"cmd" "anchor-subnet"
+                                               "subnet_id" child-sub
+                                               "parent_subnet" parent-sub})
+        pa-acl (apply-anchor-against-infra-policy pa-anchor parent-sub infra-policy (:pubkey parent-auth))
+        auth-allowed? (true? (:ok? pa-acl))
+        ;; 3. Parent-issued DAC with `anchor` scope attempts anchor publish -> Lock 1 expects PASS (RED on ab3d7c9)
+        anchor-dac (ln/create-dac (:privkey parent-auth)
+                                  {:anchor-pubkey (:pubkey parent-auth)
+                                   :agent-pubkey (:pubkey dac-holder)
+                                   :issued-epoch 1
+                                   :expires-epoch 500
+                                   :max-spend-per-epoch 1000
+                                   :scopes ["anchor"]})
+        [dh1 _] (exec-cmd dac-holder {"cmd" "dac-attach" "dac" anchor-dac})
+        [_ dh-anchor] (exec-cmd dh1 {"cmd" "anchor-subnet"
+                                     "subnet_id" child-sub
+                                     "parent_subnet" parent-sub})
+        dh-acl (apply-anchor-against-infra-policy dh-anchor parent-sub infra-policy (:pubkey parent-auth)
+                                                  {:dac anchor-dac
+                                                   :allowed-dac-capabilities ["anchor"]})
+        dac-allowed? (true? (:ok? dh-acl))
+        ;; 4. Broadcast isolation (child -> parent-only subscriber)
+        [_ bcast-res] (exec-cmd pa1 {"cmd" "broadcast"
+                                     "subnet_id" child-sub
+                                     "text" "s20261204-child-only-secret"
+                                     "burn" 0})
         [child-b1 _] (deliver-envelopes child-b (:net-envelopes bcast-res))
         [parent1 _] (deliver-envelopes parent-only (:net-envelopes bcast-res))
         [_ child-inbox] (exec-cmd child-b1 {"cmd" "inbox" "subnet_id" child-sub "peek" true})
@@ -355,17 +513,21 @@
         parent-msgs (or (get-in parent-inbox [:response "broadcasts"])
                         (get-in parent-inbox [:response "messages"]) [])
         dropped-count (long (or (get-in (:state parent1) [:diagnostics :subnet-mismatch-dropped]) 0))
-        ok? (and (true? (get-in anchor-res [:response "ok"]))
-                 (true? (get-in verify-res [:response "ok"]))
-                 (true? (get-in verify-res [:response "verified"]))
-                 (= 1 (count child-msgs))
-                 (zero? (count parent-msgs))
-                 (pos? dropped-count))]
+        isolation-ok? (and (= 1 (count child-msgs))
+                           (zero? (count parent-msgs))
+                           (pos? dropped-count))
+        checks {:s6/lock1-unauthorized unauth-rejected?
+                :s6/lock1-authority auth-allowed?
+                :s6/lock1-dac dac-allowed?
+                :s6/broadcast-isolation isolation-ok?}
+        ok? (every? true? (vals checks))]
     {:scenario :S6
      :name "subcircles"
      :ok? ok?
-     :evidence {:anchor-ok (get-in anchor-res [:response "ok"])
-                :verify-ok (get-in verify-res [:response "ok"])
+     :checks checks
+     :evidence {:stranger-acl-error (:error stranger-acl)
+                :authority-acl-error (:error pa-acl)
+                :dac-acl-error (:error dh-acl)
                 :child-received (count child-msgs)
                 :parent-received (count parent-msgs)
                 :parent-dropped dropped-count}}))
@@ -516,12 +678,15 @@
                 :datalog-depth (:pointer/chain-depth (first indexed-stor))}}))
 
 ;; =============================================================================
-;; S9: Artifact Publish + Fetch by CID with SHA-256 Verification
+;; S9: Artifact Publish + Fetch by CID with SHA-256 Verification + #8 Burn Parity
 ;; =============================================================================
 
 (defn run-s9-artifact-publish-fetch
-  "S9: Alpha publishes an artifact to `bitecho.org/dev`; replicated to Beta;
-   Beta fetches by path & CID and verifies SHA-256 content integrity."
+  "S9 (#8): Alpha publishes an artifact to `bitecho.org/dev`; replicated to Beta;
+   Beta fetches by path & CID and verifies SHA-256 content integrity.
+   Also runs real 2-phase `ln/prepare-artifact-put` + `ln/commit-artifact-put-outcome`
+   without stubs to verify that reported `burn > 0` emits an on-chain debit envelope
+   (reproduces #8 RED on `bitecho @ ab3d7c9`)."
   []
   (let [alpha (make-in-memory-node :alpha {:seed "s9-alpha"})
         beta (make-in-memory-node :beta {:seed "s9-beta"})
@@ -539,17 +704,43 @@
                                      "path" "lab/s20261204-art.txt"})
         got-cid (get-in get-res [:response "cid"])
         got-hex (get-in get-res [:response "data_hex"])
-        ok? (and (true? (get-in put-res [:response "ok"]))
-                 (= 64 (count cid))
-                 (true? (get-in get-res [:response "ok"]))
-                 (= cid got-cid)
-                 (= payload-hex got-hex))]
+        roundtrip-ok? (and (true? (get-in put-res [:response "ok"]))
+                           (= 64 (count cid))
+                           (true? (get-in get-res [:response "ok"]))
+                           (= cid got-cid)
+                           (= payload-hex got-hex))
+        ;; #8 real 2-phase commit-artifact-put-outcome burn parity probe (no stubs)
+        prep (ln/prepare-artifact-put (:state alpha)
+                                      {"cmd" "artifact-put"
+                                       "subnet_id" "bitecho.org/dev"
+                                       "path" "lab/s20261206-burn-probe.txt"
+                                       "hex" payload-hex
+                                       "seq" 1}
+                                      (:privkey alpha)
+                                      "bitecho.org/dev")
+        commit (when (:ok? prep)
+                 (ln/commit-artifact-put-outcome (:state alpha)
+                                                 (or (:publish-intent prep) (:prepared prep) prep)
+                                                 {:ok? true :confirmed-replicas ["ns1"]}))
+        reported-burn (long (or (get-in commit [:response "burn"]) 0))
+        debit-envs (or (:net-envelopes commit) [])
+        burn-envelope-ok? (and (true? (:ok? commit))
+                               (or (zero? reported-burn)
+                                   (boolean (seq debit-envs))))
+        checks {:s9/artifact-roundtrip roundtrip-ok?
+                :s9/burn-envelope burn-envelope-ok?}
+        ok? (every? true? (vals checks))]
     {:scenario :S9
      :name "artifact-publish-fetch"
      :ok? ok?
+     :checks checks
      :evidence {:cid cid
                 :got-cid got-cid
-                :bytes-match? (= payload-hex got-hex)}}))
+                :bytes-match? (= payload-hex got-hex)
+                :commit-burn reported-burn
+                :commit-net-envelopes (count debit-envs)
+                :local-balance-before (get-in (:state alpha) [:account :balance])
+                :local-balance-after (get-in (:state commit) [:account :balance])}}))
 
 ;; =============================================================================
 ;; S10: Broadcast Delivery (BIP-027 No-Silent-Drop + Unsubscribed Isolation)
@@ -595,8 +786,143 @@
                 :delta-texts d-texts
                 :delta-dropped d-dropped}}))
 
+;; =============================================================================
+;; S11: Anchoring DAC Access Gate (#20 — real CLI parser + core dac-attach/revoke)
+;; =============================================================================
+
+(defn run-s11-anchoring-dac-access-gate
+  "S11 (#20): Exercises real `bitecho.light-node.cli/build-cmd-map` + `ln/handle-command`
+   for anchor DAC attach/revoke, `--dac-file` spend-DAC rejection, inline `--dac` JSON
+   spend-DAC rejection (matching live `5dc1eff9` F-1 measurement), and malformed input."
+  []
+  (let [anchor (make-in-memory-node :anchor {:seed "s11-anchor"})
+        agent (make-in-memory-node :agent {:seed "s11-agent"})
+        valid-dac (ln/create-dac (:privkey anchor)
+                                 {:anchor-pubkey (:pubkey anchor)
+                                  :agent-pubkey (:pubkey agent)
+                                  :issued-epoch 1
+                                  :expires-epoch 500
+                                  :max-spend-per-epoch 1000
+                                  :scopes ["anchor" "broadcast"]})
+        revocation (ln/create-dac-revocation (:privkey anchor)
+                                             {:anchor-pubkey (:pubkey anchor)
+                                              :agent-pubkey (:pubkey agent)
+                                              :dac-id (:dac-id valid-dac)
+                                              :revoked-epoch 10})
+        [agent1 attach-res] (exec-cmd agent {"cmd" "dac-attach" "dac" valid-dac})
+        [agent2 revoke-res] (exec-cmd agent1 {"cmd" "dac-revoke" "revocation" revocation})
+        attach-revoke-ok? (and (true? (get-in attach-res [:response "ok"]))
+                               (true? (get-in revoke-res [:response "ok"])))
+        ;; --dac-file (parsed map) spend-DAC rejection
+        [agent3 file-res] (exec-cmd agent2 {"cmd" "dac-attach"
+                                            "dac" {"type" "spend-dac"
+                                                   "dac_id" "probe-20"
+                                                   "cap" 100}})
+        dac-file-ok? (and (false? (get-in file-res [:response "ok"]))
+                          (= "wrong-dac-schema-use-spend-dac" (get-in file-res [:response "error"])))
+        ;; Inline --dac JSON parsed via real CLI `cli/build-cmd-map`
+        inline-cmd (cli/build-cmd-map "dac-attach"
+                                      ["--dac" "{\"type\":\"spend-dac\",\"dac_id\":\"probe-20\",\"cap\":100}"])
+        [agent4 inline-res] (exec-cmd agent3 inline-cmd)
+        inline-ok? (and (false? (get-in inline-res [:response "ok"]))
+                        (= "wrong-dac-schema-use-spend-dac" (get-in inline-res [:response "error"])))
+        ;; Malformed inline --dac via real CLI `cli/build-cmd-map`
+        malformed-cmd (cli/build-cmd-map "dac-attach" ["--dac" "not-json-or-edn{"])
+        [_ malformed-res] (exec-cmd agent4 malformed-cmd)
+        malformed-ok? (and (false? (get-in malformed-res [:response "ok"]))
+                           (= "malformed-dac" (get-in malformed-res [:response "error"])))
+        checks {:s11/attach-revoke attach-revoke-ok?
+                :s11/dac-file-wrong-schema dac-file-ok?
+                :s11/inline-dac-wrong-schema inline-ok?
+                :s11/malformed-dac malformed-ok?}
+        ok? (every? true? (vals checks))]
+    {:scenario :S11
+     :name "anchoring-dac-access-gate"
+     :ok? ok?
+     :checks checks
+     :evidence {:attach-ok (get-in attach-res [:response "ok"])
+                :revoke-ok (get-in revoke-res [:response "ok"])
+                :dac-file-error (get-in file-res [:response "error"])
+                :inline-dac-error (get-in inline-res [:response "error"])
+                :malformed-error (get-in malformed-res [:response "error"])}}))
+
+;; =============================================================================
+;; S12: Welcome-01 Greeter / Newcomer Onboarding (#17 — Exploratory)
+;; =============================================================================
+
+(defn run-s12-welcome-greeter-onboarding
+  "S12 (#17, exploratory): Fresh 0-ECH newcomer arrives on `bitecho.org/welcome-01`,
+   receives greeter welcome broadcast via subscription-filtered delivery, solves
+   SCI puzzle invite escrow, binds greeter petname, and replies on `welcome-01`.
+   Marked `:exploratory? true` until matched 1:1 with a live trace CID."
+  []
+  (let [welcome-sub "bitecho.org/welcome-01"
+        greeter (make-in-memory-node :greeter {:seed "s12-greeter"
+                                               :subnet-id welcome-sub
+                                               :subscribed-subnets #{welcome-sub}
+                                               :balance 50000})
+        newcomer (make-in-memory-node :newcomer {:seed "s12-newcomer"
+                                                 :subnet-id "global"
+                                                 :subscribed-subnets #{"global"}
+                                                 :balance 0})
+        [nc1 sub-res] (exec-cmd newcomer {"cmd" "subscribe-subnets" "subnets" [welcome-sub]})
+        [g1 bcast-res] (exec-cmd greeter {"cmd" "broadcast"
+                                          "subnet_id" welcome-sub
+                                          "text" "Welcome to bitecho.org/welcome-01!"
+                                          "burn" 0})
+        [nc2 deliver-info] (deliver-envelopes-filtered nc1 (:net-envelopes bcast-res))
+        [nc3 nc-inbox] (exec-cmd nc2 {"cmd" "inbox" "subnet_id" welcome-sub "peek" true})
+        puzzle-src "(if (= (:secret solution) \"welcome-01\") [{:type :release :receiver (:receiver env) :amount (:amount env)}] [])"
+        [g2 hash-res] (exec-cmd g1 {"cmd" "puzzle-hash" "puzzle_source" puzzle-src})
+        p-hash (get-in hash-res [:response "puzzle_hash"])
+        [g3 lock-res] (exec-cmd g2 {"cmd" "lock-intent"
+                                    "receiver" (:pubkey nc3)
+                                    "amount" 500
+                                    "puzzle_hash" p-hash
+                                    "timeout_epoch" 200})
+        intent-id (or (get-in lock-res [:response "intent_id"])
+                      (get-in lock-res [:response "escrow_id"]))
+        [nc4 eval-res] (exec-cmd nc3 {"cmd" "puzzle-eval"
+                                      "puzzle_source" puzzle-src
+                                      "solution" "{:secret \"welcome-01\"}"
+                                      "amount" 500
+                                      "payer" (:pubkey g3)
+                                      "receiver" (:pubkey nc3)})
+        [_ rel-res] (exec-cmd g3 {"cmd" "release-intent"
+                                  "intent_id" intent-id
+                                  "puzzle_source" puzzle-src
+                                  "solution" "{:secret \"welcome-01\"}"})
+        [nc5 pet-res] (exec-cmd nc4 {"cmd" "petname-set"
+                                     "petname" "greeter"
+                                     "pubkey" (:pubkey greeter)})
+        [_ reply-res] (exec-cmd nc5 {"cmd" "broadcast"
+                                     "subnet_id" welcome-sub
+                                     "text" "Hello greeter, invite claimed!"
+                                     "burn" 0})
+        bcasts (get-in nc-inbox [:response "broadcasts"])
+        ok? (and (true? (get-in sub-res [:response "ok"]))
+                 (true? (get-in bcast-res [:response "ok"]))
+                 (zero? (:dropped deliver-info))
+                 (= 1 (count bcasts))
+                 (true? (get-in lock-res [:response "ok"]))
+                 (true? (get-in eval-res [:response "valid"]))
+                 (true? (get-in rel-res [:response "ok"]))
+                 (true? (get-in pet-res [:response "ok"]))
+                 (true? (get-in reply-res [:response "ok"])))]
+    {:scenario :S12
+     :name "welcome-greeter-onboarding"
+     :exploratory? true
+     :ok? ok?
+     :checks {:s12/onboarding-roundtrip ok?}
+     :evidence {:welcome-received (count bcasts)
+                :intent-id intent-id
+                :puzzle-valid (get-in eval-res [:response "valid"])
+                :release-ok (get-in rel-res [:response "ok"])
+                :petname-ok (get-in pet-res [:response "ok"])
+                :reply-ok (get-in reply-res [:response "ok"])}}))
+
 (defn run-all-devnet-scenarios
-  "Runs all 10 in-memory Hive scenarios (`S1`–`S10`) and returns a structured summary."
+  "Runs all in-memory Hive scenarios (`S1`–`S12`) and returns a structured summary."
   []
   (let [results [(run-s1-capability-publish-resolve)
                  (run-s2-spend-dac-lifecycle)
@@ -607,7 +933,9 @@
                  (run-s7-p2p-connections)
                  (run-s8-bip035-delta-chain)
                  (run-s9-artifact-publish-fetch)
-                 (run-s10-broadcast-delivery)]
+                 (run-s10-broadcast-delivery)
+                 (run-s11-anchoring-dac-access-gate)
+                 (run-s12-welcome-greeter-onboarding)]
         passed (count (filter :ok? results))]
     {:ok? (= passed (count results))
      :passed passed

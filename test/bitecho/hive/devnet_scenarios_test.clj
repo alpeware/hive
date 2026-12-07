@@ -29,9 +29,14 @@
       (is (:ok? r) (pr-str r)))))
 
 (deftest s6-subcircles-test
-  (testing "S6: Child subnet anchor + verify + isolation from parent"
+  (testing "S6 (Lock 1 #15): Child subnet isolation GREEN, unauthorized 403 GREEN, authority & anchor-DAC RED on ab3d7c9"
     (let [r (ds/run-s6-subcircles)]
-      (is (:ok? r) (pr-str r)))))
+      (is (true? (get-in r [:checks :s6/broadcast-isolation])) (pr-str r))
+      (is (true? (get-in r [:checks :s6/lock1-unauthorized])) (pr-str r))
+      (is (false? (get-in r [:checks :s6/lock1-authority])) (pr-str r))
+      (is (false? (get-in r [:checks :s6/lock1-dac])) (pr-str r))
+      (is (= :unauthorized-pointer-path (get-in r [:evidence :authority-acl-error])) (pr-str r))
+      (is (= :unauthorized-pointer-path (get-in r [:evidence :dac-acl-error])) (pr-str r)))))
 
 (deftest s7-p2p-connections-test
   (testing "S7: Direct P2P leg + zero-burn send + drop & re-establish"
@@ -44,9 +49,10 @@
       (is (:ok? r) (pr-str r)))))
 
 (deftest s9-artifact-publish-fetch-test
-  (testing "S9: Artifact publish to bitecho.org/dev + fetch by CID & SHA-256 verification"
+  (testing "S9 (#8): Artifact publish + fetch SHA-256 GREEN; commit-artifact-put-outcome burn envelope RED on ab3d7c9"
     (let [r (ds/run-s9-artifact-publish-fetch)]
-      (is (:ok? r) (pr-str r)))))
+      (is (true? (get-in r [:checks :s9/artifact-roundtrip])) (pr-str r))
+      (is (false? (get-in r [:checks :s9/burn-envelope])) (pr-str r)))))
 
 (deftest s10-broadcast-delivery-test
   (testing "S10: Broadcast delivery to all subscribers (BIP-027 no-silent-drop) + isolation"
