@@ -109,7 +109,7 @@
     :path/family :governance
     :path/capabilities #{:govern :anchor-consent}
     :path/verbs #{"bip-submit" "bip-consent" "bip-status" "bip-object"}
-    :path/existing-scenario nil
+    :path/existing-scenario :S13
     :path/description "Sociocratic BIP submission, consent round, paramount objection blocking, and pointer move"}
 
    ;; 8. Subnets & Circles
@@ -164,8 +164,8 @@
    {:path/id :path/portability-export-import
     :path/family :portability-rolodex
     :path/capabilities #{:offline-portability :backup-restore}
-    :path/verbs #{"export-offer" "export-ack" "export-send" "export-poll" "import" "import-poll"}
-    :path/existing-scenario nil
+    :path/verbs #{"export-offer" "export-ack" "export-send" "export-poll" "export-state" "import" "import-poll" "import-state"}
+    :path/existing-scenario :S14
     :path/description "Offline/air-gapped message export/import and encrypted state backup/restore"}
 
    ;; 14. Treasury Vault & Control Plane UX (Lumen extended)
@@ -199,12 +199,10 @@
 ;; ---------------------------------------------------------------------------
 
 (def expected-red-checks
-  "Authoritative Batch 1 expected-RED check set against `bitecho @ ab3d7c9`
-   (docs/proposals/batch1-r3.md + docs/notes/batch1-f1.edn).
-   Any Batch 2 commit that fixes a RED check MUST remove it from this set in the same commit."
-  #{:s6/lock1-authority
-    :s6/lock1-dac
-    :s9/burn-envelope})
+  "Authoritative Batch 2 expected-RED check set against `bitecho @ b88a2541...`.
+   All 3 Batch 1 RED checks (`:s6/lock1-authority`, `:s6/lock1-dac`, `:s9/burn-envelope`)
+   flipped GREEN in Batch 2, leaving ZERO expected-RED checks."
+  #{})
 
 (defn evaluate-parity-gate
   "Pure Sans-IO two-way parity gate over scenario results (AGENTS.md Rule 5).
@@ -291,7 +289,9 @@
    :path/artifacts-publish-fetch-verify ds/run-s9-artifact-publish-fetch
    :path/messaging-subnet-broadcast    ds/run-s10-broadcast-delivery
    :path/anchoring-dac-access-gate     ds/run-s11-anchoring-dac-access-gate
-   :path/onboarding-welcome-invite     ds/run-s12-welcome-greeter-onboarding})
+   :path/onboarding-welcome-invite     ds/run-s12-welcome-greeter-onboarding
+   :path/governance-bip-consent-round  ds/run-s13-governance-bip-hydration
+   :path/portability-export-import     ds/run-s14-portability-export-import})
 
 (defn capture-in-memory-trace
   "Runs the registered in-memory Hive scenario for `path-id` and returns a canonical

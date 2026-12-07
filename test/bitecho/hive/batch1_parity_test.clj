@@ -135,26 +135,39 @@
              (count (filter #(= :not-subscribed (:reason %))
                             (get-in res [:evidence :unsubscribed-diagnostics]))))))))
 
-(deftest s6-lock1-anchor-acl-parity-red-test
-  (testing "S6 (Lock 1 #15): real infra/default-infra-policy rejects unauthorized 403 (GREEN) and reproduces authority + anchor-DAC RED on ab3d7c9"
+(deftest s6-lock1-anchor-acl-parity-green-test
+  (testing "S6 (Lock 1 #15): Batch 2 anchor/* ACL rejects unauthorized 403 and admits parent authority + parent-issued anchor-DAC GREEN"
     (let [res (ds/run-s6-subcircles)]
+      (is (true? (:ok? res)) (pr-str res))
       (is (true? (get-in res [:checks :s6/broadcast-isolation])))
       (is (true? (get-in res [:checks :s6/lock1-unauthorized])) "Unauthorized third party MUST fail closed (403)")
-      (is (false? (get-in res [:checks :s6/lock1-authority])) "Parent authority anchor publish MUST reproduce RED on ab3d7c9")
-      (is (false? (get-in res [:checks :s6/lock1-dac])) "Parent-issued anchor-DAC publish MUST reproduce RED on ab3d7c9")
-      (is (= :unauthorized-pointer-path (get-in res [:evidence :stranger-acl-error]))
-          "M1: stranger rejection must come from ACL, not malformed pointer")
-      (is (= :unauthorized-pointer-path (get-in res [:evidence :authority-acl-error]))
-          "M1: authority RED must pin :unauthorized-pointer-path")
-      (is (= :unauthorized-pointer-path (get-in res [:evidence :dac-acl-error]))
-          "M1: anchor-DAC RED must pin :unauthorized-pointer-path"))))
+      (is (true? (get-in res [:checks :s6/lock1-authority])) "Parent authority anchor publish MUST pass GREEN on Batch 2")
+      (is (true? (get-in res [:checks :s6/lock1-dac])) "Parent-issued anchor-DAC publish MUST pass GREEN on Batch 2")
+      (is (= :not-in-allowlist (get-in res [:evidence :stranger-acl-error]))
+          "M1: stranger rejection must come from real reduce-subnet :not-in-allowlist gate"))))
 
-(deftest s9-artifact-put-burn-anomaly-red-test
-  (testing "S9 (#8): commit-artifact-put-outcome deducts burn locally with 0 net-envelopes -> reproduces RED on ab3d7c9"
+(deftest s9-artifact-put-burn-anomaly-green-test
+  (testing "S9 (#8): Batch 2 commit-artifact-put-outcome reports honest burn 0 with balance conservation GREEN"
     (let [res (ds/run-s9-artifact-publish-fetch)]
+      (is (true? (:ok? res)) (pr-str res))
       (is (true? (get-in res [:checks :s9/artifact-roundtrip])))
-      (is (false? (get-in res [:checks :s9/burn-envelope]))
-          "artifact-put with burn > 0 emits 0 debit envelopes on ab3d7c9 (must reproduce RED)"))))
+      (is (true? (get-in res [:checks :s9/burn-envelope])))
+      (is (zero? (get-in res [:evidence :commit-burn])))
+      (is (= (get-in res [:evidence :local-balance-before])
+             (get-in res [:evidence :local-balance-after]))))))
+
+(deftest s13-governance-bip-hydration-test
+  (testing "S13 (#14): artifact-put to bip/BIP-039 hydrates [:governance :bips] so bip-status returns ok:true"
+    (let [res (ds/run-s13-governance-bip-hydration)]
+      (is (true? (:ok? res)) (pr-str res))
+      (is (true? (get-in res [:checks :s13/bip-hydration]))))))
+
+(deftest s14-portability-export-import-test
+  (testing "S14 (#21): export-state / import-state roundtrips cleanly and rejects tampered checksums fail-closed"
+    (let [res (ds/run-s14-portability-export-import)]
+      (is (true? (:ok? res)) (pr-str res))
+      (is (true? (get-in res [:checks :s14/export-import-roundtrip])))
+      (is (true? (get-in res [:checks :s14/tamper-fail-closed]))))))
 
 (deftest s11-anchoring-dac-access-gate-test
   (testing "S11 (#20): uses real bitecho.light-node.cli/build-cmd-map and verifies attach, revoke, --dac-file, inline --dac, and malformed"
@@ -172,12 +185,13 @@
       (is (true? (:exploratory? res))))))
 
 (deftest batch1-two-way-expected-red-parity-gate-test
-  (testing "Batch 1 parity gate matches exact expected-red set #{:s6/lock1-authority :s6/lock1-dac :s9/burn-envelope} with 0 mismatches"
+  (testing "Batch 2 parity gate flips to 0 expected-red and 0 observed-red with 0 mismatches across S1..S14"
     (let [all-res (ds/run-all-devnet-scenarios)
           gate (pc/evaluate-parity-gate (:scenarios all-res) pc/expected-red-checks)]
-      (is (= #{:s6/lock1-authority :s6/lock1-dac :s9/burn-envelope}
-             pc/expected-red-checks))
+      (is (true? (:ok? all-res)) (pr-str (remove :ok? (:scenarios all-res))))
+      (is (= #{} pc/expected-red-checks))
       (is (true? (:ok? gate)) (str "Parity gate mismatches: " (pr-str gate)))
+      (is (empty? (:observed-red gate)))
       (is (empty? (:unexpected-green gate)))
       (is (empty? (:unexpected-red gate)))
       (is (empty? (:diagnostics gate))))))
