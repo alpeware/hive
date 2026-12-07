@@ -17,7 +17,8 @@
 ;; Generative Invariants (AGENTS.md Rule 1)
 ;; =============================================================================
 
-(defspec prop-two-way-expected-red-gate-strict 60
+(defspec ^{:doc "Verifies two-way :expected-red parity gate fails in both directions and emits counted :diagnose records."}
+  prop-two-way-expected-red-gate-strict 60
   (prop/for-all [check-keys (gen/not-empty (gen/set (gen/elements [:s6/lock1-authority
                                                                    :s6/lock1-dac
                                                                    :s6/lock1-unauthorized
@@ -29,30 +30,31 @@
                                                       :s6/lock1-dac
                                                       :s9/burn-envelope
                                                       :s11/inline-dac]))]
-    (let [checks (zipmap (sort check-keys) pass-flags)
-          scenarios [{:scenario :S-test :exploratory? false :checks checks}
+                (let [checks (zipmap (sort check-keys) pass-flags)
+                      scenarios [{:scenario :S-test :exploratory? false :checks checks}
                      ;; Exploratory scenario must be excluded from parity count
-                     {:scenario :S-exp :exploratory? true :checks {:exp/fail false}}]
-          res (pc/evaluate-parity-gate scenarios expected-red)
-          observed-red (set (keep (fn [[k v]] (when (false? v) k)) checks))
-          relevant-exp (set (filter #(contains? checks %) expected-red))
-          unex-green (set (filter #(true? (get checks %)) relevant-exp))
-          unex-red (set (remove relevant-exp observed-red))
-          expected-ok? (and (empty? unex-green)
-                            (empty? unex-red)
-                            (= relevant-exp expected-red))]
-      (and (= expected-ok? (:ok? res))
-           (= observed-red (:observed-red res))
-           (= unex-green (:unexpected-green res))
-           (= unex-red (:unexpected-red res))
-           (not (contains? (:observed-red res) :exp/fail))
-           (= (+ (count unex-green)
-                 (count unex-red)
-                 (count (remove #(contains? checks %) expected-red)))
-              (count (:diagnostics res)))
-           (every? #(= :diagnose (:effect %)) (:diagnostics res))))))
+                                 {:scenario :S-exp :exploratory? true :checks {:exp/fail false}}]
+                      res (pc/evaluate-parity-gate scenarios expected-red)
+                      observed-red (set (keep (fn [[k v]] (when (false? v) k)) checks))
+                      relevant-exp (set (filter #(contains? checks %) expected-red))
+                      unex-green (set (filter #(true? (get checks %)) relevant-exp))
+                      unex-red (set (remove relevant-exp observed-red))
+                      expected-ok? (and (empty? unex-green)
+                                        (empty? unex-red)
+                                        (= relevant-exp expected-red))]
+                  (and (= expected-ok? (:ok? res))
+                       (= observed-red (:observed-red res))
+                       (= unex-green (:unexpected-green res))
+                       (= unex-red (:unexpected-red res))
+                       (not (contains? (:observed-red res) :exp/fail))
+                       (= (+ (count unex-green)
+                             (count unex-red)
+                             (count (remove #(contains? checks %) expected-red)))
+                          (count (:diagnostics res)))
+                       (every? #(= :diagnose (:effect %)) (:diagnostics res))))))
 
-(defspec prop-subscribe-filter-zero-silent-drops 50
+(defspec ^{:doc "Verifies subscription-filtered envelope delivery never drops silently and counts stale-generation callbacks."}
+  prop-subscribe-filter-zero-silent-drops 50
   (prop/for-all [cmds (gen/vector
                        (gen/one-of
                         [(gen/tuple (gen/return :deliver)
@@ -64,49 +66,49 @@
                          (gen/tuple (gen/return :stale-callback)
                                     (gen/choose 0 5))])
                        1 25)]
-    (let [init {:subscribed #{"global"}
-                :generation 1
-                :delivered 0
-                :dropped 0
-                :stale-ignored 0
-                :diagnostics []}
-          final (reduce (fn [st [op arg]]
-                          (case op
-                            :subscribe
-                            (-> st
-                                (update :subscribed conj arg)
-                                (update :generation inc))
+                (let [init {:subscribed #{"global"}
+                            :generation 1
+                            :delivered 0
+                            :dropped 0
+                            :stale-ignored 0
+                            :diagnostics []}
+                      final (reduce (fn [st [op arg]]
+                                      (case op
+                                        :subscribe
+                                        (-> st
+                                            (update :subscribed conj arg)
+                                            (update :generation inc))
 
-                            :unsubscribe
-                            (-> st
-                                (update :subscribed disj arg)
-                                (update :generation inc))
+                                        :unsubscribe
+                                        (-> st
+                                            (update :subscribed disj arg)
+                                            (update :generation inc))
 
-                            :stale-callback
-                            (if (< arg (:generation st))
-                              (-> st
-                                  (update :stale-ignored inc)
-                                  (update :diagnostics conj {:effect :diagnose
-                                                             :reason :stale-generation-callback
-                                                             :event-gen arg
-                                                             :current-gen (:generation st)}))
-                              st)
+                                        :stale-callback
+                                        (if (< arg (:generation st))
+                                          (-> st
+                                              (update :stale-ignored inc)
+                                              (update :diagnostics conj {:effect :diagnose
+                                                                         :reason :stale-generation-callback
+                                                                         :event-gen arg
+                                                                         :current-gen (:generation st)}))
+                                          st)
 
-                            :deliver
-                            (let [res (ds/filter-envelopes-by-subscription
-                                       (:subscribed st)
-                                       [{:subnet-id arg :payload :msg}])]
-                              (-> st
-                                  (update :delivered + (count (:delivered res)))
-                                  (update :dropped + (:dropped res))
-                                  (update :diagnostics into (:diagnostics res))))))
-                        init
-                        cmds)
-          not-sub-diags (filter #(= :not-subscribed (:reason %)) (:diagnostics final))
-          stale-diags (filter #(= :stale-generation-callback (:reason %)) (:diagnostics final))]
-      (and (= (:dropped final) (count not-sub-diags))
-           (= (:stale-ignored final) (count stale-diags))
-           (every? #(= :diagnose (:effect %)) (:diagnostics final))))))
+                                        :deliver
+                                        (let [res (ds/filter-envelopes-by-subscription
+                                                   (:subscribed st)
+                                                   [{:subnet-id arg :payload :msg}])]
+                                          (-> st
+                                              (update :delivered + (count (:delivered res)))
+                                              (update :dropped + (:dropped res))
+                                              (update :diagnostics into (:diagnostics res))))))
+                                    init
+                                    cmds)
+                      not-sub-diags (filter #(= :not-subscribed (:reason %)) (:diagnostics final))
+                      stale-diags (filter #(= :stale-generation-callback (:reason %)) (:diagnostics final))]
+                  (and (= (:dropped final) (count not-sub-diags))
+                       (= (:stale-ignored final) (count stale-diags))
+                       (every? #(= :diagnose (:effect %)) (:diagnostics final))))))
 
 ;; =============================================================================
 ;; Deterministic Batch 1 Parity Tests

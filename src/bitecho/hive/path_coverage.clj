@@ -132,7 +132,8 @@
     :path/family :onboarding
     :path/capabilities #{:invite-claim :greeter-onboarding :sub-invite}
     :path/verbs #{"serve" "identity" "release-intent" "broadcast" "petname-set"}
-    :path/existing-scenario nil
+    :path/existing-scenario :S12
+    :path/exploratory? true
     :path/description "Bottom-up arrival on bitecho.org/welcome-01, invite claim, greeter Q&A, and unprompted contribution"}
 
    ;; 10. Bounties (Lumen extended)
@@ -156,7 +157,7 @@
     :path/family :anchoring-dac
     :path/capabilities #{:dac-gate :subnet-anchor}
     :path/verbs #{"dac-attach" "dac-revoke" "anchor-subnet" "verify-subnet-anchor"}
-    :path/existing-scenario nil
+    :path/existing-scenario :S11
     :path/description "Attaching and revoking delegated access capabilities on gated subnets"}
 
    ;; 13. Portability & Rolodex Backup/Restore (Lumen extended)
@@ -194,21 +195,93 @@
   canonical-paths)
 
 ;; ---------------------------------------------------------------------------
-;; Dual-Substrate Trace Capture (In-Memory Hive Scenarios S1..S10)
+;; Batch 1 Two-Way `:expected-red` Parity Gate (Matrix v2 + Locks 1-3)
+;; ---------------------------------------------------------------------------
+
+(def expected-red-checks
+  "Authoritative Batch 1 expected-RED check set against `bitecho @ ab3d7c9`
+   (docs/proposals/batch1-r3.md + docs/notes/batch1-f1.edn).
+   Any Batch 2 commit that fixes a RED check MUST remove it from this set in the same commit."
+  #{:s6/lock1-authority
+    :s6/lock1-dac
+    :s9/burn-envelope})
+
+(defn evaluate-parity-gate
+  "Pure Sans-IO two-way parity gate over scenario results (AGENTS.md Rule 5).
+   Excludes `:exploratory? true` scenarios from the parity count.
+   Fails in BOTH directions:
+   - Unexpected GREEN: check listed in `expected-red` observed `true`.
+   - Unexpected RED: check NOT listed in `expected-red` observed `false`.
+   - Missing expected RED: check listed in `expected-red` not present in any non-exploratory scenario.
+   Emits a counted `:diagnose` record for every mismatch."
+  [scenarios expected-red]
+  (let [exp-set (set expected-red)
+        non-exp (remove :exploratory? scenarios)
+        check-entries (for [s non-exp
+                            [k v] (or (:checks s) {})]
+                        {:scenario (:scenario s) :check k :observed (boolean v)})
+        by-check (into {} (map (juxt :check identity) check-entries))
+        observed-red (set (keep (fn [{:keys [check observed]}]
+                                  (when (false? observed) check))
+                                check-entries))
+        unexpected-green (set (filter (fn [k]
+                                        (and (contains? by-check k)
+                                             (true? (:observed (get by-check k)))))
+                                      exp-set))
+        unexpected-red (set (remove exp-set observed-red))
+        missing-expected (set (remove #(contains? by-check %) exp-set))
+        diagnostics (vec
+                     (concat
+                      (map (fn [k]
+                             {:effect :diagnose
+                              :reason :unexpected-green
+                              :scenario (:scenario (get by-check k))
+                              :path k
+                              :observed true
+                              :expected false})
+                           (sort unexpected-green))
+                      (map (fn [k]
+                             {:effect :diagnose
+                              :reason :unexpected-red
+                              :scenario (:scenario (get by-check k))
+                              :path k
+                              :observed false
+                              :expected true})
+                           (sort unexpected-red))
+                      (map (fn [k]
+                             {:effect :diagnose
+                              :reason :missing-expected-red-check
+                              :scenario nil
+                              :path k
+                              :observed nil
+                              :expected false})
+                           (sort missing-expected))))]
+    {:ok? (empty? diagnostics)
+     :expected-red exp-set
+     :observed-red observed-red
+     :unexpected-green unexpected-green
+     :unexpected-red unexpected-red
+     :missing-expected missing-expected
+     :diagnostics diagnostics}))
+
+;; ---------------------------------------------------------------------------
+;; Dual-Substrate Trace Capture (In-Memory Hive Scenarios S1..S12)
 ;; ---------------------------------------------------------------------------
 
 (def ^:private in-memory-runners
-  {:path/capability-publish-resolve   ds/run-s1-capability-publish-resolve
-   :path/spend-dac-lifecycle          ds/run-s2-spend-dac-lifecycle
+  {:path/capability-publish-resolve    ds/run-s1-capability-publish-resolve
+   :path/spend-dac-lifecycle           ds/run-s2-spend-dac-lifecycle
    :path/directory-register-cold-lookup ds/run-s3-directory-register-cold-lookup
-   :path/economy-transfer-burn        ds/run-s4-transfers
-   :path/identity-status-protocols    ds/run-s4-transfers
-   :path/economy-sci-puzzle-escrow    ds/run-s5-sci-puzzles
+   :path/economy-transfer-burn         ds/run-s4-transfers
+   :path/identity-status-protocols     ds/run-s4-transfers
+   :path/economy-sci-puzzle-escrow     ds/run-s5-sci-puzzles
    :path/subnets-child-circle-isolation ds/run-s6-subcircles
-   :path/messaging-p2p-direct         ds/run-s7-p2p-connections
-   :path/storage-bip035-delta-chain   ds/run-s8-bip035-delta-chain
+   :path/messaging-p2p-direct          ds/run-s7-p2p-connections
+   :path/storage-bip035-delta-chain    ds/run-s8-bip035-delta-chain
    :path/artifacts-publish-fetch-verify ds/run-s9-artifact-publish-fetch
-   :path/messaging-subnet-broadcast   ds/run-s10-broadcast-delivery})
+   :path/messaging-subnet-broadcast    ds/run-s10-broadcast-delivery
+   :path/anchoring-dac-access-gate     ds/run-s11-anchoring-dac-access-gate
+   :path/onboarding-welcome-invite     ds/run-s12-welcome-greeter-onboarding})
 
 (defn capture-in-memory-trace
   "Runs the registered in-memory Hive scenario for `path-id` and returns a canonical
