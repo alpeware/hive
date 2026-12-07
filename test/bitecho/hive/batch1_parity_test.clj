@@ -143,8 +143,8 @@
       (is (true? (get-in res [:checks :s6/lock1-unauthorized])) "Unauthorized third party MUST fail closed (403)")
       (is (true? (get-in res [:checks :s6/lock1-authority])) "Parent authority anchor publish MUST pass GREEN on Batch 2")
       (is (true? (get-in res [:checks :s6/lock1-dac])) "Parent-issued anchor-DAC publish MUST pass GREEN on Batch 2")
-      (is (= :unauthorized-pointer-authority (get-in res [:evidence :stranger-acl-error]))
-          "M1: stranger rejection must come from :unauthorized-pointer-authority"))))
+      (is (= :not-in-allowlist (get-in res [:evidence :stranger-acl-error]))
+          "M1: stranger rejection must come from real reduce-subnet :not-in-allowlist gate"))))
 
 (deftest s9-artifact-put-burn-anomaly-green-test
   (testing "S9 (#8): Batch 2 commit-artifact-put-outcome reports honest burn 0 with balance conservation GREEN"

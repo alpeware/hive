@@ -7,6 +7,7 @@
   (:require [bitecho.core.data :as data]
             [bitecho.core.infra :as infra]
             [bitecho.core.storage :as storage]
+            [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
@@ -424,33 +425,40 @@
 
 (defn- apply-anchor-against-infra-policy
   "Extracts the anchor blob & pointer emitted by `anchor-subnet` and validates them
-   through the real `bitecho.core.data/apply-pointer` against `infra/default-infra-policy`
-   (NO synthetic local allowlist — Lock 1 parity)."
-  [anchor-res parent-sub infra-policy parent-auth-pubkey & [extra-ctx]]
+   through the real `bitecho.core.subnet/reduce-subnet` (`:put-blob` + `:publish-pointer`)
+   against `infra/default-infra-policy` (NO synthetic local allowlist, NO manual `:dac` ctx injection)."
+  [anchor-res _parent-sub infra-policy parent-auth-pubkey sender-pubkey & [put-blob-dac]]
   (let [effs (or (:effects anchor-res) [])
         blob (or (:blob (first (filter #(= :put-blob (:type %)) effs)))
                  (get-in anchor-res [:response "anchor" :blob]))
         ptr (or (:pointer (first (filter #(= :publish-pointer (:type %)) effs)))
                 (get-in anchor-res [:response "anchor" :pointer]))
-        v0 (data/init-data-state)
-        v1 (if blob
-             (let [put-res (data/put-blob (:blobs v0) blob)]
-               (assoc v0 :blobs (or (:state put-res) put-res)))
-             v0)
-        val-ctx (merge {:subnet-id parent-sub
-                        :path-acl (:subnet/path-acl infra-policy)
-                        :trust-anchors #{parent-auth-pubkey}
-                        :admitted-members #{parent-auth-pubkey}}
-                       (when blob {:blob blob})
-                       extra-ctx)]
-    (if (and ptr blob)
-      (data/apply-pointer v1 ptr val-ctx)
+        inst0 (:instance (subnet/init-subnet-instance infra-policy {:node-id parent-auth-pubkey
+                                                                    :all-nodes #{parent-auth-pubkey}}))]
+    (if (and ptr blob inst0)
+      (let [put-ev (cond-> {:type :put-blob
+                            :blob blob
+                            :sender sender-pubkey
+                            :epoch 10
+                            :now-ms 1796600000000}
+                     put-blob-dac (assoc :dac put-blob-dac))
+            put-res (subnet/reduce-subnet inst0 put-ev)]
+        (if-not (:applied? put-res)
+          {:ok? false :error (:error put-res)}
+          (let [pub-res (subnet/reduce-subnet (:state put-res)
+                                              {:type :publish-pointer
+                                               :pointer ptr
+                                               :sender sender-pubkey
+                                               :epoch 10
+                                               :now-ms 1796600000000})]
+            {:ok? (boolean (:applied? pub-res))
+             :error (:error pub-res)})))
       {:ok? false :error :missing-anchor-pointer-or-blob})))
 
 (defn run-s6-subcircles
-  "S6 (Lock 1 #15): Models real ns1 `infra/default-infra-policy` ACL via `data/apply-pointer`
-   across 3 principals (unauthorized third party -> 403 GREEN, parent authority -> RED on ab3d7c9,
-   parent-issued anchor-DAC holder -> RED on ab3d7c9), plus child-to-parent broadcast isolation."
+  "S6 (Lock 1 #15): Models real ns1 `infra/default-infra-policy` ACL via `core.subnet/reduce-subnet`
+   across 3 principals (unauthorized third party -> 403 GREEN, parent authority -> GREEN,
+   parent-issued anchor-DAC holder with inline proof DAC -> GREEN), plus broadcast isolation."
   []
   (let [child-sub "bitecho.org/lab-01/s20261204-sub"
         parent-sub "bitecho.org/lab-01"
@@ -471,19 +479,19 @@
                                                        :subscribed-subnets #{parent-sub}})
         infra-policy (infra/default-infra-policy {:subnet-id parent-sub
                                                   :trust-anchors #{(:pubkey parent-auth)}})
-        ;; 1. Unauthorized third party attempts anchor publish -> MUST fail closed (403)
+        ;; 1. Unauthorized third party attempts anchor publish -> MUST fail closed (403 :not-in-allowlist)
         [_ stranger-anchor] (exec-cmd stranger {"cmd" "anchor-subnet"
                                                 "subnet_id" child-sub
                                                 "parent_subnet" parent-sub})
-        stranger-acl (apply-anchor-against-infra-policy stranger-anchor parent-sub infra-policy (:pubkey parent-auth))
+        stranger-acl (apply-anchor-against-infra-policy stranger-anchor parent-sub infra-policy (:pubkey parent-auth) (:pubkey stranger))
         unauth-rejected? (false? (:ok? stranger-acl))
-        ;; 2. Parent-subnet authority attempts anchor publish -> Lock 1 expects PASS (RED on ab3d7c9)
+        ;; 2. Parent-subnet authority attempts anchor publish -> Lock 1 PASS
         [pa1 pa-anchor] (exec-cmd parent-auth {"cmd" "anchor-subnet"
                                                "subnet_id" child-sub
                                                "parent_subnet" parent-sub})
-        pa-acl (apply-anchor-against-infra-policy pa-anchor parent-sub infra-policy (:pubkey parent-auth))
+        pa-acl (apply-anchor-against-infra-policy pa-anchor parent-sub infra-policy (:pubkey parent-auth) (:pubkey parent-auth))
         auth-allowed? (true? (:ok? pa-acl))
-        ;; 3. Parent-issued DAC with `anchor` scope attempts anchor publish -> Lock 1 expects PASS (RED on ab3d7c9)
+        ;; 3. Parent-issued DAC with `anchor` scope attempts anchor publish -> Lock 1 PASS via inline proof DAC
         anchor-dac (ln/create-dac (:privkey parent-auth)
                                   {:anchor-pubkey (:pubkey parent-auth)
                                    :agent-pubkey (:pubkey dac-holder)
@@ -495,9 +503,7 @@
         [_ dh-anchor] (exec-cmd dh1 {"cmd" "anchor-subnet"
                                      "subnet_id" child-sub
                                      "parent_subnet" parent-sub})
-        dh-acl (apply-anchor-against-infra-policy dh-anchor parent-sub infra-policy (:pubkey parent-auth)
-                                                  {:dac anchor-dac
-                                                   :allowed-dac-capabilities ["anchor"]})
+        dh-acl (apply-anchor-against-infra-policy dh-anchor parent-sub infra-policy (:pubkey parent-auth) (:pubkey dac-holder) anchor-dac)
         dac-allowed? (true? (:ok? dh-acl))
         ;; 4. Broadcast isolation (child -> parent-only subscriber)
         [_ bcast-res] (exec-cmd pa1 {"cmd" "broadcast"
@@ -926,12 +932,16 @@
 ;; =============================================================================
 
 (defn run-s13-governance-bip-hydration
-  "S13 (#14): Publishes a BIP artifact to `bip/BIP-039` and verifies `bip-status`
-   hydrates local `[:governance :bips]` cleanly with exact CID."
+  "S13 (#14): Publishes a BIP artifact to `bip/BIP-039`, verifies `bip-status`
+   hydrates local `[:governance :bips]` cleanly with exact CID, and verifies
+   `plan-pointer-readthrough` plans remote fetch on an unhydrated node."
   []
   (let [node (make-in-memory-node :gov-node {:seed "s13-gov"})
         bip-md "# BIP-039: Light Node State Architecture\n"
         hex (fressian/bytes->hex (fressian/utf8->bytes bip-md))
+        plan (ln/plan-pointer-readthrough (:state node) "bip-status" {"cmd" "bip-status"
+                                                                      "subnet_id" "bitecho.org/dev"
+                                                                      "bip_id" "BIP-039"})
         [n1 put-res] (exec-cmd node {"cmd" "artifact-put"
                                      "subnet_id" "bitecho.org/dev"
                                      "path" "bip/BIP-039"
@@ -941,7 +951,9 @@
         [_ status-res] (exec-cmd n1 {"cmd" "bip-status"
                                      "subnet_id" "bitecho.org/dev"
                                      "bip_id" "BIP-039"})
-        ok? (and (true? (get-in put-res [:response "ok"]))
+        ok? (and (true? (:needed? plan))
+                 (= :bip (:kind plan))
+                 (true? (get-in put-res [:response "ok"]))
                  (true? (get-in status-res [:response "ok"]))
                  (= "BIP-039" (get-in status-res [:response "bip_id"]))
                  (= (get-in put-res [:response "cid"])
@@ -950,37 +962,44 @@
      :name "governance-bip-hydration"
      :ok? ok?
      :checks {:s13/bip-hydration ok?}
-     :evidence {:put-cid (get-in put-res [:response "cid"])
+     :evidence {:readthrough-needed (:needed? plan)
+                :put-cid (get-in put-res [:response "cid"])
                 :status-ok (get-in status-res [:response "ok"])
                 :status-cid (get-in status-res [:response "cid"])}}))
 
 ;; =============================================================================
-;; S14: Portability Export / Import State (#21 — checksummed roundtrip + tamper)
+;; S14: Portability Export / Import State (#21 — real cli/parse-cli-command)
 ;; =============================================================================
 
 (defn run-s14-portability-export-import
-  "S14 (#21): Exports full light-node state via `export-state`, imports cleanly into
-   a fresh node via `import-state` preserving petnames & epoch, and rejects tampered
-   checksums fail-closed."
+  "S14 (#21): Exports full light-node state via `cli/parse-cli-command` `export-state`,
+   imports cleanly into a fresh node via `import-state --state-hex ... --sha256 ...`,
+   and rejects missing/tampered checksums fail-closed."
   []
   (let [src (make-in-memory-node :port-src {:seed "s14-src" :epoch 42})
         peer (make-in-memory-node :port-peer {:seed "s14-peer"})
         [src1 _] (exec-cmd src {"cmd" "petname-set" "petname" "nexus" "pubkey" (:pubkey peer)})
-        [_ exp-res] (exec-cmd src1 (cli/build-cmd-map "export-state" []))
+        exp-parsed (cli/parse-cli-command "export-state")
+        [_ exp-res] (exec-cmd src1 (:cmd-map exp-parsed))
         snap-hex (get-in exp-res [:response "state_hex"])
         sha (get-in exp-res [:response "sha256"])
         fresh (make-in-memory-node :port-fresh {:seed "s14-fresh" :epoch 0})
-        [fresh1 imp-res] (exec-cmd fresh (cli/build-cmd-map "import-state"
-                                                            ["--state-hex" (str snap-hex)
-                                                             "--sha256" (str sha)]))
+        imp-parsed (cli/parse-cli-command (str "import-state --state-hex " snap-hex " --sha256 " sha))
+        [fresh1 imp-res] (exec-cmd fresh (:cmd-map imp-parsed))
+        [_ no-sha-res] (exec-cmd fresh {"cmd" "import-state"
+                                        "state_hex" snap-hex})
         [_ bad-res] (exec-cmd fresh {"cmd" "import-state"
                                      "state_hex" snap-hex
                                      "sha256" "0000000000000000000000000000000000000000000000000000000000000000"})
-        roundtrip-ok? (and (true? (get-in exp-res [:response "ok"]))
+        roundtrip-ok? (and (true? (:ok? exp-parsed))
+                           (true? (:ok? imp-parsed))
+                           (true? (get-in exp-res [:response "ok"]))
                            (true? (get-in imp-res [:response "ok"]))
                            (= (:pubkey peer) (get-in (:state fresh1) [:petnames "nexus"]))
                            (= 42 (long (get-in (:state fresh1) [:epoch] -1))))
-        tamper-ok? (and (false? (get-in bad-res [:response "ok"]))
+        tamper-ok? (and (false? (get-in no-sha-res [:response "ok"]))
+                        (= "missing-state-checksum" (get-in no-sha-res [:response "error"]))
+                        (false? (get-in bad-res [:response "ok"]))
                         (= "invalid-state-checksum" (get-in bad-res [:response "error"])))
         checks {:s14/export-import-roundtrip roundtrip-ok?
                 :s14/tamper-fail-closed tamper-ok?}
@@ -991,6 +1010,7 @@
      :checks checks
      :evidence {:export-sha sha
                 :import-ok (get-in imp-res [:response "ok"])
+                :missing-sha-error (get-in no-sha-res [:response "error"])
                 :tamper-error (get-in bad-res [:response "error"])}}))
 
 (defn run-all-devnet-scenarios
