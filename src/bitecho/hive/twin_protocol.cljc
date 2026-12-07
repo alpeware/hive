@@ -111,9 +111,19 @@
                      :questions "Task (CLARIFYING QUESTIONS): Ask 1-2 sharp clarifying questions (or say 'No clarifying questions.') in <= 3 sentences."
                      :reactions "Task (REACTION ROUND): Give your brief candid reaction (<= 3 sentences) from your seat."
                      :consent-round "Task (CONSENT ROUND): Start your response on line 1 with EXACTLY ONE of: CONSENT | CONSENT-WITH-ADDENDUM | PARAMOUNT-OBJECTION — followed by 1-3 sentences explaining your verdict (if addendum, list concrete flag F-1; if paramount objection, state concrete harm-to-aim and fix)."
-                     "Respond concisely in <= 3 sentences.")]
+                     "Respond concisely in <= 3 sentences.")
+         include-proposal? (boolean
+                            (or (:include-proposal? opts)
+                                (and (contains? opts :last-seen-proposal-cid)
+                                     (not= (:last-seen-proposal-cid opts) (:obs/proposal-cid obs)))
+                                (and (not (contains? opts :last-seen-proposal-cid))
+                                     (> (long (or rnd 1)) 1)
+                                     (= stage :present))))]
      (if delta?
        (str "=== TURN DELTA (Phase: " (name (:obs/phase obs)) " | Round: " rnd " | Stage: " (name stage) ") ===\n"
+            (when include-proposal?
+              (str "Current Proposal (SHA-256: " (:obs/proposal-cid obs) "):\n"
+                   (:obs/proposal-text obs) "\n\n"))
             (when (and (not blind?) (not (str/blank? recent)))
               (str "New Peer Discussion:\n" recent "\n\n"))
             task-line)
@@ -125,7 +135,7 @@
             "Phase: " (name (:obs/phase obs)) " | Round: " rnd " | Stage: " (name stage)
             (when blind? " | BLIND ROUND 1 (Peer Outputs Visible: [])")
             "\n"
-            "Current Proposal:\n" (:obs/proposal-text obs) "\n\n"
+            "Current Proposal (SHA-256: " (:obs/proposal-cid obs) "):\n" (:obs/proposal-text obs) "\n\n"
             (when (and (not blind?) (not (str/blank? recent)))
               (str "Prior Circle Discussion:\n" recent "\n\n"))
             task-line)))))
