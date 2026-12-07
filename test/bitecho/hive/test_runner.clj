@@ -7,6 +7,7 @@
             [bitecho.hive.devnet-scenarios-test]
             [bitecho.hive.executor-test]
             [bitecho.hive.fidelity-harness-test]
+            [bitecho.hive.full-network-genesis-sim-test]
             [bitecho.hive.genesis-test]
             [bitecho.hive.manifest-test]
             [bitecho.hive.mealy-bip002-hive-test]
@@ -46,6 +47,7 @@
    'bitecho.hive.rolling-upgrade-sim-test
    'bitecho.hive.top-loop-test
    'bitecho.hive.genesis-test
+   'bitecho.hive.full-network-genesis-sim-test
    'bitecho.hive.seed-to-round-test
    'bitecho.hive.sim-fabric-test
    'bitecho.hive.sim-lifecycle-test
