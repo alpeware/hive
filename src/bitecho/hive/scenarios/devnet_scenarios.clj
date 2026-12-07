@@ -921,8 +921,80 @@
                 :petname-ok (get-in pet-res [:response "ok"])
                 :reply-ok (get-in reply-res [:response "ok"])}}))
 
+;; =============================================================================
+;; S13: Governance BIP Hydration (#14 — bip/* artifact -> bip-status ok:true)
+;; =============================================================================
+
+(defn run-s13-governance-bip-hydration
+  "S13 (#14): Publishes a BIP artifact to `bip/BIP-039` and verifies `bip-status`
+   hydrates local `[:governance :bips]` cleanly with exact CID."
+  []
+  (let [node (make-in-memory-node :gov-node {:seed "s13-gov"})
+        bip-md "# BIP-039: Light Node State Architecture\n"
+        hex (fressian/bytes->hex (fressian/utf8->bytes bip-md))
+        [n1 put-res] (exec-cmd node {"cmd" "artifact-put"
+                                     "subnet_id" "bitecho.org/dev"
+                                     "path" "bip/BIP-039"
+                                     "hex" hex
+                                     "local_only" true
+                                     "seq" 1})
+        [_ status-res] (exec-cmd n1 {"cmd" "bip-status"
+                                     "subnet_id" "bitecho.org/dev"
+                                     "bip_id" "BIP-039"})
+        ok? (and (true? (get-in put-res [:response "ok"]))
+                 (true? (get-in status-res [:response "ok"]))
+                 (= "BIP-039" (get-in status-res [:response "bip_id"]))
+                 (= (get-in put-res [:response "cid"])
+                    (get-in status-res [:response "cid"])))]
+    {:scenario :S13
+     :name "governance-bip-hydration"
+     :ok? ok?
+     :checks {:s13/bip-hydration ok?}
+     :evidence {:put-cid (get-in put-res [:response "cid"])
+                :status-ok (get-in status-res [:response "ok"])
+                :status-cid (get-in status-res [:response "cid"])}}))
+
+;; =============================================================================
+;; S14: Portability Export / Import State (#21 — checksummed roundtrip + tamper)
+;; =============================================================================
+
+(defn run-s14-portability-export-import
+  "S14 (#21): Exports full light-node state via `export-state`, imports cleanly into
+   a fresh node via `import-state` preserving petnames & epoch, and rejects tampered
+   checksums fail-closed."
+  []
+  (let [src (make-in-memory-node :port-src {:seed "s14-src" :epoch 42})
+        peer (make-in-memory-node :port-peer {:seed "s14-peer"})
+        [src1 _] (exec-cmd src {"cmd" "petname-set" "petname" "nexus" "pubkey" (:pubkey peer)})
+        [_ exp-res] (exec-cmd src1 (cli/build-cmd-map "export-state" []))
+        snap-hex (get-in exp-res [:response "state_hex"])
+        sha (get-in exp-res [:response "sha256"])
+        fresh (make-in-memory-node :port-fresh {:seed "s14-fresh" :epoch 0})
+        [fresh1 imp-res] (exec-cmd fresh (cli/build-cmd-map "import-state"
+                                                            ["--state-hex" (str snap-hex)
+                                                             "--sha256" (str sha)]))
+        [_ bad-res] (exec-cmd fresh {"cmd" "import-state"
+                                     "state_hex" snap-hex
+                                     "sha256" "0000000000000000000000000000000000000000000000000000000000000000"})
+        roundtrip-ok? (and (true? (get-in exp-res [:response "ok"]))
+                           (true? (get-in imp-res [:response "ok"]))
+                           (= (:pubkey peer) (get-in (:state fresh1) [:petnames "nexus"]))
+                           (= 42 (long (get-in (:state fresh1) [:epoch] -1))))
+        tamper-ok? (and (false? (get-in bad-res [:response "ok"]))
+                        (= "invalid-state-checksum" (get-in bad-res [:response "error"])))
+        checks {:s14/export-import-roundtrip roundtrip-ok?
+                :s14/tamper-fail-closed tamper-ok?}
+        ok? (every? true? (vals checks))]
+    {:scenario :S14
+     :name "portability-export-import"
+     :ok? ok?
+     :checks checks
+     :evidence {:export-sha sha
+                :import-ok (get-in imp-res [:response "ok"])
+                :tamper-error (get-in bad-res [:response "error"])}}))
+
 (defn run-all-devnet-scenarios
-  "Runs all in-memory Hive scenarios (`S1`–`S12`) and returns a structured summary."
+  "Runs all in-memory Hive scenarios (`S1`–`S14`) and returns a structured summary."
   []
   (let [results [(run-s1-capability-publish-resolve)
                  (run-s2-spend-dac-lifecycle)
@@ -935,7 +1007,9 @@
                  (run-s9-artifact-publish-fetch)
                  (run-s10-broadcast-delivery)
                  (run-s11-anchoring-dac-access-gate)
-                 (run-s12-welcome-greeter-onboarding)]
+                 (run-s12-welcome-greeter-onboarding)
+                 (run-s13-governance-bip-hydration)
+                 (run-s14-portability-export-import)]
         passed (count (filter :ok? results))]
     {:ok? (= passed (count results))
      :passed passed
