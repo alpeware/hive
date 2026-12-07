@@ -548,7 +548,7 @@
                               :round (max 1 (dec (long (:round env-state))))
                               :stage :amendment-loop
                               :content (str "Rewrote proposal for Round " (:round env-state)
-                                            " (CID " (subs new-cid 0 8) "...).")}))
+                                            " (SHA-256: " new-cid ").")}))
      [[:emit-turn-trace turn-rec]]]))
 
 ;; ---------------------------------------------------------------------------

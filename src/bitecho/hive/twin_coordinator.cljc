@@ -130,7 +130,8 @@
                                                        (get (:seat-prompts st-p) actor "")
                                                        obs
                                                        blind?
-                                                       {:delta? true})
+                                                       {:delta? true
+                                                        :last-seen-proposal-cid (get-in st-p [:seat-last-proposal-cid actor])})
             gen-num (:generation st-p)
             corr-id (proto/make-correlation-id (:run-id st-p) rnd stage actor gen-num)
             ep (get (:seat-endpoints st-p) actor)
@@ -160,6 +161,7 @@
             st-next (-> st-p
                         (assoc :phase :awaiting-seat
                                :inflight inflight)
+                        (assoc-in [:seat-last-proposal-cid actor] (:obs/proposal-cid obs))
                         sync-diag-header)]
         [st-next [[:dispatch-seat-turn inflight]]]))))
 

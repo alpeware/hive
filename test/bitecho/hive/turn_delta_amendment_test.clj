@@ -49,9 +49,10 @@
           cid1 (get-in spec [:scenario/proposal :proposal/cid])
           p2 (str p1 "\n\n## Round 2 Amendment\nConcrete fix for F-1.")
           cid2 (env/sha256-str p2)
-          env0 (env/init-env spec)
-          st0 (coord/init-coordinator {:run-id "delta-test"
-                                       :env-state env0
+          env0 (env/init-env spec 20261207)
+          st0 (coord/init-coordinator {:spec spec
+                                       :seed 20261207
+                                       :run-id "delta-test"
                                        :values-text "values"
                                        :seat-prompts {:simon "s" :axiom "a" :nexus "n" :vector "v" :lumen "l"}
                                        :seat-endpoints {:simon {:pubkey "p1" :session-id "s1"}
@@ -63,9 +64,9 @@
           env-r2 (-> env0
                      (assoc :round 2 :stage :questions :proposal-text p2 :proposal-cid cid2 :turn-index 1))
           st-r2 (assoc st0
-                       :env-state env-r2
+                       :env env-r2
                        :seat-last-proposal-cid {:simon cid1 :axiom cid1 :nexus cid1 :vector cid1 :lumen cid1})
-          [st-after _effs] (coord/advance-to-next-turn st-r2)
+          [st-after _effs] (coord/transition st-r2 {:event/type :start})
           wire-env (get-in st-after [:inflight :wire-envelope])
           delta (:delta-prompt wire-env)
           actor (:seat wire-env)]
