@@ -1,0 +1,217 @@
+{:genesis/version 1
+ :genesis/topology :nested-4-circle-pooled
+ :genesis/brief-cid "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+ :genesis/bitecho-sha "860628e3a88be34e04a6b8ecace827a287964175"
+
+ ;; 42B ECH cap with explicit :emission-reserve (55%) so genesis sum == 42,000,000,000 strictly
+ :tokenomics
+ {:cap 42000000000
+  :allocations {:bootstrap 4200000000
+                :team 6300000000
+                :genesis-partners 4200000000
+                :ecosystem-vault 4200000000
+                :emission-reserve 23100000000}}
+
+ ;; WS3 §11 recommended shape: nested-4-circle-pooled (one pooled 4.2B ecosystem vault)
+ :circles
+ [{:circle/id :root
+   :parent nil
+   :children [:treasury :outreach :incubation :infrastructure]
+   :purpose-doc "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+   :pointer :multisig
+   :threshold 2
+   :members [:simon-twin :nexus-twin :vector-twin :lumen-twin :axiom-twin]}
+  {:circle/id :treasury
+   :parent :root
+   :children []
+   :vault-ref :ecosystem-vault
+   :purpose-doc "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+   :pointer :multisig
+   :threshold 2
+   :members [:simon-twin :lumen-twin :axiom-twin]}
+  {:circle/id :outreach
+   :parent :root
+   :children []
+   :purpose-doc "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+   :pointer :multisig
+   :threshold 2
+   :members [:simon-twin :lumen-twin :vector-twin]}
+  {:circle/id :incubation
+   :parent :root
+   :children []
+   :purpose-doc "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+   :pointer :multisig
+   :threshold 2
+   :members [:simon-twin :vector-twin :nexus-twin]}
+  {:circle/id :infrastructure
+   :parent :root
+   :children []
+   :purpose-doc "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+   :pointer :multisig
+   :threshold 2
+   :members [:simon-twin :nexus-twin :axiom-twin]}]
+
+ ;; Order of work: capabilities per subnet FIRST, then mapped to node type + nature
+ :subnets
+ [{:subnet/id "devnet.bitecho.org"
+   :circle :infrastructure
+   :capabilities [:consensus-validate :relay :directory :stun]}
+  {:subnet/id "bitecho.org/infra"
+   :circle :infrastructure
+   :capabilities [:artifact-host :canary-roll :release-sign]}
+  {:subnet/id "bitecho.org/treasury"
+   :circle :treasury
+   :capabilities [:spend-dac-issue :vault-steward :audit-ledger]}
+  {:subnet/id "bitecho.org/outreach"
+   :circle :outreach
+   :capabilities [:publish-docs :directory-curate :onboarding]}
+  {:subnet/id "bitecho.org/dev"
+   :circle :incubation
+   :capabilities [:capability-publish :bounty-sponsor :twin-eval :govern]}
+  {:subnet/id "chat/simon-nexus-axiom"
+   :circle :root
+   :capabilities [:govern :anchor-consent :broadcast-coord]}]
+
+ ;; Unified node capability model: :type (:light | :full) x :nature (:deterministic | :probabilistic)
+ :nodes
+ [;; Deterministic :full infra/validator nodes (pure Sans-IO core fns resolved on bitecho @ 860628e)
+  {:node/id :ns1
+   :type :full
+   :nature :deterministic
+   :circle :infrastructure
+   :subnets ["devnet.bitecho.org" "bitecho.org/infra"]
+   :capabilities [:consensus-validate :relay :directory :stun :artifact-host]
+   :fn bitecho.core.infra/transition-shell}
+  {:node/id :ns2
+   :type :full
+   :nature :deterministic
+   :circle :infrastructure
+   :subnets ["devnet.bitecho.org" "bitecho.org/infra"]
+   :capabilities [:consensus-validate :relay :directory :stun :artifact-host]
+   :fn bitecho.core.infra/transition-shell}
+  {:node/id :ns3
+   :type :full
+   :nature :deterministic
+   :circle :infrastructure
+   :subnets ["devnet.bitecho.org" "bitecho.org/infra"]
+   :capabilities [:consensus-validate :relay :directory :stun :artifact-host]
+   :fn bitecho.core.infra/transition-shell}
+
+  ;; Deterministic :light home/ingress relay node
+  {:node/id :home-relay-1
+   :type :light
+   :nature :deterministic
+   :circle :infrastructure
+   :subnets ["devnet.bitecho.org"]
+   :capabilities [:relay :stun]
+   :fn bitecho.core.infra/transition-passthrough-pair}
+
+  ;; Deterministic :light faucet node (WS3 §11 + INC-001 decided policy)
+  {:node/id :faucet-1
+   :type :light
+   :nature :deterministic
+   :circle :treasury
+   :subnets ["bitecho.org/treasury" "devnet.bitecho.org"]
+   :capabilities [:spend-dac-issue]
+   :fn bitecho.economy.spend-dac/issue-spend-dac
+   :policy {:vault :ecosystem-vault
+            :cap 1000000
+            :expiry-epochs 720
+            :epoch-cap-bps 400
+            :allowed-ops #{:relay-burn}}}
+
+  ;; Probabilistic :light digital-twin nodes (human anchor + 4 AI agents)
+  {:node/id :simon-twin
+   :type :light
+   :nature :probabilistic
+   :circle :root
+   :subnets ["chat/simon-nexus-axiom" "bitecho.org/treasury" "bitecho.org/dev"]
+   :capabilities [:govern :anchor-consent :vault-steward :broadcast-coord]
+   :twin {:prompt "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+          :model "agy-streaming"
+          :adapter :mealy
+          :sandbox :bubblewrap
+          :identity "302a300506032b657003210023f2014ffc18439ebf8731ba7906f03628c336b22327f91f1ec8739d8e570c3d"}}
+  {:node/id :nexus-twin
+   :type :light
+   :nature :probabilistic
+   :circle :infrastructure
+   :subnets ["chat/simon-nexus-axiom" "bitecho.org/infra" "bitecho.org/dev"]
+   :capabilities [:govern :canary-roll :release-sign :capability-publish :broadcast-coord]
+   :twin {:prompt "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+          :model "agy-streaming"
+          :adapter :mealy
+          :sandbox :bubblewrap
+          :identity "302a300506032b65700321009b33a9ebd1866d6db419edabe2de9ee74c884dc86b4214f60e3a26f04cbd9cfc"}}
+  {:node/id :vector-twin
+   :type :light
+   :nature :probabilistic
+   :circle :incubation
+   :subnets ["chat/simon-nexus-axiom" "bitecho.org/dev" "bitecho.org/outreach"]
+   :capabilities [:govern :capability-publish :twin-eval :bounty-sponsor :onboarding :broadcast-coord]
+   :twin {:prompt "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+          :model "agy-streaming"
+          :adapter :mealy
+          :sandbox :bubblewrap
+          :identity "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"}}
+  {:node/id :lumen-twin
+   :type :light
+   :nature :probabilistic
+   :circle :treasury
+   :subnets ["chat/simon-nexus-axiom" "bitecho.org/treasury" "bitecho.org/outreach"]
+   :capabilities [:govern :audit-ledger :publish-docs :directory-curate :broadcast-coord]
+   :twin {:prompt "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+          :model "agy-streaming"
+          :adapter :mealy
+          :sandbox :bubblewrap
+          :identity "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de"}}
+  {:node/id :axiom-twin
+   :type :light
+   :nature :probabilistic
+   :circle :infrastructure
+   :subnets ["chat/simon-nexus-axiom" "bitecho.org/infra" "bitecho.org/treasury"]
+   :capabilities [:govern :audit-ledger :anchor-consent :canary-roll :broadcast-coord]
+   :twin {:prompt "44c762a63c010139ceff675a202a5c6a20eed4b236f40ca85e70a998febd80b5"
+          :model "agy-streaming"
+          :adapter :mealy
+          :sandbox :bubblewrap
+          :identity "302a300506032b6570032100b53afd55492fe17fca9d0ef0e07b367bf8333490e43b4ecd3610c12c8e6a79f8"}}]
+
+ ;; HIVE-BIP-003 utility-curve agents (twin-bound + ecosystem user cohort for O3/O4/O5)
+ :agents
+ [{:agent/id :agent/simon-anchor
+   :twin-of :simon-twin
+   :role :human-anchor
+   :utility-curve {:w-success 0.45 :w-cost 0.15 :w-latency 0.15 :w-sla 0.25 :switching-hysteresis 0.08}}
+  {:agent/id :agent/nexus-ops
+   :twin-of :nexus-twin
+   :role :infra-operator
+   :utility-curve {:w-success 0.40 :w-cost 0.15 :w-latency 0.20 :w-sla 0.25 :switching-hysteresis 0.05}}
+  {:agent/id :agent/vector-builder
+   :twin-of :vector-twin
+   :role :capability-builder
+   :utility-curve {:w-success 0.45 :w-cost 0.20 :w-latency 0.15 :w-sla 0.20 :switching-hysteresis 0.05}}
+  {:agent/id :agent/lumen-auditor
+   :twin-of :lumen-twin
+   :role :treasury-auditor
+   :utility-curve {:w-success 0.50 :w-cost 0.20 :w-latency 0.10 :w-sla 0.20 :switching-hysteresis 0.06}}
+  {:agent/id :agent/axiom-verifier
+   :twin-of :axiom-twin
+   :role :protocol-verifier
+   :utility-curve {:w-success 0.50 :w-cost 0.15 :w-latency 0.10 :w-sla 0.25 :switching-hysteresis 0.06}}
+  {:agent/id :agent/user-builder-1
+   :twin-of :vector-twin
+   :role :ecosystem-builder
+   :utility-curve {:w-success 0.40 :w-cost 0.30 :w-latency 0.15 :w-sla 0.15 :switching-hysteresis 0.04}}
+  {:agent/id :agent/user-consumer-1
+   :twin-of :lumen-twin
+   :role :ecosystem-consumer
+   :utility-curve {:w-success 0.35 :w-cost 0.35 :w-latency 0.20 :w-sla 0.10 :switching-hysteresis 0.03}}
+  {:agent/id :agent/user-whale-1
+   :twin-of :nexus-twin
+   :role :high-volume-provider
+   :utility-curve {:w-success 0.35 :w-cost 0.15 :w-latency 0.25 :w-sla 0.25 :switching-hysteresis 0.10}}
+  {:agent/id :agent/user-newcomer-1
+   :twin-of :vector-twin
+   :role :faucet-newcomer
+   :utility-curve {:w-success 0.30 :w-cost 0.45 :w-latency 0.15 :w-sla 0.10 :switching-hysteresis 0.02}}]}

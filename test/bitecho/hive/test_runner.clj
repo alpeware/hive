@@ -11,6 +11,7 @@
             [bitecho.hive.genesis-test]
             [bitecho.hive.manifest-test]
             [bitecho.hive.mealy-bip002-hive-test]
+            [bitecho.hive.org-evolution-test]
             [bitecho.hive.passivation-test]
             [bitecho.hive.path-coverage-test]
             [bitecho.hive.relay-defense-sim-test]
@@ -41,6 +42,7 @@
    'bitecho.hive.fidelity-harness-test
    'bitecho.hive.manifest-test
    'bitecho.hive.mealy-bip002-hive-test
+   'bitecho.hive.org-evolution-test
    'bitecho.hive.passivation-test
    'bitecho.hive.path-coverage-test
    'bitecho.hive.arena-bounty-test
