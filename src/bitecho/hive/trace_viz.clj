@@ -529,7 +529,12 @@
    falls back cleanly to the iSTFTNet vocoder preview if weights are absent.
    Returns `{:wav-bytes :latency-ms :bucket :samples :duration-ms :peak :rms :mode}`."
   [text voice-id]
-  (let [clean (let [s (sanitize-speech-text text)] (if (str/blank? s) "Hello from Bitecho Hive" s))
+  (let [raw-clean (let [s (sanitize-speech-text text)] (if (str/blank? s) "Hello from Bitecho Hive" s))
+        clean (if (> (count raw-clean) 260)
+                (let [cut (subs raw-clean 0 260)
+                      last-sp (.lastIndexOf cut " ")]
+                  (str/trim (if (pos? last-sp) (subs cut 0 last-sp) cut)))
+                raw-clean)
         weights @kokoro-weights-cache
         voice-pack (when weights (load-cached-voice-pack! voice-id))]
     (if (and weights voice-pack)
@@ -812,6 +817,17 @@
               js (if res (slurp res) (slurp "resources/trace_viz/kokoro-webgpu-runner.js"))]
           (send-response! ex 200 "application/javascript; charset=utf-8" (.getBytes js "UTF-8")))
 
+        (= path "/kokoro-webgpu-dynamic-bundle.json")
+        (let [res (io/resource "trace_viz/kokoro-webgpu-dynamic-bundle.json")
+              js (if res (slurp res) (slurp "resources/trace_viz/kokoro-webgpu-dynamic-bundle.json"))]
+          (send-response! ex 200 "application/json; charset=utf-8" (.getBytes js "UTF-8")))
+
+        (= path "/kokoro-lexicon-us.json.gz")
+        (let [res (io/resource "trace_viz/kokoro-lexicon-us.json.gz")
+              bs (with-open [in (io/input-stream (or res (io/file "resources/trace_viz/kokoro-lexicon-us.json.gz")))]
+                   (.readAllBytes in))]
+          (send-response! ex 200 "application/gzip" bs))
+
         (= path "/api/petnames")
         (let [body (json/write-str {:petnames (default-petname-voices)})]
           (send-response! ex 200 "application/json; charset=utf-8" (.getBytes body "UTF-8")))
@@ -967,7 +983,13 @@
                  [:chat-js "chat.js" "application/javascript; charset=utf-8" chat-js-bytes]
                  [:trace-viz-html "trace-viz.html" "text/html; charset=utf-8" viz-bytes]
                  [:trace-viz-js "trace-viz.js" "application/javascript; charset=utf-8" viz-js-bytes]
-                 [:kokoro-webgpu-runner-js "kokoro-webgpu-runner.js" "application/javascript; charset=utf-8" runner-js-bytes]]
+                 [:kokoro-webgpu-runner-js "kokoro-webgpu-runner.js" "application/javascript; charset=utf-8" runner-js-bytes]
+                 [:kokoro-webgpu-dynamic-bundle "kokoro-webgpu-dynamic-bundle.json" "application/json; charset=utf-8"
+                  (.getBytes (read-trace-viz-resource "kokoro-webgpu-dynamic-bundle.json") StandardCharsets/UTF_8)]
+                 [:kokoro-lexicon-us "kokoro-lexicon-us.json.gz" "application/gzip"
+                  (let [res (io/resource "trace_viz/kokoro-lexicon-us.json.gz")]
+                    (with-open [in (io/input-stream (or res (io/file "resources/trace_viz/kokoro-lexicon-us.json.gz")))]
+                      (.readAllBytes in)))]]
           assets (reduce
                   (fn [acc [k fname media-type ^bytes bs]]
                     (let [f (io/file dir fname)]

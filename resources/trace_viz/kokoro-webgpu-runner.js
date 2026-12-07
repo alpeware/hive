@@ -1011,43 +1011,58 @@ function g2pFallback(word) {
   return out;
 }
 
-function phonemizeWord(rawWord) {
-  const w = rawWord.toLowerCase();
+let EXTERNAL_LEXICON = null;
+
+export function setExternalLexicon(lex) {
+  EXTERNAL_LEXICON = lex || null;
+}
+
+function lookupLexicon(w) {
+  if (EXTERNAL_LEXICON && Object.prototype.hasOwnProperty.call(EXTERNAL_LEXICON, w)) {
+    return EXTERNAL_LEXICON[w];
+  }
   if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, w)) {
     return KOKORO_LEXICON[w];
   }
+  return null;
+}
+
+function phonemizeWord(rawWord) {
+  const w = rawWord.toLowerCase();
+  const exact = lookupLexicon(w);
+  if (exact !== null) return exact;
   if (/^\d+$/.test(w)) {
-    return [...w].map((d) => KOKORO_LEXICON[d] || "").join(" ");
+    return [...w].map((d) => lookupLexicon(d) || "").join(" ");
+  }
+  if (w.length > 2 && w.endsWith("'s")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 2));
+    if (stem !== null) return stem + "z";
+  }
+  if (w.length > 4 && w.endsWith("ing")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 3));
+    if (stem !== null) return stem + "ɪŋ";
+  }
+  if (w.length > 3 && w.endsWith("ed")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 2));
+    if (stem !== null) return stem + "d";
+  }
+  if (w.length > 3 && w.endsWith("es")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 2));
+    if (stem !== null) return stem + "z";
+  }
+  if (w.length > 2 && w.endsWith("s")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 1));
+    if (stem !== null) return stem + "z";
+  }
+  if (w.length > 3 && w.endsWith("ly")) {
+    const stem = lookupLexicon(w.slice(0, w.length - 2));
+    if (stem !== null) return stem + "li";
   }
   if (w.length > 4 && w.endsWith("tion")) {
     return g2pFallback(w.slice(0, w.length - 4)) + "ʃən";
   }
   if (w.length > 4 && w.endsWith("sion")) {
     return g2pFallback(w.slice(0, w.length - 4)) + "ʒən";
-  }
-  if (w.length > 4 && w.endsWith("ing")) {
-    const stem = w.slice(0, w.length - 3);
-    if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, stem)) {
-      return KOKORO_LEXICON[stem] + "ɪŋ";
-    }
-  }
-  if (w.length > 3 && w.endsWith("ed")) {
-    const stem = w.slice(0, w.length - 2);
-    if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, stem)) {
-      return KOKORO_LEXICON[stem] + "d";
-    }
-  }
-  if (w.length > 2 && w.endsWith("s")) {
-    const stem = w.slice(0, w.length - 1);
-    if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, stem)) {
-      return KOKORO_LEXICON[stem] + "z";
-    }
-  }
-  if (w.length > 3 && w.endsWith("ly")) {
-    const stem = w.slice(0, w.length - 2);
-    if (Object.prototype.hasOwnProperty.call(KOKORO_LEXICON, stem)) {
-      return KOKORO_LEXICON[stem] + "li";
-    }
   }
   return g2pFallback(w);
 }
@@ -1127,6 +1142,16 @@ export class KokoroWebGpuRunner {
       description: info.description || ""
     };
     this.device = await adapter.requestDevice();
+    this.device.lost.then(() => {
+      this.device = null;
+      this.helperPipelines.clear();
+      this.uopPipelineCache.clear();
+      this.dynPipelineCache = new Map();
+      this.dynamicBundle = null;
+      this.weightGpuCache.clear();
+      this.biasPairGpuCache.clear();
+      this.hannNormGpuCache.clear();
+    });
 
     // Compile GPU-resident helper shaders once
     for (const [name, code] of Object.entries(WGSL_HELPERS)) {
@@ -1146,9 +1171,12 @@ export class KokoroWebGpuRunner {
       );
     }
 
-    // Pre-upload CustomSTFT inverse basis [22, 1, 20]
+    // Pre-upload CustomSTFT inverse basis [22, 1, 20] + 4-byte zero dummy buffer for no-bias convs
     const basis = customIstftBasis(20);
     this.istftBasisGpu = this.uploadF32(basis, "istft_basis");
+    this.zeroF32Buf = this.uploadF32(new Float32Array([0]), "zero_dummy");
+    this.dynPipelineCache = new Map();
+    this.dynamicBundle = null;
     return this;
   }
 
@@ -1159,6 +1187,27 @@ export class KokoroWebGpuRunner {
     const ab = await res.arrayBuffer();
     this.weights = parseSafetensors(ab);
     return this.weights;
+  }
+
+  async loadLexicon(lexUrl = `${this.baseUrl}/kokoro-lexicon-us.json.gz`) {
+    if (EXTERNAL_LEXICON) return EXTERNAL_LEXICON;
+    try {
+      const res = await fetch(lexUrl);
+      if (!res.ok) return null;
+      let data;
+      if (lexUrl.endsWith(".gz") && typeof DecompressionStream !== "undefined" && res.body) {
+        const ds = new DecompressionStream("gzip");
+        data = await new Response(res.body.pipeThrough(ds)).json();
+      } else {
+        data = await res.json();
+      }
+      if (data && typeof data === "object") {
+        EXTERNAL_LEXICON = data;
+      }
+    } catch (_err) {
+      // Graceful fallback to built-in KOKORO_LEXICON
+    }
+    return EXTERNAL_LEXICON;
   }
 
   async loadVoice(voiceId = "af_heart") {
@@ -1172,14 +1221,31 @@ export class KokoroWebGpuRunner {
     return entry;
   }
 
-  async loadBundle(tTok, fFrames) {
-    const key = `${tTok}_${fFrames}`;
-    if (this.bundleCache.has(key)) return this.bundleCache.get(key);
-    const res = await fetch(`${this.baseUrl}/api/kokoro-webgpu-full-bundle?t_tok=${tTok}&f_frames=${fFrames}`);
-    if (!res.ok) throw new Error(`Bundle fetch failed: HTTP ${res.status}`);
+  async loadDynamicBundle(bundleUrl = `${this.baseUrl}/kokoro-webgpu-dynamic-bundle.json`) {
+    if (this.dynamicBundle) return this.dynamicBundle;
+    const res = await fetch(bundleUrl);
+    if (!res.ok) throw new Error(`Dynamic WGSL bundle fetch failed: HTTP ${res.status}`);
     const bundle = await res.json();
-    // Compile all deduplicated clj-einsum :uop-webgpu WGSL shaders into cached pipelines
-    for (const [skey, src] of Object.entries(bundle.shaders)) {
+    // Compile the 4 uniform-parameterized dynamic WGSL shaders
+    for (const [dkey, src] of Object.entries(bundle["dynamic-shaders"] || {})) {
+      if (this.dynPipelineCache.has(dkey)) continue;
+      const mod = this.device.createShaderModule({ label: `dyn_${dkey}`, code: src });
+      const info = await mod.getCompilationInfo();
+      const errs = info.messages.filter((m) => m.type === "error");
+      if (errs.length > 0) {
+        throw new Error(`clj-einsum dynamic WGSL error in ${dkey}: ${errs.map((e) => `L${e.lineNum}:${e.message}`).join("; ")}`);
+      }
+      this.dynPipelineCache.set(
+        dkey,
+        this.device.createComputePipeline({
+          label: `pipe_dyn_${dkey}`,
+          layout: "auto",
+          compute: { module: mod, entryPoint: "main" }
+        })
+      );
+    }
+    // Compile UOp-generated fixed-shape shaders (lstm_cell_256)
+    for (const [skey, src] of Object.entries(bundle.shaders || {})) {
       if (this.uopPipelineCache.has(skey)) continue;
       const mod = this.device.createShaderModule({ label: `uop_${skey}`, code: src });
       const info = await mod.getCompilationInfo();
@@ -1196,8 +1262,12 @@ export class KokoroWebGpuRunner {
         })
       );
     }
-    this.bundleCache.set(key, bundle);
+    this.dynamicBundle = bundle;
     return bundle;
+  }
+
+  async loadBundle(_tTok, _fFrames) {
+    return this.loadDynamicBundle();
   }
 
   wCpu(name) {
@@ -1318,36 +1388,76 @@ export class KokoroWebGpuRunner {
     return outputs;
   }
 
-  // GPU helper wrappers
-  gpuLinear(enc, bundle, xBuf, rows, inDim, outDim, wKey, bKey, temps) {
-    const name = `linear_${rows}_${inDim}_${outDim}`;
-    return this.dispatchUop(enc, bundle, name, { X: xBuf, W: this.wGpu(wKey), B: this.wGpu(bKey) }, temps).Y;
+  // Generic dispatcher for clj-einsum Option B uniform-parameterized dynamic WGSL pipelines
+  dispatchDynamic(enc, name, storageBufs, uniformBytes, gx, gy, gz, temps) {
+    const pipe = this.dynPipelineCache.get(name);
+    if (!pipe) throw new Error(`Missing clj-einsum dynamic WGSL pipeline: ${name}`);
+    const uBuf = this.makeUniformU32F32(uniformBytes);
+    if (temps) temps.push(uBuf);
+    const entries = storageBufs.map((buf, idx) => ({
+      binding: idx,
+      resource: { buffer: buf }
+    }));
+    entries.push({ binding: storageBufs.length, resource: { buffer: uBuf } });
+    const bg = this.device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries });
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(gx, gy, gz);
+    pass.end();
   }
 
-  gpuConv1d(enc, bundle, xBuf, cIn, cOut, tIn, k, s, p, d, g, wKey, bKey, temps) {
-    const hasBias = !!bKey;
-    const name = `conv1d_${cIn}_${cOut}_${tIn}_k${k}_s${s}_p${p}_d${d}_g${g}_${hasBias ? "b" : "nb"}`;
-    const inputs = hasBias
-      ? { X: xBuf, W: this.wGpu(wKey), B: this.wGpu(bKey) }
-      : { X: xBuf, W: this.wGpu(wKey) };
-    return this.dispatchUop(enc, bundle, name, inputs, temps).Y;
+  // GPU helper wrappers (Option B: uniform-parameterized dynamic WGSL shaders)
+  gpuLinearBuf(enc, xBuf, rows, inDim, outDim, wBuf, bBuf, temps) {
+    const total = rows * outDim;
+    const out = this.allocGpu(total);
+    const u = new Uint32Array([rows, inDim, outDim, 0]);
+    const [gx, gy] = grid1d(total);
+    this.dispatchDynamic(enc, "linear_dyn", [out, xBuf, wBuf, bBuf], new Uint8Array(u.buffer), gx, gy, 1, temps);
+    return out;
   }
 
-  gpuConvT1d(enc, bundle, xBuf, cIn, cOut, tIn, k, s, p, op, g, wBufOrKey, bKey, temps) {
+  gpuLinear(enc, _bundle, xBuf, rows, inDim, outDim, wKey, bKey, temps) {
+    return this.gpuLinearBuf(enc, xBuf, rows, inDim, outDim, this.wGpu(wKey), this.wGpu(bKey), temps);
+  }
+
+  gpuConv1d(enc, _bundle, xBuf, cIn, cOut, tIn, k, s, p, d, g, wKey, bKey, temps) {
     const hasBias = !!bKey;
-    const name = `convt1d_${cIn}_${cOut}_${tIn}_k${k}_s${s}_p${p}_op${op}_g${g}_${hasBias ? "b" : "nb"}`;
+    const tOut = Math.floor((tIn + 2 * p - d * (k - 1) - 1) / s) + 1;
+    const total = cOut * tOut;
+    const out = this.allocGpu(total);
+    const u = new Uint32Array([cIn, cOut, tIn, tOut, k, s, p, d, g, hasBias ? 1 : 0, 0, 0]);
+    const [gx, gy] = grid1d(total);
+    const bBuf = hasBias ? this.wGpu(bKey) : this.zeroF32Buf;
+    this.dispatchDynamic(enc, "conv1d_dyn", [out, xBuf, this.wGpu(wKey), bBuf], new Uint8Array(u.buffer), gx, gy, 1, temps);
+    return out;
+  }
+
+  gpuConvT1d(enc, _bundle, xBuf, cIn, cOut, tIn, k, s, p, op, g, wBufOrKey, bKey, temps) {
+    const hasBias = !!bKey;
+    const tOut = (tIn - 1) * s - 2 * p + (k - 1) + op + 1;
+    const total = cOut * tOut;
+    const out = this.allocGpu(total);
     const wBuf = typeof wBufOrKey === "string" ? this.wGpu(wBufOrKey) : wBufOrKey;
-    const inputs = hasBias ? { X: xBuf, W: wBuf, B: this.wGpu(bKey) } : { X: xBuf, W: wBuf };
-    return this.dispatchUop(enc, bundle, name, inputs, temps).Y;
+    const bBuf = hasBias ? this.wGpu(bKey) : this.zeroF32Buf;
+    const u = new Uint32Array([cIn, cOut, tIn, tOut, k, s, p, g, hasBias ? 1 : 0, 0, 0, 0]);
+    const [gx, gy] = grid1d(total);
+    this.dispatchDynamic(enc, "convt1d_dyn", [out, xBuf, wBuf, bBuf], new Uint8Array(u.buffer), gx, gy, 1, temps);
+    return out;
   }
 
-  gpuAdain1d(enc, bundle, xBuf, c, t, sVec, fcWKey, fcBKey, temps) {
+  gpuAdain1d(enc, _bundle, xBuf, c, t, sVec, fcWKey, fcBKey, temps) {
     const h = runLinear1dCpu(sVec, 128, this.wCpu(fcWKey), 2 * c, this.wCpu(fcBKey));
     const gBuf = this.uploadF32(h.subarray(0, c), "adain_g");
     const bBuf = this.uploadF32(h.subarray(c, 2 * c), "adain_b");
     temps.push(gBuf, bBuf);
-    const name = `adain1d_${c}_${t}`;
-    return this.dispatchUop(enc, bundle, name, { X: xBuf, G: gBuf, B: bBuf }, temps).Y;
+    const out = this.allocGpu(c * t);
+    const u = new ArrayBuffer(16);
+    new Uint32Array(u, 0, 2).set([c, t]);
+    new Float32Array(u, 8, 1)[0] = 1e-5;
+    new Uint32Array(u, 12, 1)[0] = 0;
+    this.dispatchDynamic(enc, "adain1d_dyn", [out, xBuf, gBuf, bBuf], new Uint8Array(u), c, 1, 1, temps);
+    return out;
   }
 
   gpuLeakyRelu(enc, xBuf, n, slope, temps) {
@@ -1485,13 +1595,7 @@ export class KokoroWebGpuRunner {
       const wIh = this.wGpu(`${prefix}.weight_ih${sfx}`);
       const wHh = this.wGpu(`${prefix}.weight_hh${sfx}`);
       const bSum = this.biasPairGpu(`${prefix}.bias_ih${sfx}`, `${prefix}.bias_hh${sfx}`);
-      const preAll = this.dispatchUop(
-        enc,
-        bundle,
-        `linear_${seqLen}_${inDim}_${h4}`,
-        { X: xBuf, W: wIh, B: bSum },
-        temps
-      ).Y;
+      const preAll = this.gpuLinearBuf(enc, xBuf, seqLen, inDim, h4, wIh, bSum, temps);
       temps.push(preAll);
 
       const preStep = this.allocGpu(h4);
@@ -1546,21 +1650,33 @@ export class KokoroWebGpuRunner {
     return out;
   }
 
-  gpuAdainResBlock1(enc, bundle, prefix, xBuf, c, t, k, dilations, sVec, temps) {
+  async flushEncoder(enc, temps = null) {
+    this.device.queue.submit([enc.finish()]);
+    await this.device.queue.onSubmittedWorkDone();
+    if (temps && temps.length > 0) {
+      for (const b of temps) b.destroy();
+      temps.length = 0;
+    }
+  }
+
+  async gpuAdainResBlock1(bundle, prefix, xBuf, c, t, k, dilations, sVec) {
     let cur = xBuf;
     for (let j = 0; j < 3; j++) {
+      const enc = this.device.createCommandEncoder();
+      const stepTemps = [];
       const d = dilations[j];
       const pad1 = ((k * d) - d) >> 1;
       const pad2 = (k - 1) >> 1;
-      const xt1 = this.gpuAdain1d(enc, bundle, cur, c, t, sVec, `${prefix}.adain1.${j}.fc.weight`, `${prefix}.adain1.${j}.fc.bias`, temps);
-      const xt2 = this.gpuSnake1d(enc, xt1, c, t, `${prefix}.alpha1.${j}`, temps);
-      const xt3 = this.gpuConv1d(enc, bundle, xt2, c, c, t, k, 1, pad1, d, 1, `${prefix}.convs1.${j}.weight`, `${prefix}.convs1.${j}.bias`, temps);
-      const xt4 = this.gpuAdain1d(enc, bundle, xt3, c, t, sVec, `${prefix}.adain2.${j}.fc.weight`, `${prefix}.adain2.${j}.fc.bias`, temps);
-      const xt5 = this.gpuSnake1d(enc, xt4, c, t, `${prefix}.alpha2.${j}`, temps);
-      const xt6 = this.gpuConv1d(enc, bundle, xt5, c, c, t, k, 1, pad2, 1, 1, `${prefix}.convs2.${j}.weight`, `${prefix}.convs2.${j}.bias`, temps);
-      const next = this.gpuAdd(enc, cur, xt6, c * t, 1.0, temps);
-      temps.push(xt1, xt2, xt3, xt4, xt5, xt6);
-      if (j > 0) temps.push(cur);
+      const xt1 = this.gpuAdain1d(enc, bundle, cur, c, t, sVec, `${prefix}.adain1.${j}.fc.weight`, `${prefix}.adain1.${j}.fc.bias`, stepTemps);
+      const xt2 = this.gpuSnake1d(enc, xt1, c, t, `${prefix}.alpha1.${j}`, stepTemps);
+      const xt3 = this.gpuConv1d(enc, bundle, xt2, c, c, t, k, 1, pad1, d, 1, `${prefix}.convs1.${j}.weight`, `${prefix}.convs1.${j}.bias`, stepTemps);
+      const xt4 = this.gpuAdain1d(enc, bundle, xt3, c, t, sVec, `${prefix}.adain2.${j}.fc.weight`, `${prefix}.adain2.${j}.fc.bias`, stepTemps);
+      const xt5 = this.gpuSnake1d(enc, xt4, c, t, `${prefix}.alpha2.${j}`, stepTemps);
+      const xt6 = this.gpuConv1d(enc, bundle, xt5, c, c, t, k, 1, pad2, 1, 1, `${prefix}.convs2.${j}.weight`, `${prefix}.convs2.${j}.bias`, stepTemps);
+      const next = this.gpuAdd(enc, cur, xt6, c * t, 1.0, stepTemps);
+      stepTemps.push(xt1, xt2, xt3, xt4, xt5, xt6);
+      if (j > 0) stepTemps.push(cur);
+      await this.flushEncoder(enc, stepTemps);
       cur = next;
     }
     return cur;
@@ -1774,14 +1890,14 @@ export class KokoroWebGpuRunner {
     const har = runForwardStft(harSource);
     const glue2Ms = performance.now() - tGlue2;
 
-    // ---- Stage 4: Decoder + iSTFTNet Generator + CustomSTFT (100% GPU-resident!) ----
+    // ---- Stage 4: Decoder + iSTFTNet Generator + CustomSTFT (batched GPU submits to prevent Vulkan TDR) ----
     const tStage4 = performance.now();
     const temps4 = [];
-    const enc4 = this.device.createCommandEncoder();
+    let enc4 = this.device.createCommandEncoder();
 
     const asrGpu = this.uploadF32(asrCt, "asr");
     const harGpu = this.uploadF32(har, "har");
-    temps4.push(asrGpu, harGpu, f0PredGpu, nPredGpu);
+    temps4.push(asrGpu, f0PredGpu, nPredGpu);
 
     const f0C = this.gpuConv1d(enc4, bundle, f0PredGpu, 1, 1, f2, 3, 2, 1, 1, 1, "decoder.F0_conv.weight", "decoder.F0_conv.bias", temps4);
     const nC = this.gpuConv1d(enc4, bundle, nPredGpu, 1, 1, f2, 3, 2, 1, 1, 1, "decoder.N_conv.weight", "decoder.N_conv.bias", temps4);
@@ -1799,32 +1915,52 @@ export class KokoroWebGpuRunner {
     const decDecode = this.gpuAdainResBlk1d(enc4, bundle, "decoder.decode.3", d3In, 1090, 512, f, sDec, true, temps4);
     temps4.push(f0C, nC, xEncIn, asrRes, d0In, d0, d1In, d1, d2In, d2, d3In);
     if (!returnIntermediates) temps4.push(decEncode);
+    await this.flushEncoder(enc4, temps4);
 
     // Generator Upsample Stage 0: [512, 2F] -> [256, 20F]
+    enc4 = this.device.createCommandEncoder();
     const x0 = this.gpuLeakyRelu(enc4, decDecode, 512 * f2, 0.1, temps4);
     const xs0C = this.gpuConv1d(enc4, bundle, harGpu, 22, 256, l1, 12, 6, 3, 1, 1, "decoder.generator.noise_convs.0.weight", "decoder.generator.noise_convs.0.bias", temps4);
-    const xs0 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.noise_res.0", xs0C, 256, l0, 7, [1, 3, 5], sDec, temps4);
     const up0 = this.gpuConvT1d(enc4, bundle, x0, 512, 256, f2, 20, 10, 5, 0, 1, "decoder.generator.ups.0.weight", "decoder.generator.ups.0.bias", temps4);
-    const x0Sum = this.gpuAdd(enc4, up0, xs0, 256 * l0, 1.0, temps4);
-    const rb0 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.0", x0Sum, 256, l0, 3, [1, 3, 5], sDec, temps4);
-    const rb1 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.1", x0Sum, 256, l0, 7, [1, 3, 5], sDec, temps4);
-    const rb2 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.2", x0Sum, 256, l0, 11, [1, 3, 5], sDec, temps4);
-    const x0Out = this.gpuAvg3(enc4, rb0, rb1, rb2, 256 * l0, temps4);
-    temps4.push(x0, xs0C, xs0, up0, x0Sum, rb0, rb1, rb2);
+    temps4.push(x0);
     if (!returnIntermediates) temps4.push(decDecode);
+    await this.flushEncoder(enc4, temps4);
+
+    const xs0 = await this.gpuAdainResBlock1(bundle, "decoder.generator.noise_res.0", xs0C, 256, l0, 7, [1, 3, 5], sDec);
+    enc4 = this.device.createCommandEncoder();
+    const x0Sum = this.gpuAdd(enc4, up0, xs0, 256 * l0, 1.0, temps4);
+    temps4.push(xs0C, xs0, up0);
+    await this.flushEncoder(enc4, temps4);
+
+    const rb0 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.0", x0Sum, 256, l0, 3, [1, 3, 5], sDec);
+    const rb1 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.1", x0Sum, 256, l0, 7, [1, 3, 5], sDec);
+    const rb2 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.2", x0Sum, 256, l0, 11, [1, 3, 5], sDec);
+    enc4 = this.device.createCommandEncoder();
+    const x0Out = this.gpuAvg3(enc4, rb0, rb1, rb2, 256 * l0, temps4);
+    temps4.push(x0Sum, rb0, rb1, rb2);
+    await this.flushEncoder(enc4, temps4);
 
     // Generator Upsample Stage 1: [256, 20F] -> [128, 120F + 1]
+    enc4 = this.device.createCommandEncoder();
     const x1 = this.gpuLeakyRelu(enc4, x0Out, 256 * l0, 0.1, temps4);
     const xs1C = this.gpuConv1d(enc4, bundle, harGpu, 22, 128, l1, 1, 1, 0, 1, 1, "decoder.generator.noise_convs.1.weight", "decoder.generator.noise_convs.1.bias", temps4);
-    const xs1 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.noise_res.1", xs1C, 128, l1, 11, [1, 3, 5], sDec, temps4);
     const up1 = this.gpuConvT1d(enc4, bundle, x1, 256, 128, l0, 12, 6, 3, 0, 1, "decoder.generator.ups.1.weight", "decoder.generator.ups.1.bias", temps4);
     const up1Pad = this.gpuReflectionPadLeft1(enc4, up1, 128, l1 - 1, temps4);
+    temps4.push(harGpu, x0Out, x1, up1);
+    await this.flushEncoder(enc4, temps4);
+
+    const xs1 = await this.gpuAdainResBlock1(bundle, "decoder.generator.noise_res.1", xs1C, 128, l1, 11, [1, 3, 5], sDec);
+    enc4 = this.device.createCommandEncoder();
     const x1Sum = this.gpuAdd(enc4, up1Pad, xs1, 128 * l1, 1.0, temps4);
-    const rb3 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.3", x1Sum, 128, l1, 3, [1, 3, 5], sDec, temps4);
-    const rb4 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.4", x1Sum, 128, l1, 7, [1, 3, 5], sDec, temps4);
-    const rb5 = this.gpuAdainResBlock1(enc4, bundle, "decoder.generator.resblocks.5", x1Sum, 128, l1, 11, [1, 3, 5], sDec, temps4);
+    temps4.push(xs1C, xs1, up1Pad);
+    await this.flushEncoder(enc4, temps4);
+
+    const rb3 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.3", x1Sum, 128, l1, 3, [1, 3, 5], sDec);
+    const rb4 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.4", x1Sum, 128, l1, 7, [1, 3, 5], sDec);
+    const rb5 = await this.gpuAdainResBlock1(bundle, "decoder.generator.resblocks.5", x1Sum, 128, l1, 11, [1, 3, 5], sDec);
+    enc4 = this.device.createCommandEncoder();
     const x1Out = this.gpuAvg3(enc4, rb3, rb4, rb5, 128 * l1, temps4);
-    temps4.push(x0Out, x1, xs1C, xs1, up1, up1Pad, x1Sum, rb3, rb4, rb5);
+    temps4.push(x1Sum, rb3, rb4, rb5);
 
     // Post Conv + exp/sin + CustomSTFT Inverse + Hann overlap-add norm
     const xPostIn = this.gpuLeakyRelu(enc4, x1Out, 128 * l1, 0.01, temps4);
@@ -1843,7 +1979,7 @@ export class KokoroWebGpuRunner {
     this.dispatchHelper(enc4, "istft_hann_norm", [audioGpu, rawWaveGpu, hannNormGpu], new Uint32Array([outSamples, 0, 0, 0]), agx, agy, 1, temps4);
     temps4.push(x1Out, xPostIn, xPost, specGpu, rawWaveGpu);
 
-    this.device.queue.submit([enc4.finish()]);
+    await this.flushEncoder(enc4, temps4);
 
     const pcm = await this.readbackF32(audioGpu, outSamples);
     const intermediates = returnIntermediates
@@ -1883,10 +2019,78 @@ export class KokoroWebGpuRunner {
         glue2HnNsfStftMs: glue2Ms,
         stage4DecoderGenMs: performance.now() - tStage4
       },
-      shaderCount: Object.keys(bundle.shaders).length,
-      kernelTemplateCount: Object.keys(bundle.kernels).length,
+      shaderCount: Object.keys(bundle["dynamic-shaders"] || {}).length + Object.keys(bundle.shaders || {}).length,
+      kernelTemplateCount: Object.keys(bundle["dynamic-shaders"] || {}).length + Object.keys(bundle.kernels || {}).length,
       adapter: this.adapterInfo,
       intermediates
+    };
+  }
+
+  // 100% browser-side sentence chunking + pure-JS phonemizer + dynamic-uniform WebGPU synthesis
+  // Handles arbitrary-length turns (> 512 phonemes) with ZERO server phonemize/shader calls!
+  async synthesizeText(text, voiceId = "af_heart", opts = {}) {
+    await this.loadLexicon();
+    const clean = String(text || "").replace(/\s+/g, " ").trim() || "Hello from Bitecho Hive.";
+    const maxChars = opts.maxChunkChars || 120;
+    const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
+    const chunks = [];
+    let cur = "";
+    for (const s of sentences) {
+      if (s.length > maxChars) {
+        if (cur) { chunks.push(cur); cur = ""; }
+        const words = s.split(/\s+/);
+        let wbuf = "";
+        for (const w of words) {
+          if (wbuf && (wbuf.length + 1 + w.length) > maxChars) {
+            chunks.push(wbuf);
+            wbuf = w;
+          } else {
+            wbuf = wbuf ? `${wbuf} ${w}` : w;
+          }
+        }
+        if (wbuf) chunks.push(wbuf);
+      } else if (cur && (cur.length + 1 + s.length) > maxChars) {
+        chunks.push(cur);
+        cur = s;
+      } else {
+        cur = cur ? `${cur} ${s}` : s;
+      }
+    }
+    if (cur) chunks.push(cur);
+
+    const t0 = performance.now();
+    const parts = [];
+    let totalSamples = 0;
+    let lastOut = null;
+    const gapSamples = Math.floor(24000 * 0.12);
+    for (let i = 0; i < chunks.length; i++) {
+      const ph = textToInputIds(chunks[i]);
+      const ids = ph.inputIds.length > KOKORO_MAX_CONTEXT_LENGTH
+        ? [...ph.inputIds.slice(0, KOKORO_MAX_CONTEXT_LENGTH - 1), 0]
+        : ph.inputIds;
+      const out = await this.synthesize(ids, voiceId, opts);
+      parts.push(out.pcm);
+      totalSamples += out.pcm.length + (i + 1 < chunks.length ? gapSamples : 0);
+      lastOut = out;
+    }
+    const pcm = new Float32Array(totalSamples);
+    let offset = 0;
+    for (let i = 0; i < parts.length; i++) {
+      pcm.set(parts[i], offset);
+      offset += parts[i].length + (i + 1 < parts.length ? gapSamples : 0);
+    }
+    const latencyMs = performance.now() - t0;
+    const durationSec = pcm.length / 24000.0;
+    return {
+      pcm,
+      sampleRate: 24000,
+      durationSec,
+      latencyMs,
+      rtf: (latencyMs / 1000.0) / Math.max(1e-6, durationSec),
+      chunks: chunks.length,
+      shaderCount: lastOut ? lastOut.shaderCount : 7,
+      kernelTemplateCount: lastOut ? lastOut.kernelTemplateCount : 5,
+      adapter: this.adapterInfo
     };
   }
 }

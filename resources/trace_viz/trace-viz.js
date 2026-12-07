@@ -80,14 +80,7 @@ async function synthesizeTurnEinsumWebGPU(turn) {
   }
   const clean = turn.speech_text || turn.raw_output || "Hello from Bitecho Hive.";
   const voice = getVoiceForAgent(turn.agent_id);
-  const phRes = await fetch("/api/kokoro-phonemize", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text: clean })
-  });
-  if (!phRes.ok) throw new Error(`phonemize HTTP ${phRes.status}`);
-  const ph = await phRes.json();
-  const res = await einsumWebGpuRunner.synthesize(ph.input_ids, voice, { speed: 1.0 });
+  const res = await einsumWebGpuRunner.synthesizeText(clean, voice, { speed: 1.0 });
   unlockAudioCtxSync();
   const buf = audioCtx.createBuffer(1, res.pcm.length, res.sampleRate || 24000);
   buf.getChannelData(0).set(res.pcm);
@@ -95,7 +88,7 @@ async function synthesizeTurnEinsumWebGPU(turn) {
     "clj-einsum:uop-webgpu",
     turn.turn_seq,
     performance.now() - t0,
-    `${res.shaderCount} WGSL · ${res.durationSec.toFixed(2)}s · RTF ${res.rtf.toFixed(2)}`
+    `${res.shaderCount} dyn-WGSL · ${res.chunks} chunks · ${res.durationSec.toFixed(2)}s · RTF ${res.rtf.toFixed(2)}`
   );
   return buf;
 }

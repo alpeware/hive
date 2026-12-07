@@ -338,7 +338,11 @@
           (is (not (str/includes? chat-js "cdn.jsdelivr.net")))
           (is (not (str/includes? viz-js "cdn.jsdelivr.net")))
           (is (not (str/includes? chat-js "/api/kokoro-phonemize")))
-          (is (str/includes? chat-js "textToInputIds"))
+          (is (not (str/includes? viz-js "/api/kokoro-phonemize")))
+          (is (str/includes? chat-js "synthesizeText"))
+          (is (str/includes? viz-js "synthesizeText"))
+          (is (contains? (:assets res) :kokoro-webgpu-dynamic-bundle))
+          (is (contains? (:assets res) :kokoro-lexicon-us))
           (is (str/includes? chat-js "/app/vendor/kokoro-js.mjs"))
           (is (str/includes? chat-js "/app/vendor/transformers.mjs"))
           (is (str/includes? chat-js "/app/vendor/vad-web.mjs"))
@@ -354,6 +358,17 @@
           (is (str/includes? chat-js "wasmBinary"))
           (is (str/includes? chat-js "offer-received"))
           (is (str/includes? chat-js "session-updated")))
+
+        (testing "kokoro-webgpu-runner.js has zero undefined this.<method>() calls"
+          (let [runner-js (slurp (io/resource "trace_viz/kokoro-webgpu-runner.js"))
+                defined (into #{}
+                              (map second)
+                              (re-seq #"(?m)^\s+(?:async\s+)?([A-Za-z0-9_]+)\s*\(" runner-js))
+                called (into #{}
+                             (map second)
+                             (re-seq #"this\.([A-Za-z0-9_]+)\s*\(" runner-js))
+                missing (remove defined called)]
+            (is (empty? missing) (str "Undefined this.<method>() calls: " (pr-str missing)))))
 
         (testing "release-assets.edn records exact SHA-256 CID, byte size, media-type, and SHA-384 SRI"
           (is (= :bitecho/hive-web-app-assets-v1 (:schema assets-edn)))
