@@ -141,7 +141,13 @@
       (is (true? (get-in res [:checks :s6/broadcast-isolation])))
       (is (true? (get-in res [:checks :s6/lock1-unauthorized])) "Unauthorized third party MUST fail closed (403)")
       (is (false? (get-in res [:checks :s6/lock1-authority])) "Parent authority anchor publish MUST reproduce RED on ab3d7c9")
-      (is (false? (get-in res [:checks :s6/lock1-dac])) "Parent-issued anchor-DAC publish MUST reproduce RED on ab3d7c9"))))
+      (is (false? (get-in res [:checks :s6/lock1-dac])) "Parent-issued anchor-DAC publish MUST reproduce RED on ab3d7c9")
+      (is (= :unauthorized-pointer-path (get-in res [:evidence :stranger-acl-error]))
+          "M1: stranger rejection must come from ACL, not malformed pointer")
+      (is (= :unauthorized-pointer-path (get-in res [:evidence :authority-acl-error]))
+          "M1: authority RED must pin :unauthorized-pointer-path")
+      (is (= :unauthorized-pointer-path (get-in res [:evidence :dac-acl-error]))
+          "M1: anchor-DAC RED must pin :unauthorized-pointer-path"))))
 
 (deftest s9-artifact-put-burn-anomaly-red-test
   (testing "S9 (#8): commit-artifact-put-outcome deducts burn locally with 0 net-envelopes -> reproduces RED on ab3d7c9"

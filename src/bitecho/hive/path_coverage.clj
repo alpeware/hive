@@ -217,9 +217,11 @@
   [scenarios expected-red]
   (let [exp-set (set expected-red)
         non-exp (remove :exploratory? scenarios)
-        check-entries (for [s non-exp
-                            [k v] (or (:checks s) {})]
-                        {:scenario (:scenario s) :check k :observed (boolean v)})
+        check-entries (vec (for [s non-exp
+                                 [k v] (or (:checks s) {})]
+                             {:scenario (:scenario s) :check k :observed (boolean v)}))
+        dup-checks (set (keep (fn [[k cnt]] (when (> cnt 1) k))
+                              (frequencies (map :check check-entries))))
         by-check (into {} (map (juxt :check identity) check-entries))
         observed-red (set (keep (fn [{:keys [check observed]}]
                                   (when (false? observed) check))
@@ -232,6 +234,14 @@
         missing-expected (set (remove #(contains? by-check %) exp-set))
         diagnostics (vec
                      (concat
+                      (map (fn [k]
+                             {:effect :diagnose
+                              :reason :duplicate-check-key
+                              :scenario nil
+                              :path k
+                              :observed :duplicate
+                              :expected :unique})
+                           (sort dup-checks))
                       (map (fn [k]
                              {:effect :diagnose
                               :reason :unexpected-green

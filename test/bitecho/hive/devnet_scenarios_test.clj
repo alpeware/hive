@@ -34,7 +34,9 @@
       (is (true? (get-in r [:checks :s6/broadcast-isolation])) (pr-str r))
       (is (true? (get-in r [:checks :s6/lock1-unauthorized])) (pr-str r))
       (is (false? (get-in r [:checks :s6/lock1-authority])) (pr-str r))
-      (is (false? (get-in r [:checks :s6/lock1-dac])) (pr-str r)))))
+      (is (false? (get-in r [:checks :s6/lock1-dac])) (pr-str r))
+      (is (= :unauthorized-pointer-path (get-in r [:evidence :authority-acl-error])) (pr-str r))
+      (is (= :unauthorized-pointer-path (get-in r [:evidence :dac-acl-error])) (pr-str r)))))
 
 (deftest s7-p2p-connections-test
   (testing "S7: Direct P2P leg + zero-burn send + drop & re-establish"
