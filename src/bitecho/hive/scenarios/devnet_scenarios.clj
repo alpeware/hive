@@ -932,16 +932,31 @@
 ;; =============================================================================
 
 (defn run-s13-governance-bip-hydration
-  "S13 (#14): Publishes a BIP artifact to `bip/BIP-039`, verifies `bip-status`
-   hydrates local `[:governance :bips]` cleanly with exact CID, and verifies
-   `plan-pointer-readthrough` plans remote fetch on an unhydrated node."
+  "S13 (#14): Verifies `plan-pointer-readthrough` + `hydrate-fetched-pointer-and-blob`
+   `:bip` -> `bip-status` end-to-end on an unhydrated node, plus local `artifact-put` hydration."
   []
   (let [node (make-in-memory-node :gov-node {:seed "s13-gov"})
         bip-md "# BIP-039: Light Node State Architecture\n"
-        hex (fressian/bytes->hex (fressian/utf8->bytes bip-md))
+        bs (fressian/utf8->bytes bip-md)
+        hex (fressian/bytes->hex bs)
         plan (ln/plan-pointer-readthrough (:state node) "bip-status" {"cmd" "bip-status"
                                                                       "subnet_id" "bitecho.org/dev"
                                                                       "bip_id" "BIP-039"})
+        blob (data/make-blob bs "text/markdown")
+        ptr (data/sign-pointer
+             (:privkey node)
+             {:pointer/subnet "bitecho.org/dev"
+              :pointer/path "bip/BIP-039.md"
+              :pointer/seq 1
+              :pointer/target (:blob/cid blob)
+              :pointer/authority (:pubkey node)
+              :pointer/timestamp 1796600000000
+              :pointer/proof {:proof/type :self}})
+        hyd (ln/hydrate-fetched-pointer-and-blob (:state node) :bip "bitecho.org/dev" "bip/BIP-039.md" ptr bs)
+        [_ hyd-status] (exec-cmd (assoc node :state (:state hyd))
+                                 {"cmd" "bip-status"
+                                  "subnet_id" "bitecho.org/dev"
+                                  "bip_id" "BIP-039"})
         [n1 put-res] (exec-cmd node {"cmd" "artifact-put"
                                      "subnet_id" "bitecho.org/dev"
                                      "path" "bip/BIP-039"
@@ -953,6 +968,9 @@
                                      "bip_id" "BIP-039"})
         ok? (and (true? (:needed? plan))
                  (= :bip (:kind plan))
+                 (true? (:ok? hyd))
+                 (true? (get-in hyd-status [:response "ok"]))
+                 (= (:blob/cid blob) (get-in hyd-status [:response "cid"]))
                  (true? (get-in put-res [:response "ok"]))
                  (true? (get-in status-res [:response "ok"]))
                  (= "BIP-039" (get-in status-res [:response "bip_id"]))
@@ -963,6 +981,8 @@
      :ok? ok?
      :checks {:s13/bip-hydration ok?}
      :evidence {:readthrough-needed (:needed? plan)
+                :hydrate-ok (:ok? hyd)
+                :hydrate-status-ok (get-in hyd-status [:response "ok"])
                 :put-cid (get-in put-res [:response "cid"])
                 :status-ok (get-in status-res [:response "ok"])
                 :status-cid (get-in status-res [:response "cid"])}}))
