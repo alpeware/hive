@@ -505,11 +505,17 @@
                                      "parent_subnet" parent-sub})
         dh-acl (apply-anchor-against-infra-policy dh-anchor parent-sub infra-policy (:pubkey parent-auth) (:pubkey dac-holder) anchor-dac)
         dac-allowed? (true? (:ok? dh-acl))
-        ;; 4. Broadcast isolation (child -> parent-only subscriber)
+        ;; 4. Broadcast isolation (child -> parent-only subscriber) + 9b350b9 burn floor enforcement
+        [_ zero-burn-res] (exec-cmd pa1 {"cmd" "broadcast"
+                                         "subnet_id" child-sub
+                                         "text" "s20261204-child-zero-burn-rejected"
+                                         "burn" 0})
+        zero-burn-rejected? (and (false? (get-in zero-burn-res [:response "ok"]))
+                                 (= "burn-below-floor" (get-in zero-burn-res [:response "error"])))
         [_ bcast-res] (exec-cmd pa1 {"cmd" "broadcast"
                                      "subnet_id" child-sub
                                      "text" "s20261204-child-only-secret"
-                                     "burn" 0})
+                                     "burn" 100})
         [child-b1 _] (deliver-envelopes child-b (:net-envelopes bcast-res))
         [parent1 _] (deliver-envelopes parent-only (:net-envelopes bcast-res))
         [_ child-inbox] (exec-cmd child-b1 {"cmd" "inbox" "subnet_id" child-sub "peek" true})
@@ -519,7 +525,8 @@
         parent-msgs (or (get-in parent-inbox [:response "broadcasts"])
                         (get-in parent-inbox [:response "messages"]) [])
         dropped-count (long (or (get-in (:state parent1) [:diagnostics :subnet-mismatch-dropped]) 0))
-        isolation-ok? (and (= 1 (count child-msgs))
+        isolation-ok? (and zero-burn-rejected?
+                           (= 1 (count child-msgs))
                            (zero? (count parent-msgs))
                            (pos? dropped-count))
         checks {:s6/lock1-unauthorized unauth-rejected?
@@ -763,10 +770,16 @@
         delta (make-in-memory-node :delta {:seed "s10-delta"
                                            :subnet-id "global"
                                            :subscribed-subnets #{"global"}})
+        [_ zero-burn-res] (exec-cmd alpha {"cmd" "broadcast"
+                                           "subnet_id" "bitecho.org/lab-01"
+                                           "text" "s20261204-bcast-zero-burn-rejected"
+                                           "burn" 0})
+        zero-burn-rejected? (and (false? (get-in zero-burn-res [:response "ok"]))
+                                 (= "burn-below-floor" (get-in zero-burn-res [:response "error"])))
         [_ bcast-res] (exec-cmd alpha {"cmd" "broadcast"
                                        "subnet_id" "bitecho.org/lab-01"
                                        "text" "s20261204-bcast-01"
-                                       "burn" 0})
+                                       "burn" 100})
         envs (:net-envelopes bcast-res)
         [beta1 _] (deliver-envelopes beta envs)
         [gamma1 _] (deliver-envelopes gamma envs)
@@ -779,7 +792,8 @@
         g-texts (mapv extract-text (get-in g-in [:response "broadcasts"]))
         d-texts (mapv extract-text (get-in d-in [:response "broadcasts"]))
         d-dropped (long (or (get-in (:state delta1) [:diagnostics :subnet-mismatch-dropped]) 0))
-        ok? (and (true? (get-in bcast-res [:response "ok"]))
+        ok? (and zero-burn-rejected?
+                 (true? (get-in bcast-res [:response "ok"]))
                  (= ["s20261204-bcast-01"] b-texts)
                  (= ["s20261204-bcast-01"] g-texts)
                  (empty? d-texts)
