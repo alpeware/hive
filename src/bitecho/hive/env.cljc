@@ -50,7 +50,7 @@
   ["claude-opus-5-5-high"
    "claude-sonnet-5-5-high"
    "gemini-4-neon-high"
-   "gemini-4-carbon-high"
+   "gemini-4-carbon-medium"
    "gemini-4-hydrogen-high"])
 
 (defn sha256-str
@@ -103,7 +103,7 @@
     :twin-of :vector
     :role :soak-runtime-edge
     :harness :agy
-    :model-selector "gemini-4-carbon-high"
+    :model-selector "gemini-4-carbon-medium"
     :selection-status :confirmed
     :prompt-path "dist/hive/twin-prompt-vector.md"
     :prompt-cid "518e17edfd4ded6f8ee6cc6fa18375749f4bd3af84331fc73fc817a9add4d237"
@@ -143,7 +143,7 @@
     :scenario/limits {:max-review-rounds 3
                       :max-impl-rounds 3
                       :max-tool-calls-per-turn 8
-                      :turn-timeout-ms 120000}
+                      :turn-timeout-ms 300000}
     :scenario/chaos-suite {:scenarios [:proof-streamlet-quorum
                                        :chaos-byte-drop-5pct
                                        :chaos-partition-heal]

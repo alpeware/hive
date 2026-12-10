@@ -227,3 +227,13 @@
       (is (= 2 (:trace/version trace-v2)))
       (is (pos? (:team-reward rewards)))
       (is (pos? (count (remove str/blank? (str/split-lines jsonl))))))))
+
+(deftest test-carbon-seat-effort-and-turn-timeout-headroom
+  (testing "Carbon seat defaults to medium effort and twin turn timeout gives >= 300s headroom"
+    (let [seats (env/canonical-five-seats)
+          vector-seat (first (filter #(= :vector (:seat-id %)) seats))
+          spec (env/run-1-scenario-spec 20261120)]
+      (is (= "gemini-4-carbon-medium" (:model-selector vector-seat)))
+      (is (some #{"gemini-4-carbon-medium"} env/default-model-pool))
+      (is (not (some #{"gemini-4-carbon-high"} env/default-model-pool)))
+      (is (>= (get-in spec [:scenario/limits :turn-timeout-ms]) 300000)))))

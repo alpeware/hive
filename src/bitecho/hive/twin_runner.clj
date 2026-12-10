@@ -178,7 +178,7 @@
    MEALY-BIP-002 Rule 5: Never fabricates consent on timeout/error/denied-actions;
    returns a structured `:error true` map with a counted `:diagnose` effect."
   [{:keys [seat-id model-selector timeout-ms exp-ctx node-ctx dir use-bwrap?]
-    :or {timeout-ms 120000}}]
+    :or {timeout-ms 300000}}]
   (let [effective-bwrap? (boolean (and (if (some? use-bwrap?) use-bwrap? true)
                                        exp-ctx
                                        node-ctx
@@ -243,7 +243,7 @@
   [{:keys [seat-id model-selector working-dir timeout-ms exp-ctx node-ctx use-bwrap?
            send-fn stop-fn]
     :or {working-dir "."
-         timeout-ms 120000}
+         timeout-ms 300000}
     :as opts}]
   (when-not seat-id
     (throw (ex-info "make-streaming-agy-seat-port requires non-nil :seat-id"
@@ -559,7 +559,7 @@
          subnet-id "hive/twins"
          min-balance bindings/DEFAULT-MIN-BALANCE
          blind-round1? false
-         poll-timeout-ms 90000
+         poll-timeout-ms 300000
          max-poll-cycles 120}}]
   (when-not (and state-dir (seq seat-endpoints))
     (throw (ex-info "run-live-devnet-twins! requires :state-dir and non-empty :seat-endpoints"
@@ -799,7 +799,7 @@
          run-id "live-run-2"
          proposal-id "PROP-RUN-2-MEMENTO-CIRCLES"
          proposal-text env/RUN-2-PROPOSAL-TEXT
-         vector-model "gemini-4-carbon-high"
+         vector-model "gemini-4-carbon-medium"
          base-repo-hash RUN-3-BASE-REPO-HASH
          patch-doc-path "docs/twin-circle-advisory-policy.md"
          transport :in-memory
@@ -881,7 +881,7 @@
             :run-id "live-run-3"
             :proposal-id "PROP-RUN-3-WHOLE-STACK-TOP-LOOP"
             :proposal-text top/RUN-3-PROPOSAL-TEXT
-            :vector-model "gemini-4-carbon-high"
+            :vector-model "gemini-4-carbon-medium"
             :base-repo-hash RUN-3-BASE-REPO-HASH
             :patch-doc-path "docs/run3-top-loop-advisory.md"}
            opts))))
