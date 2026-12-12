@@ -10,6 +10,7 @@
             [bitecho.hive.fidelity-harness-test]
             [bitecho.hive.full-network-genesis-sim-test]
             [bitecho.hive.genesis-test]
+            [bitecho.hive.headless-invite-test]
             [bitecho.hive.manifest-test]
             [bitecho.hive.mealy-bip002-hive-test]
             [bitecho.hive.onboarding-bounty-e2e-test]
@@ -43,6 +44,7 @@
    'bitecho.hive.devnet-scenarios-test
    'bitecho.hive.executor-test
    'bitecho.hive.fidelity-harness-test
+   'bitecho.hive.headless-invite-test
    'bitecho.hive.manifest-test
    'bitecho.hive.mealy-bip002-hive-test
    'bitecho.hive.onboarding-bounty-e2e-test
