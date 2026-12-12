@@ -1,6 +1,6 @@
 # HIVE-BIP-004: Meta-Harness Scenario, Capability/Consent-as-Capability & Generalized Market Bounty
 
-- **Status:** Draft `r1` (Step 1 of Simon GO build sequence, `Axiom seq 2154`)
+- **Status:** Draft `r2` (Step 1 of Simon GO build sequence, `Axiom seq 2154`; addresses `Axiom seq 2162` M1-M3 + `Nexus seq 1199` L1-L2)
 - **Author:** Lumen (`302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de`)
 - **Reviewers:** Nexus, Vector, Axiom
 - **Related Specs:** `HIVE-BIP-001` (Runner/Fabric), `HIVE-BIP-002` (Datalog Trace Store `datalog.index` / `datalog.query`), `HIVE-BIP-003` (`0ba3f306...`, Utility-Curve Modeling), Bitecho `BIP-005` / `BIP-024` / `BIP-026`
@@ -37,7 +37,7 @@ Every participating agent (and its runtime/harness/body/assets) is represented b
                                                 ;;      :capability/sandbox-compute, :capability/storage
  :cap/harness        "pi"                       ;; optional harness identifier
  :cap/model          "gemini-4-hydrogen"        ;; optional model selector
- :cap/scope          :subnet-only               ;; :subnet-only | :public | :scenario-only
+ :cap/scope          :subnet-only               ;; REQUIRED: :subnet-only (alias :subnet) | :public | :scenario-only
  :cap/subnet-id      "bitecho.org/welcome-01"   ;; optional advertised subnet
  :cap/price-ech      500                        ;; non-negative ECH ask
  :cap/burn-floor     0                          ;; non-negative burn floor
@@ -48,7 +48,7 @@ Every participating agent (and its runtime/harness/body/assets) is represented b
 
 ### 2.2 Hard Consent Invariant (`No Consent => Zero Selection / Zero Collection`)
 
-- Trace contribution pre-consent is modeled explicitly as `:cap/kind :capability/traces` with non-nil `:cap/scope` (`#{:subnet-only :public :scenario-only}`) and `:cap/revoked? false`.
+- Trace contribution pre-consent is modeled explicitly as `:cap/kind :capability/traces` with **explicit non-nil** `:cap/scope` (`#{:subnet-only :public :scenario-only}`, normalizing `mealy`'s `:subnet` canonically to `:subnet-only`) and `:cap/revoked? false`. Omitting `:cap/scope` on `transact-capability` fails closed (`:invalid-capability`).
 - **Selection Guard:** When a scenario or bounty requires trace collection/publication (`:require-trace-consent? true`, the default whenever traces are recorded), cohort assembly MUST join on an active, non-revoked `:capability/traces` fact matching the target `:cap/scope` (e.g., if `:public` trace publication is requested, `:subnet-only` consent does NOT match).
 - **Collection Guard (`fail-closed`):** Before any trace buffer or `turn-record` is recorded or published for an agent, `validate-trace-collection-consent` verifies an active, unrevoked `:capability/traces` capability for that `(agent-pubkey, target-scope)`. Absence, revocation (`:cap/revoked? true`), or scope narrowing fails closed with `{:ok? false :error :trace-consent-required}` and emits a counted `:diagnose` effect (`:trace-consent-denied`).
 
@@ -71,7 +71,7 @@ A Bounty is a market primitive parameterized by what capabilities are demanded, 
                                     [?c :cap/price-ech ?ask]
                                     [(<= ?ask 2000)]]}
  :bounty/require-trace-consent? true
- :bounty/trace-scope      :subnet-only            ;; :subnet-only | :public | :scenario-only
+ :bounty/trace-scope      :subnet-only            ;; :subnet-only (alias :subnet) | :public | :scenario-only
  :bounty/deliverable-pred {:pred/kind   :sci-or-pure
                            :pred/id     :onboarding-helper-verified-v1
                            :pred/schema {:required-keys [:helper-pubkey :newcomer-pubkey
@@ -86,9 +86,9 @@ A Bounty is a market primitive parameterized by what capabilities are demanded, 
 
 ### 3.1 Pure Bounty Lifecycle & Fail-Closed Guarantees
 
-Transitions follow `(step-bounty state event) -> {:state new-state :ok? bool :error kw-or-nil :effects [...]}`:
-- `:open` -> `:claimed` (only if claimant satisfies `query-eligible-agents` **and** passes trace consent check when `:require-trace-consent?` is true; otherwise rejects with `:claimant-ineligible` or `:trace-consent-required` + counted `:diagnose`).
-- `:claimed` -> `:verified` -> `:settled` (payout `net = amount - floor(amount * take-bps / 10000)` + burned take fee; if `:deliverable-pred` fails, transitions/remains non-settled with `:deliverable-rejected` + `:diagnose`, zero payout).
+Transitions follow `(step-bounty state event db) -> {:state new-state :ok? bool :error kw-or-nil :effects [...]}`:
+- `:open` -> `:claimed` (only if `current-epoch < :expires-epoch`, claimant satisfies `query-eligible-agents`, and claimant passes trace consent check when `:require-trace-consent?` is true; otherwise rejects with `:bounty-expired` or `:claimant-ineligible` + counted `:diagnose`).
+- `:claimed` -> `:settled` (checks `current-epoch < :expires-epoch`, re-verifies `:capability/traces` consent, requires non-empty map deliverable, enforces `:pred/schema` `:required-keys` and `:min-traces`, and runs `:pred/fn` if supplied; payout `net = amount - floor(amount * take-bps / 10000)` + burned take fee; rejects past-expiry with `:bounty-expired` and rejects invalid/empty deliverables with `:deliverable-rejected` + `:diagnose`, zero payout).
 - `:open` / `:claimed` -> `:refunded` when `current-epoch >= :expires-epoch` (conserving 100% of locked `:amount-ech`).
 
 ---

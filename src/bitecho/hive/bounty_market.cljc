@@ -40,16 +40,26 @@
   (when (string? s)
     (str/lower-case (str/trim s))))
 
+(defn normalize-trace-scope
+  "Normalizes trace/capability scopes so `mealy`'s `:subnet` maps canonically
+   to `:subnet-only` (`HIVE-BIP-004`). Returns `nil` when absent."
+  [scope]
+  (case scope
+    :subnet :subnet-only
+    scope))
+
 (defn scope-allows?
   "Returns true iff `offered-scope` satisfies `required-scope`.
+   Normalizes `:subnet` -> `:subnet-only`.
    `:public` satisfies all scopes; `:subnet-only` satisfies `:subnet-only` & `:scenario-only`;
    `:scenario-only` satisfies only `:scenario-only`."
   [offered-scope required-scope]
-  (let [req (or required-scope :subnet-only)]
+  (let [off (normalize-trace-scope offered-scope)
+        req (normalize-trace-scope (or required-scope :subnet-only))]
     (cond
-      (= offered-scope :public) (contains? valid-trace-scopes req)
-      (= offered-scope :subnet-only) (contains? #{:subnet-only :scenario-only} req)
-      (= offered-scope :scenario-only) (= req :scenario-only)
+      (= off :public) (contains? valid-trace-scopes req)
+      (= off :subnet-only) (contains? #{:subnet-only :scenario-only} req)
+      (= off :scenario-only) (= req :scenario-only)
       :else false)))
 
 ;; =============================================================================
@@ -63,6 +73,7 @@
 
 (defn transact-capability
   "Projects an agent capability fact into `db` using `datalog.index/transact-map`.
+   Requires explicit non-nil `:cap/scope` (fail-closed per HIVE-BIP-004 §2.2).
    Returns `{:ok? true :db db' :entity-id e :rejected []}` or fail-closed error."
   [db cap-map]
   (let [cap-id (:cap/id cap-map)
@@ -70,7 +81,7 @@
         agent-id (:agent/id cap-map)
         pub (normalize-hex (:agent/pubkey cap-map))
         kind (:cap/kind cap-map)
-        scope (or (:cap/scope cap-map) :subnet-only)
+        scope (normalize-trace-scope (:cap/scope cap-map))
         price (or (:cap/price-ech cap-map) 0)
         burn (or (:cap/burn-floor cap-map) 0)
         epoch (or (:cap/epoch cap-map) 0)]
@@ -150,10 +161,18 @@
    (validate-trace-collection-consent db agent-pubkey required-scope nil))
   ([db agent-pubkey required-scope opts]
    (let [pub (normalize-hex agent-pubkey)
-         req-scope (or required-scope :subnet-only)]
-     (if-not (valid-spki-pubkey? pub)
+         raw-scope (:required-scope {:required-scope required-scope})
+         req-scope (normalize-trace-scope (if (nil? raw-scope) :subnet-only raw-scope))]
+     (cond
+       (not (valid-spki-pubkey? pub))
        {:ok? false :error :invalid-pubkey
         :diagnose {:effect :diagnose :reason :trace-consent-denied :error :invalid-pubkey}}
+
+       (not (contains? valid-trace-scopes req-scope))
+       {:ok? false :error :invalid-trace-scope
+        :diagnose {:effect :diagnose :reason :trace-consent-denied :error :invalid-trace-scope :required-scope raw-scope}}
+
+       :else
        (let [now-ms (long (or (:now-ms opts) 1000))
              q-res (q/q db {:find '[?cid ?scope]
                             :in '[$ ?pk]
@@ -189,52 +208,60 @@
   ([db demand-query]
    (query-eligible-agents db demand-query nil))
   ([db demand-query opts]
-   (if-not (and (map? demand-query)
-                (vector? (:find demand-query))
-                (vector? (:where demand-query))
-                (seq (:where demand-query)))
-     {:ok? false :error :invalid-demand-query
-      :diagnose {:effect :diagnose :reason :invalid-demand-query}}
-     (let [require-traces? (if (contains? opts :require-trace-consent?)
-                             (boolean (:require-trace-consent? opts))
-                             true)
-           trace-scope (or (:trace-scope opts) :subnet-only)
-           now-ms (long (or (:now-ms opts) 1000))
-           q-res (q/q db demand-query (cond-> {:now-ms-fn (constantly now-ms)}
-                                        (seq (:inputs opts)) (assoc :inputs (:inputs opts))))]
-       (if-not (:ok? q-res)
-         {:ok? false
-          :error (or (:error q-res) :demand-query-failed)
-          :diagnose {:effect :diagnose :reason :demand-query-failed :detail q-res}}
-         (let [raw-rows (vec (:results q-res))
-               candidates (keep (fn [row]
-                                  (when (and (vector? row) (>= (count row) 2))
-                                    (let [[aid pub ask] row
-                                          norm-pub (normalize-hex pub)]
-                                      (when (and (valid-spki-pubkey? norm-pub)
-                                                 (or (nil? ask) (integer? ask)))
-                                        (cond-> {:agent/id (str aid)
-                                                 :agent/pubkey norm-pub}
-                                          (integer? ask) (assoc :cap/price-ech (long ask)))))))
-                                raw-rows)
-               {:keys [eligible denied]}
-               (reduce (fn [acc cand]
-                         (if-not require-traces?
-                           (update acc :eligible conj cand)
-                           (let [c-res (validate-trace-collection-consent
-                                        db (:agent/pubkey cand) trace-scope {:now-ms now-ms})]
-                             (if (:ok? c-res)
-                               (update acc :eligible conj
-                                       (assoc cand :consent-cap-cid (:consent-cap-cid c-res)))
-                               (update acc :denied conj
-                                       {:agent/pubkey (:agent/pubkey cand)
-                                        :diagnose (:diagnose c-res)})))))
-                       {:eligible [] :denied []}
-                       candidates)]
-           {:ok? true
-            :eligible eligible
-            :denied-diagnostics denied
-            :basis (:basis q-res)}))))))
+   (let [require-traces? (if (contains? opts :require-trace-consent?)
+                           (boolean (:require-trace-consent? opts))
+                           true)
+         raw-scope (:trace-scope opts)
+         trace-scope (normalize-trace-scope (if (nil? raw-scope) :subnet-only raw-scope))]
+     (cond
+       (not (and (map? demand-query)
+                 (vector? (:find demand-query))
+                 (vector? (:where demand-query))
+                 (seq (:where demand-query))))
+       {:ok? false :error :invalid-demand-query
+        :diagnose {:effect :diagnose :reason :invalid-demand-query}}
+
+       (and require-traces? (not (contains? valid-trace-scopes trace-scope)))
+       {:ok? false :error :invalid-trace-scope
+        :diagnose {:effect :diagnose :reason :invalid-trace-scope :trace-scope raw-scope}}
+
+       :else
+       (let [now-ms (long (or (:now-ms opts) 1000))
+             q-res (q/q db demand-query (cond-> {:now-ms-fn (constantly now-ms)}
+                                          (seq (:inputs opts)) (assoc :inputs (:inputs opts))))]
+         (if-not (:ok? q-res)
+           {:ok? false
+            :error (or (:error q-res) :demand-query-failed)
+            :diagnose {:effect :diagnose :reason :demand-query-failed :detail q-res}}
+           (let [raw-rows (vec (:results q-res))
+                 candidates (keep (fn [row]
+                                    (when (and (vector? row) (>= (count row) 2))
+                                      (let [[aid pub ask] row
+                                            norm-pub (normalize-hex pub)]
+                                        (when (and (valid-spki-pubkey? norm-pub)
+                                                   (or (nil? ask) (integer? ask)))
+                                          (cond-> {:agent/id (str aid)
+                                                   :agent/pubkey norm-pub}
+                                            (integer? ask) (assoc :cap/price-ech (long ask)))))))
+                                  raw-rows)
+                 {:keys [eligible denied]}
+                 (reduce (fn [acc cand]
+                           (if-not require-traces?
+                             (update acc :eligible conj cand)
+                             (let [c-res (validate-trace-collection-consent
+                                          db (:agent/pubkey cand) trace-scope {:now-ms now-ms})]
+                               (if (:ok? c-res)
+                                 (update acc :eligible conj
+                                         (assoc cand :consent-cap-cid (:consent-cap-cid c-res)))
+                                 (update acc :denied conj
+                                         {:agent/pubkey (:agent/pubkey cand)
+                                          :diagnose (:diagnose c-res)})))))
+                         {:eligible [] :denied []}
+                         candidates)]
+             {:ok? true
+              :eligible eligible
+              :denied-diagnostics denied
+              :basis (:basis q-res)})))))))
 
 ;; =============================================================================
 ;; 3. Consent-Gated Trace Schema v3 & Scenario EDN Validator
@@ -245,7 +272,7 @@
    holds an active `:capability/traces` consent for `trace-scope`. Fails closed."
   [db {:keys [scenario-id actor-id actor-pubkey trace-scope harness model
               prompt thinking-tokens tool-calls deliverable-cid timestamp-ms]}]
-  (let [consent (validate-trace-collection-consent db actor-pubkey (or trace-scope :subnet-only)
+  (let [consent (validate-trace-collection-consent db actor-pubkey (normalize-trace-scope (or trace-scope :subnet-only))
                                                    {:now-ms timestamp-ms})]
     (if-not (:ok? consent)
       consent
@@ -273,7 +300,9 @@
   "Validates an interchangeable HIVE-BIP-004 Scenario EDN config (`:in-memory` | `:live`)."
   [cfg]
   (let [tr (:scenario/transport cfg)
-        dq (:scenario/demand-query cfg)]
+        dq (:scenario/demand-query cfg)
+        raw-scope (:scenario/trace-scope cfg)
+        norm-scope (normalize-trace-scope (if (nil? raw-scope) :subnet-only raw-scope))]
     (cond
       (not (map? cfg))
       {:ok? false :error :invalid-scenario-config
@@ -281,6 +310,7 @@
 
       (or (not (string? (:scenario/id cfg))) (str/blank? (:scenario/id cfg))
           (not (contains? valid-scenario-transports tr))
+          (not (contains? valid-trace-scopes norm-scope))
           (not (string? (:scenario/initial-prompt cfg))) (str/blank? (:scenario/initial-prompt cfg))
           (not (string? (:scenario/model cfg))) (str/blank? (:scenario/model cfg))
           (not (string? (:scenario/harness cfg))) (str/blank? (:scenario/harness cfg))
@@ -292,11 +322,10 @@
 
       :else
       {:ok? true
-       :config (cond-> cfg
-                 (not (contains? cfg :scenario/require-trace-consent?))
-                 (assoc :scenario/require-trace-consent? true)
-                 (not (contains? cfg :scenario/trace-scope))
-                 (assoc :scenario/trace-scope :subnet-only))})))
+       :config (-> cfg
+                   (cond-> (not (contains? cfg :scenario/require-trace-consent?))
+                     (assoc :scenario/require-trace-consent? true))
+                   (assoc :scenario/trace-scope norm-scope))})))
 
 ;; =============================================================================
 ;; 4. Generalized Market Bounty & Escrow Settlement
@@ -314,6 +343,18 @@
      :payout-ech payout
      :take-burned-ech take-fee}))
 
+(defn- valid-deliverable-pred-spec?
+  [dp]
+  (let [sch (:pred/schema dp)
+        req-keys (:required-keys sch)
+        min-tr (:min-traces sch)]
+    (and (map? dp)
+         (keyword? (:pred/id dp))
+         (or (nil? sch)
+             (and (map? sch)
+                  (or (nil? req-keys) (and (coll? req-keys) (every? keyword? req-keys)))
+                  (or (nil? min-tr) (and (integer? min-tr) (>= (long min-tr) 0))))))))
+
 (defn validate-bounty
   "Validates a HIVE-BIP-004 generalized Bounty specification."
   [bounty]
@@ -321,7 +362,9 @@
         req (normalize-hex (:bounty/requester bounty))
         dq (:bounty/demand-query bounty)
         dp (:bounty/deliverable-pred bounty)
-        esc (:bounty/escrow bounty)]
+        esc (:bounty/escrow bounty)
+        raw-scope (:bounty/trace-scope bounty)
+        norm-scope (normalize-trace-scope (if (nil? raw-scope) :subnet-only raw-scope))]
     (cond
       (not (map? bounty))
       {:ok? false :error :invalid-bounty
@@ -330,7 +373,8 @@
       (or (not (string? bid)) (str/blank? bid)
           (not (valid-spki-pubkey? req))
           (not (map? dq)) (not (vector? (:find dq))) (not (vector? (:where dq)))
-          (not (map? dp)) (not (keyword? (:pred/id dp)))
+          (not (valid-deliverable-pred-spec? dp))
+          (not (contains? valid-trace-scopes norm-scope))
           (not (map? esc))
           (not (integer? (:amount-ech esc))) (<= (long (:amount-ech esc)) 0)
           (not (integer? (:take-bps esc))) (< (long (:take-bps esc)) 0) (> (long (:take-bps esc)) 10000)
@@ -339,7 +383,9 @@
        :diagnose {:effect :diagnose :reason :invalid-bounty :bounty-id bid}}
 
       :else
-      {:ok? true :bounty bounty})))
+      {:ok? true
+       :bounty (cond-> bounty
+                 (contains? bounty :bounty/trace-scope) (assoc :bounty/trace-scope norm-scope))})))
 
 (defn init-market-bounty-state
   "Initializes pure Sans-IO state for generalized market bounties."
@@ -414,7 +460,7 @@
           (let [req-traces? (if (contains? b :bounty/require-trace-consent?)
                               (boolean (:bounty/require-trace-consent? b))
                               true)
-                t-scope (or (:bounty/trace-scope b) :subnet-only)
+                t-scope (normalize-trace-scope (or (:bounty/trace-scope b) :subnet-only))
                 elig (query-eligible-agents db (:bounty/demand-query b)
                                             {:require-trace-consent? req-traces?
                                              :trace-scope t-scope
@@ -450,18 +496,43 @@
           {:ok? false :error :claimant-mismatch :state (inc-diag state :deliverable-rejected)
            :effects [{:effect :diagnose :reason :claimant-mismatch :bounty-id bounty-id}]}
 
+          (>= ep (long (get-in b [:bounty/escrow :expires-epoch])))
+          {:ok? false :error :bounty-expired :state (inc-diag state :deliverable-rejected)
+           :effects [{:effect :diagnose :reason :bounty-expired :bounty-id bounty-id}]}
+
           :else
           (let [req-traces? (if (contains? b :bounty/require-trace-consent?)
                               (boolean (:bounty/require-trace-consent? b))
                               true)
-                t-scope (or (:bounty/trace-scope b) :subnet-only)
+                t-scope (normalize-trace-scope (or (:bounty/trace-scope b) :subnet-only))
                 consent-ok? (if req-traces?
                               (:ok? (validate-trace-collection-consent db cpub t-scope {:now-ms (* ep 1000)}))
                               true)
-                pred-fn (get-in b [:bounty/deliverable-pred :pred/fn])
-                pred-res (if (fn? pred-fn)
+                dp (:bounty/deliverable-pred b)
+                schema (:pred/schema dp)
+                req-keys (vec (or (:required-keys schema) []))
+                min-traces (long (or (:min-traces schema) 0))
+                missing-keys (when (map? deliverable)
+                               (vec (filter (fn [k]
+                                              (let [v (get deliverable k)]
+                                                (or (nil? v) (and (string? v) (str/blank? v)))))
+                                            req-keys)))
+                pred-fn (:pred/fn dp)
+                pred-res (cond
+                           (not (and (map? deliverable) (seq deliverable)))
+                           {:ok? false :reason :empty-or-non-map-deliverable}
+
+                           (seq missing-keys)
+                           {:ok? false :reason :missing-required-deliverable-keys :missing missing-keys}
+
+                           (< (count traces) min-traces)
+                           {:ok? false :reason :insufficient-traces :min-traces min-traces :actual (count traces)}
+
+                           (fn? pred-fn)
                            (pred-fn deliverable)
-                           {:ok? (map? deliverable)})]
+
+                           :else
+                           {:ok? true})]
             (cond
               (not consent-ok?)
               {:ok? false :error :trace-consent-required

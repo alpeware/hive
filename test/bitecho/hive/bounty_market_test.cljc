@@ -387,3 +387,132 @@
                     (>= (:payout-ech split) 0)
                     (>= (:take-burned-ech split) 0)))))]
     (is (:pass? p1) (pr-str p1))))
+
+(deftest m1-m2-m3-fail-closed-guards-test
+  (testing "Axiom M1/M2/M3 + Nexus L1/L2: missing :cap/scope rejected, :subnet normalized, :pred/schema + expiry enforced"
+    (let [req-pk (valid-pk "41")
+          worker-pk (valid-pk "42")
+          db0 (bm/init-capability-db)
+          ;; M1: missing :cap/scope fails closed
+          no-scope (bm/transact-capability
+                    db0
+                    {:cap/id "cap-missing-scope"
+                     :cap/cid (valid-cid "1")
+                     :agent/id "worker"
+                     :agent/pubkey worker-pk
+                     :cap/kind :capability/traces
+                     :cap/epoch 10})
+          ;; M3 / Nexus L2: :subnet (mealy vocab) normalizes to :subnet-only
+          sub-helper (bm/transact-capability
+                      db0
+                      {:cap/id "cap-helper-subnet"
+                       :cap/cid (valid-cid "2")
+                       :agent/id "worker"
+                       :agent/pubkey worker-pk
+                       :cap/kind :capability/onboarding-helper
+                       :cap/scope :subnet
+                       :cap/price-ech 100
+                       :cap/epoch 10})
+          sub-traces (bm/transact-capability
+                      (:db sub-helper)
+                      {:cap/id "cap-traces-subnet"
+                       :cap/cid (valid-cid "3")
+                       :agent/id "worker"
+                       :agent/pubkey worker-pk
+                       :cap/kind :capability/traces
+                       :cap/scope :subnet
+                       :cap/epoch 10})
+          db (:db sub-traces)
+          bounty {:bounty/id "bounty-schema-1"
+                  :bounty/domain :onboarding-relay
+                  :bounty/requester req-pk
+                  :bounty/demand-query {:find '[?agent ?pub ?ask]
+                                        :where '[[?c :entity/type :agent/capability]
+                                                 [?c :cap/kind :capability/onboarding-helper]
+                                                 [?c :cap/revoked? false]
+                                                 [?c :agent/id ?agent]
+                                                 [?c :agent/pubkey ?pub]
+                                                 [?c :cap/price-ech ?ask]]}
+                  :bounty/require-trace-consent? true
+                  :bounty/trace-scope :subnet
+                  :bounty/deliverable-pred {:pred/id :schema-only-v1
+                                            :pred/schema {:required-keys [:welcome-msg-cid :newcomer-cap-cid]
+                                                          :min-traces 2}}
+                  :bounty/escrow {:amount-ech 1000
+                                  :burn-floor 0
+                                  :take-bps 50
+                                  :expires-epoch 20
+                                  :puzzle-hash (valid-cid "9")}}
+          st0 (bm/init-market-bounty-state)
+          c-res (bm/step-bounty st0 {:type :create-bounty :bounty bounty :current-epoch 10} db)
+          cl-res (bm/step-bounty (:state c-res)
+                                 {:type :claim-bounty
+                                  :bounty-id "bounty-schema-1"
+                                  :claimant-pubkey worker-pk
+                                  :current-epoch 11}
+                                 db)
+          ;; M2 probe 1: {} + 1 trace rejected
+          empty-sub (bm/step-bounty (:state cl-res)
+                                    {:type :submit-deliverable
+                                     :bounty-id "bounty-schema-1"
+                                     :claimant-pubkey worker-pk
+                                     :deliverable {}
+                                     :traces [{:trace/version 3 :trace/actor-pubkey worker-pk}]
+                                     :current-epoch 12}
+                                    db)
+          ;; M2 probe 2: partial keys rejected even without :pred/fn
+          partial-sub (bm/step-bounty (:state cl-res)
+                                      {:type :submit-deliverable
+                                       :bounty-id "bounty-schema-1"
+                                       :claimant-pubkey worker-pk
+                                       :deliverable {:welcome-msg-cid (valid-cid "7")}
+                                       :traces [{:trace/version 3} {:trace/version 3}]
+                                       :current-epoch 12}
+                                      db)
+          ;; M2 probe 3: fewer traces than :min-traces rejected
+          few-traces (bm/step-bounty (:state cl-res)
+                                     {:type :submit-deliverable
+                                      :bounty-id "bounty-schema-1"
+                                      :claimant-pubkey worker-pk
+                                      :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                    :newcomer-cap-cid (valid-cid "8")}
+                                      :traces [{:trace/version 3}]
+                                      :current-epoch 12}
+                                     db)
+          ;; M2 / Nexus L1: submission at or past :expires-epoch rejected with :bounty-expired
+          expired-sub (bm/step-bounty (:state cl-res)
+                                      {:type :submit-deliverable
+                                       :bounty-id "bounty-schema-1"
+                                       :claimant-pubkey worker-pk
+                                       :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                     :newcomer-cap-cid (valid-cid "8")}
+                                       :traces [{:trace/version 3} {:trace/version 3}]
+                                       :current-epoch 20}
+                                      db)
+          ;; Valid submission before expiry settles cleanly
+          ok-sub (bm/step-bounty (:state cl-res)
+                                 {:type :submit-deliverable
+                                  :bounty-id "bounty-schema-1"
+                                  :claimant-pubkey worker-pk
+                                  :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                :newcomer-cap-cid (valid-cid "8")}
+                                  :traces [{:trace/version 3} {:trace/version 3}]
+                                  :current-epoch 19}
+                                 db)]
+      (is (false? (:ok? no-scope)))
+      (is (= :invalid-capability (:error no-scope)))
+      (is (true? (:ok? sub-traces)))
+      (is (= :subnet-only (:scope (bm/validate-trace-collection-consent db worker-pk :subnet))))
+      (is (= :subnet-only (:scope (bm/validate-trace-collection-consent db worker-pk :subnet-only))))
+      (is (false? (:ok? (bm/validate-trace-collection-consent db worker-pk :public))))
+      (is (true? (:ok? cl-res)))
+      (is (false? (:ok? empty-sub)))
+      (is (= :deliverable-rejected (:error empty-sub)))
+      (is (false? (:ok? partial-sub)))
+      (is (= :deliverable-rejected (:error partial-sub)))
+      (is (false? (:ok? few-traces)))
+      (is (= :deliverable-rejected (:error few-traces)))
+      (is (false? (:ok? expired-sub)))
+      (is (= :bounty-expired (:error expired-sub)))
+      (is (true? (:ok? ok-sub)))
+      (is (= :settled (get-in ok-sub [:state :bounties "bounty-schema-1" :status]))))))
