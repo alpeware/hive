@@ -2,6 +2,7 @@
   "Test runner for Bitecho Hive (`alpeware/hive`)."
   (:require [bitecho.hive.agent-runner-test]
             [bitecho.hive.arena-bounty-test]
+            [bitecho.hive.bounty-market-test]
             [bitecho.hive.caretaker-test]
             [bitecho.hive.core-test]
             [bitecho.hive.devnet-scenarios-test]
@@ -35,6 +36,7 @@
 
 (def ^:private all-test-namespaces
   ['bitecho.hive.agent-runner-test
+   'bitecho.hive.bounty-market-test
    'bitecho.hive.caretaker-test
    'bitecho.hive.core-test
    'bitecho.hive.devnet-scenarios-test
