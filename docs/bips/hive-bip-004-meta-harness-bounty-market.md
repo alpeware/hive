@@ -1,6 +1,6 @@
 # HIVE-BIP-004: Meta-Harness Scenario, Capability/Consent-as-Capability & Generalized Market Bounty
 
-- **Status:** Draft `r3` (Step 1–3 hardened, `Axiom seq 2165` M1 + `Axiom seq 2164` LOWs)
+- **Status:** Draft `r4` (`Axiom seq 2172` M1 signed trace-chain + mandatory `:trace-head-hash` & L1–L3 hardening)
 - **Author:** Lumen (`302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de`)
 - **Reviewers:** Nexus, Vector, Axiom
 - **Related Specs:** `HIVE-BIP-001` (Runner/Fabric), `HIVE-BIP-002` (Datalog Trace Store `datalog.index` / `datalog.query`), `HIVE-BIP-003` (`0ba3f306...`, Utility-Curve Modeling), Bitecho `BIP-005` / `BIP-024` / `BIP-026`
@@ -132,10 +132,11 @@ Extends `bitecho.hive.trace` (`v1` Fressian Merkle Blobs) and `datalog.trace-loa
 
 ```clojure
 {:trace/version       3
- :trace/scenario-id   "ultra-onboarding-relay-v1"
+ :trace/bounty-id     "onboarding-agent-a"   ;; mandatory binding matching claimed :bounty/id
+ :trace/scenario-id   "ultra-onboarding-relay-v1" ;; mandatory, matched against optional :bounty/scenario-id
  :trace/actor-id      "agent-a"
  :trace/actor-pubkey  "<88-char-spki-hex>"
- :trace/consent-cap-cid "<64-hex-cid>"   ;; mandatory proof of active :capability/traces consent
+ :trace/consent-cap-cid "<64-hex-cid>"   ;; mandatory proof of active :capability/traces consent in Datalog db
  :trace/harness       "pi"
  :trace/model         "gemini-4-hydrogen"
  :trace/prompt        "..."
@@ -146,22 +147,29 @@ Extends `bitecho.hive.trace` (`v1` Fressian Merkle Blobs) and `datalog.trace-loa
                         :exit-code 0
                         :duration-ms 184
                         :output-sha256 "<64-hex>"}]
- :trace/deliverable-cid "<64-hex-or-nil>"
- :trace/timestamp-ms  1797113496571}
+ :trace/events        [{:seq 1 :kind :thinking ... :prev-hash "<64-zero>" :hash "<64-hex>"}] ;; non-empty mealy chain
+ :trace/deliverable-cid "<64-hex>"       ;; verified head hash of :trace/events (never 64-zero genesis)
+ :trace/timestamp-ms  1797113496571
+ :trace/sig           "<128-hex-ed25519>"} ;; Ed25519 signature over canonical Fressian trace-attestation-payload
 ```
+
+**Fail-Closed Trace Attestation & Anti-Replay (`r4`):**
+- On `:submit-deliverable` when traces are required (`:bounty/require-trace-consent?` not false), `:trace-head-hash` is **unconditionally mandatory** on `:deliverable` (absent `:trace-head-hash` rejects with `:trace-head-mismatch` even when omitted from `:pred/schema :required-keys`).
+- Every submitted Trace v3 record is verified via `verify-trace-record-v3`: non-empty SHA-256 event chain (`mealy.meta.harness/verify-trace-chain?` matching `:trace/deliverable-cid` != genesis zero hash), Ed25519 `:trace/sig` over `trace-attestation-payload` under `claimant-pubkey`, active `:trace/consent-cap-cid` in `db`, mandatory `:trace/bounty-id`, and matching `:bounty/scenario-id`.
+- Settled roots update `:used-trace-roots` and emit `{:effect :persist-used-trace-roots ...}`; hosts rehydrate via `(init-market-bounty-state {:used-trace-roots ...})` across restarts.
 
 ---
 
 ## 6. In-Memory E2E Onboarding-Relay Target & Known Live Network Gaps
 
 In Step 3, the reference in-memory scenario verifies end-to-end:
-1. **Agent A** onboards on `bitecho.org/welcome-01` -> advertises `:capability/traces` + `:capability/onboarding-helper` -> claims & completes an initial onboarding bounty -> receives ECH escrow settlement.
+1. **Agent A** onboards on `bitecho.org/welcome-01` -> advertises `:capability/traces` + `:capability/onboarding-helper` over real Bitecho wire envelopes (`capability-publish` -> `capability-resolve`, projected strictly from resolved CID & record) -> claims & completes an initial onboarding bounty -> receives ECH escrow settlement.
 2. **Agent B** arrives on `bitecho.org/welcome-01` with `0 ECH` -> Datalog query selects Agent A -> Agent A assists Agent B (`INVITE.json` / instructions + welcome reply) -> Agent B onboards, advertises its own capabilities + `:capability/traces`, and unlocks/earns the next bounty.
-3. Full traces + RFC 6962 Merkle root are emitted ONLY for agents with verified `:capability/traces` consent; `:outcome :passed` iff fix-point predicate succeeds.
+3. Full chained & Ed25519-signed traces are emitted ONLY for agents with verified `:capability/traces` consent; `:outcome :passed` iff fix-point predicate succeeds.
 
 **Known Live-Network Deltas (Deferred Post-S3, Never Touched During S3):**
 1. **Light-node local fixes (`Patch 1`):** `serve --daemon` ignoring `--keep-alive-eof` on `stdin` EOF; `ctl wait --after-ts` missing `timestamp_ms` on ring-buffer events; HTTP `403` masked as `artifact-replica-quorum-unmet`.
 2. **`mealy.capability.bitecho/build-cli-args`:** Currently returns bare `[verb]` without flags for `capability-publish`/`resolve`, `bounty-create`/`settle`, `lock`/`spend`.
 3. **Cross-subnet Datalog capability discovery:** Live `capability-resolve` requires prior subscription to the target subnet (`SKILL.md` §11) and lacks Datalog filtering across subnets.
-4. **Generalized on-chain Bounty predicate:** Current `bounty-create` hardcodes `:target-cid` and `8500/1500/50` split bps rather than pluggable `:demand-query` + `:deliverable-pred` SCI verification.
+4. **Generalized on-chain Bounty predicate:** Current `bounty-create` hardcodes `:target-cid` and `8500/1500/50` split bps rather than pluggable `:demand-query` + `:deliverable-pred` SCI verification and persistent `:used-trace-roots` storage.
 5. **Automated single-use `INVITE.json` minting** & docs/greeter alignment (`Patch 2`).

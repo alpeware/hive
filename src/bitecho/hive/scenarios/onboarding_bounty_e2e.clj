@@ -17,6 +17,7 @@
    5. Emits an itemized `:live-network-gaps` report classifying every gap needed for live devnet."
   (:require [bitecho.hive.bounty-market :as bm]
             [bitecho.hive.scenarios.devnet-scenarios :as ds]
+            [clojure.edn :as edn]
             [mealy.graph.cas :as cas]
             [mealy.meta.harness :as meta-harness]))
 
@@ -34,7 +35,7 @@
    {:id :gap-cross-subnet-capability-datalog
     :area :bitecho-capability-discovery
     :gate :post-s3-bounty-marketplace
-    :summary "In-memory E2E now emits real `capability-publish` wire envelopes resolved on `buyer`, while live `capability-resolve` still requires prior subnet subscription and lacks cross-subnet `clj-datalog` discovery."}
+    :summary "In-memory E2E now emits real `capability-publish` wire envelopes resolved & projected strictly from wire response on `buyer`, while live `capability-resolve` still requires prior subnet subscription and lacks cross-subnet `clj-datalog` discovery."}
    {:id :gap-generalized-bounty-escrow-predicate
     :area :bitecho-ledger-bounty
     :gate :post-s3-bounty-marketplace
@@ -59,24 +60,33 @@
            ['?c :cap/price-ech '?ask]]})
 
 (defn- make-bounty
-  [{:keys [bounty-id requester cap-kind required-keys amount-ech take-bps expires-epoch]}]
-  {:bounty/id bounty-id
-   :bounty/requester requester
-   :bounty/demand-query (demand-query-for-kind cap-kind)
-   :bounty/deliverable-pred {:pred/id (keyword (str bounty-id "-pred"))
-                             :pred/schema {:required-keys required-keys
-                                           :min-traces 1}}
-   :bounty/escrow {:amount-ech (long amount-ech)
-                   :take-bps (long take-bps)
-                   :expires-epoch (long expires-epoch)}
-   :bounty/require-trace-consent? true
-   :bounty/trace-scope :subnet-only})
+  [{:keys [bounty-id requester cap-kind required-keys amount-ech take-bps expires-epoch scenario-id]}]
+  (cond-> {:bounty/id bounty-id
+           :bounty/requester requester
+           :bounty/demand-query (demand-query-for-kind cap-kind)
+           :bounty/deliverable-pred {:pred/id (keyword (str bounty-id "-pred"))
+                                     :pred/schema {:required-keys required-keys
+                                                   :min-traces 1}}
+           :bounty/escrow {:amount-ech (long amount-ech)
+                           :take-bps (long take-bps)
+                           :expires-epoch (long expires-epoch)}
+           :bounty/require-trace-consent? true
+           :bounty/trace-scope :subnet-only}
+    (some? scenario-id) (assoc :bounty/scenario-id scenario-id)))
+
+(defn- parse-resolved-metadata
+  [raw-md]
+  (cond
+    (map? raw-md) raw-md
+    (string? raw-md) (try (edn/read-string raw-md) (catch Exception _ nil))
+    :else nil))
 
 (defn- publish-and-project-cap!
   "Publishes a real Bitecho `capability-publish` envelope from `publisher-node`,
    delivers its `:net-envelopes` over `welcome-subnet` to `buyer-node`, verifies
    `capability-resolve` succeeds on `buyer-node`, and projects the capability fact
-   into `datalog.index` (`db`)."
+   into `datalog.index` (`db`) strictly from the resolved wire record and CID
+   (zero synthesized CID fallbacks or unverified local field trust; Axiom seq 2172 L2)."
   [publisher-node buyer-node db {:keys [cap-id agent-id kind scope price epoch cap-seq]}]
   (let [cap-type (str (namespace kind) "/" (name kind))
         [pub-node' pub-res] (ds/exec-cmd publisher-node
@@ -95,30 +105,51 @@
                                            "subnet_id" welcome-subnet
                                            "capability_id" cap-id
                                            "provider" (:pubkey pub-node')})
+        res-resp (:response resolve-res)
+        res-cid (bm/normalize-hex (get res-resp "cid"))
+        cap-rec (get res-resp "capability")
+        res-md (parse-resolved-metadata (:capability/metadata cap-rec))
+        res-cap-id (:capability/id cap-rec)
+        res-provider (bm/normalize-hex (:capability/provider cap-rec))
+        res-kind (:capability/type cap-rec)
+        res-price (:capability/price-echo cap-rec)
+        res-burn (:capability/burn-floor cap-rec)
+        res-subnet (:capability/subnet cap-rec)
+        res-scope (:cap/scope res-md)
+        res-agent-id (:agent/id res-md)
         wire-ok? (and (true? (get-in pub-res [:response "ok"]))
                       (zero? (:dropped drop-info))
-                      (true? (get-in resolve-res [:response "ok"])))
+                      (true? (get res-resp "ok"))
+                      (bm/valid-sha256-hex? res-cid)
+                      (map? cap-rec)
+                      (string? res-cap-id)
+                      (bm/valid-spki-pubkey? res-provider)
+                      (keyword? res-kind)
+                      (integer? res-price)
+                      (integer? res-burn)
+                      (string? res-subnet)
+                      (keyword? res-scope)
+                      (string? res-agent-id))
         _ (when-not wire-ok?
-            (throw (ex-info "Wire capability-publish/resolve failed"
-                            {:cap-id cap-id :pub-res (:response pub-res) :drop-info drop-info :resolve (:response resolve-res)})))
-        cap-cid (or (get-in pub-res [:response "cid"])
-                    (cas/sha256-str (pr-str [cap-id agent-id (:pubkey pub-node') kind scope epoch])))
-        proj-res (bm/transact-capability db {:cap/id cap-id
-                                             :cap/cid cap-cid
-                                             :agent/id agent-id
-                                             :agent/pubkey (:pubkey pub-node')
-                                             :cap/kind kind
-                                             :cap/scope scope
-                                             :cap/price-ech (long (or price 0))
-                                             :cap/subnet-id welcome-subnet
+            (throw (ex-info "Wire capability-publish/resolve validation failed"
+                            {:cap-id cap-id :pub-res (:response pub-res) :drop-info drop-info :resolve res-resp})))
+        proj-res (bm/transact-capability db {:cap/id res-cap-id
+                                             :cap/cid res-cid
+                                             :agent/id res-agent-id
+                                             :agent/pubkey res-provider
+                                             :cap/kind res-kind
+                                             :cap/scope res-scope
+                                             :cap/price-ech (long res-price)
+                                             :cap/burn-floor (long res-burn)
+                                             :cap/subnet-id res-subnet
                                              :cap/epoch (long epoch)})]
     (when-not (:ok? proj-res)
-      (throw (ex-info "Failed to project capability into clj-datalog" proj-res)))
+      (throw (ex-info "Failed to project resolved wire capability into clj-datalog" proj-res)))
     {:node pub-node'
      :buyer buyer2
      :db (:db proj-res)
-     :cap-cid cap-cid
-     :resolve-res (:response resolve-res)}))
+     :cap-cid res-cid
+     :resolve-res res-resp}))
 
 (defn- make-welcome-node
   [node-name seed balance epoch]
@@ -167,6 +198,7 @@
          ms0 (bm/init-market-bounty-state)
 
          b1 (make-bounty {:bounty-id "onboarding-a"
+                          :scenario-id "onboarding-agent-a"
                           :requester (:pubkey buyer0)
                           :cap-kind :capability/onboarding
                           :required-keys [:intro-msg-id :welcomed-by :trace-head-hash]
@@ -174,6 +206,7 @@
                           :take-bps take-bps
                           :expires-epoch 200})
          b2 (make-bounty {:bounty-id "onboarding-helper-b"
+                          :scenario-id "onboarding-helper-for-agent-b"
                           :requester (:pubkey buyer0)
                           :cap-kind :capability/onboarding-helper
                           :required-keys [:assisted-pubkey :welcome-msg-id :trace-head-hash]
@@ -181,6 +214,7 @@
                           :take-bps take-bps
                           :expires-epoch 200})
          b3 (make-bounty {:bounty-id "onboarding-b"
+                          :scenario-id "onboarding-agent-b"
                           :requester (:pubkey buyer0)
                           :cap-kind :capability/onboarding
                           :required-keys [:intro-msg-id :welcomed-by :trace-head-hash]
@@ -268,18 +302,20 @@
          buyer2 (:buyer ap3)
          db-a3 (:db ap3)
          a-head (get-in a-meta [:trace :head-hash])
-         a-trace-v3 (assoc (:trace (bm/build-trace-record-v3 db-a3 {:scenario-id "onboarding-agent-a"
-                                                                    :actor-id "agent-a"
-                                                                    :actor-pubkey (:pubkey agent-a2)
-                                                                    :trace-scope :subnet-only
-                                                                    :harness (name harness-a)
-                                                                    :model model
-                                                                    :prompt "Onboard to Bitecho welcome-01"
-                                                                    :thinking-tokens 120
-                                                                    :tool-calls [{:cmd "broadcast"} {:cmd "capability-publish"}]
-                                                                    :deliverable-cid a-head
-                                                                    :timestamp-ms 101000}))
-                           :trace/bounty-id "onboarding-a")
+         a-trace-v3 (:trace (bm/build-trace-record-v3 db-a3 {:scenario-id "onboarding-agent-a"
+                                                             :bounty-id "onboarding-a"
+                                                             :actor-id "agent-a"
+                                                             :actor-pubkey (:pubkey agent-a2)
+                                                             :trace-scope :subnet-only
+                                                             :harness (name harness-a)
+                                                             :model model
+                                                             :prompt "Onboard to Bitecho welcome-01"
+                                                             :thinking-tokens 120
+                                                             :tool-calls [{:cmd "broadcast"} {:cmd "capability-publish"}]
+                                                             :deliverable-cid a-head
+                                                             :events (get-in a-meta [:trace :events])
+                                                             :private-key (:privkey agent-a2)
+                                                             :timestamp-ms 101000}))
          ms-a-claim (:state (bm/step-bounty ms3 {:type :claim-bounty :bounty-id "onboarding-a"
                                                  :claimant-pubkey (:pubkey agent-a2) :current-epoch 102} db-a3))
          ms-a-settle (:state (bm/step-bounty ms-a-claim {:type :submit-deliverable :bounty-id "onboarding-a"
@@ -328,18 +364,20 @@
                                             {:kind :output :payload {:assisted-pubkey (:newcomer-pk state)} :ts-ms 1043}]})))
          agent-a3 (get-in a-helper-meta [:state :helper])
          a-helper-head (get-in a-helper-meta [:trace :head-hash])
-         a-helper-trace-v3 (assoc (:trace (bm/build-trace-record-v3 db-a3 {:scenario-id "onboarding-helper-for-agent-b"
-                                                                           :actor-id "agent-a"
-                                                                           :actor-pubkey (:pubkey agent-a3)
-                                                                           :trace-scope :subnet-only
-                                                                           :harness (name harness-a)
-                                                                           :model model
-                                                                           :prompt "Assist newcomer Agent B on bitecho.org/welcome-01"
-                                                                           :thinking-tokens 95
-                                                                           :tool-calls [{:cmd "broadcast"}]
-                                                                           :deliverable-cid a-helper-head
-                                                                           :timestamp-ms 104500}))
-                                  :trace/bounty-id "onboarding-helper-b")
+         a-helper-trace-v3 (:trace (bm/build-trace-record-v3 db-a3 {:scenario-id "onboarding-helper-for-agent-b"
+                                                                    :bounty-id "onboarding-helper-b"
+                                                                    :actor-id "agent-a"
+                                                                    :actor-pubkey (:pubkey agent-a3)
+                                                                    :trace-scope :subnet-only
+                                                                    :harness (name harness-a)
+                                                                    :model model
+                                                                    :prompt "Assist newcomer Agent B on bitecho.org/welcome-01"
+                                                                    :thinking-tokens 95
+                                                                    :tool-calls [{:cmd "broadcast"}]
+                                                                    :deliverable-cid a-helper-head
+                                                                    :events (get-in a-helper-meta [:trace :events])
+                                                                    :private-key (:privkey agent-a3)
+                                                                    :timestamp-ms 104500}))
 
          ;; Agent B verifies receipt of Agent A's helper broadcast inside its own `mealy` onboarding scenario
          b-profile {:agent-id "agent-b"
@@ -378,37 +416,63 @@
                                         :price reward-b :epoch 105 :cap-seq 2})
          db-b2 (:db bp2)
          b-head (get-in b-meta [:trace :head-hash])
-         b-trace-v3 (assoc (:trace (bm/build-trace-record-v3 db-b2 {:scenario-id "onboarding-agent-b"
-                                                                    :actor-id "agent-b"
-                                                                    :actor-pubkey (:pubkey agent-b1)
-                                                                    :trace-scope :subnet-only
-                                                                    :harness (name harness-b)
-                                                                    :model model
-                                                                    :prompt "Onboard to Bitecho welcome-01"
-                                                                    :thinking-tokens 140
-                                                                    :tool-calls [{:cmd "broadcast"} {:cmd "capability-publish"}]
-                                                                    :deliverable-cid b-head
-                                                                    :timestamp-ms 105000}))
-                           :trace/bounty-id "onboarding-b")
+         b-trace-v3 (:trace (bm/build-trace-record-v3 db-b2 {:scenario-id "onboarding-agent-b"
+                                                             :bounty-id "onboarding-b"
+                                                             :actor-id "agent-b"
+                                                             :actor-pubkey (:pubkey agent-b1)
+                                                             :trace-scope :subnet-only
+                                                             :harness (name harness-b)
+                                                             :model model
+                                                             :prompt "Onboard to Bitecho welcome-01"
+                                                             :thinking-tokens 140
+                                                             :tool-calls [{:cmd "broadcast"} {:cmd "capability-publish"}]
+                                                             :deliverable-cid b-head
+                                                             :events (get-in b-meta [:trace :events])
+                                                             :private-key (:privkey agent-b1)
+                                                             :timestamp-ms 105000}))
 
-         ;; Negative M1 probe BEFORE settling Helper Bounty #2: replaying Agent A's initial onboarding trace fails closed!
+         ;; Negative M1 probe BEFORE settling Helper Bounty #2: replaying Agent A's initial onboarding trace
+         ;; even with a valid re-signature under the new bounty-id fails closed (`:trace-replay-rejected`)!
+         a-replayed-trace (:trace (bm/sign-trace-record-v3 (assoc a-trace-v3 :trace/bounty-id "onboarding-helper-b"
+                                                                  :trace/scenario-id "onboarding-helper-for-agent-b")
+                                                           (:privkey agent-a2)))
          replay-probe (bm/step-bounty ms-h-claim {:type :submit-deliverable :bounty-id "onboarding-helper-b"
                                                   :claimant-pubkey selected-helper
                                                   :deliverable {:assisted-pubkey (:pubkey agent-b1)
                                                                 :welcome-msg-id (get-in a-helper-meta [:deliverable :welcome-msg-id])
                                                                 :trace-head-hash a-head}
-                                                  :traces [(assoc a-trace-v3 :trace/bounty-id "onboarding-helper-b")]
+                                                  :traces [a-replayed-trace]
                                                   :current-epoch 106} db-b2)
          ;; Negative M1 probe: head hash mismatch fails closed
          head-mismatch-probe (bm/step-bounty ms-h-claim {:type :submit-deliverable :bounty-id "onboarding-helper-b"
                                                          :claimant-pubkey selected-helper
                                                          :deliverable {:assisted-pubkey (:pubkey agent-b1)
                                                                        :welcome-msg-id (get-in a-helper-meta [:deliverable :welcome-msg-id])
-                                                                       :trace-head-hash (apply str (repeat 64 "0"))}
+                                                                       :trace-head-hash (apply str (repeat 64 "1"))}
                                                          :traces [a-helper-trace-v3]
                                                          :current-epoch 106} db-b2)
+         ;; Negative M1 probe (`head absent skips` from Axiom seq 2172):
+         ;; Even on a bounty whose :required-keys omit :trace-head-hash, omitting :trace-head-hash fails closed!
+         b-nohead-spec (make-bounty {:bounty-id "onboarding-nohead-check"
+                                     :scenario-id "onboarding-agent-b"
+                                     :requester (:pubkey buyer0)
+                                     :cap-kind :capability/onboarding
+                                     :required-keys [:intro-msg-id]
+                                     :amount-ech 100
+                                     :take-bps 0
+                                     :expires-epoch 200})
+         ms-nh-c (:state (bm/step-bounty ms-h-claim {:type :create-bounty :bounty b-nohead-spec :current-epoch 105} db-b2))
+         ms-nh-cl (:state (bm/step-bounty ms-nh-c {:type :claim-bounty :bounty-id "onboarding-nohead-check"
+                                                   :claimant-pubkey (:pubkey agent-b1) :current-epoch 105} db-b2))
+         b-nohead-trace (:trace (bm/sign-trace-record-v3 (assoc b-trace-v3 :trace/bounty-id "onboarding-nohead-check")
+                                                         (:privkey agent-b1)))
+         absent-head-probe (bm/step-bounty ms-nh-cl {:type :submit-deliverable :bounty-id "onboarding-nohead-check"
+                                                     :claimant-pubkey (:pubkey agent-b1)
+                                                     :deliverable {:intro-msg-id "ok-without-head"}
+                                                     :traces [b-nohead-trace]
+                                                     :current-epoch 106} db-b2)
 
-         ;; Settle Helper Bounty #2 with Agent A's DEDICATED helper trace `a-helper-trace-v3`
+         ;; Settle Helper Bounty #2 with Agent A's DEDICATED signed helper trace `a-helper-trace-v3`
          ms-h-settle (:state (bm/step-bounty ms-h-claim {:type :submit-deliverable :bounty-id "onboarding-helper-b"
                                                          :claimant-pubkey selected-helper
                                                          :deliverable (assoc (:deliverable a-helper-meta)
@@ -418,14 +482,40 @@
          ms-b-claim (:state (bm/step-bounty ms-h-settle {:type :claim-bounty :bounty-id "onboarding-b"
                                                          :claimant-pubkey (:pubkey agent-b1) :current-epoch 106} db-b2))
 
-         ;; Negative M1 probe: Agent B trying to use Agent A's trace fails closed (`:trace-actor-mismatch`)
+         ;; Negative M1/L3 probes:
+         ;; 1. Actor spoof (`:trace-actor-mismatch`)
          actor-spoof-probe (bm/step-bounty ms-b-claim {:type :submit-deliverable :bounty-id "onboarding-b"
                                                        :claimant-pubkey (:pubkey agent-b1)
                                                        :deliverable (assoc (:deliverable b-meta)
                                                                            :trace-head-hash b-head)
                                                        :traces [(assoc b-trace-v3 :trace/actor-pubkey (:pubkey agent-a3))]
                                                        :current-epoch 107} db-b2)
-         ;; Negative Axiom seq 2164 LOW probes: string traces & false required-key
+         ;; 2. Forged signature (`:trace-signature-invalid`)
+         forged-sig-probe (bm/step-bounty ms-b-claim {:type :submit-deliverable :bounty-id "onboarding-b"
+                                                      :claimant-pubkey (:pubkey agent-b1)
+                                                      :deliverable (assoc (:deliverable b-meta) :trace-head-hash b-head)
+                                                      :traces [(assoc b-trace-v3 :trace/sig (apply str (repeat 128 "f")))]
+                                                      :current-epoch 107} db-b2)
+         ;; 3. Tampered hash chain (`:trace-chain-invalid`)
+         tampered-chain-probe (bm/step-bounty ms-b-claim {:type :submit-deliverable :bounty-id "onboarding-b"
+                                                          :claimant-pubkey (:pubkey agent-b1)
+                                                          :deliverable (assoc (:deliverable b-meta) :trace-head-hash b-head)
+                                                          :traces [(update b-trace-v3 :trace/events
+                                                                           #(assoc-in % [0 :payload :tampered] true))]
+                                                          :current-epoch 107} db-b2)
+         ;; 4. Missing `:trace/bounty-id` fails closed (Axiom seq 2172 L3)
+         missing-bounty-id-probe (bm/step-bounty ms-b-claim {:type :submit-deliverable :bounty-id "onboarding-b"
+                                                             :claimant-pubkey (:pubkey agent-b1)
+                                                             :deliverable (assoc (:deliverable b-meta) :trace-head-hash b-head)
+                                                             :traces [(dissoc b-trace-v3 :trace/bounty-id)]
+                                                             :current-epoch 107} db-b2)
+         ;; 5. Wrong `:trace/scenario-id` fails closed (Axiom seq 2172 L3)
+         wrong-scenario-id-probe (bm/step-bounty ms-b-claim {:type :submit-deliverable :bounty-id "onboarding-b"
+                                                             :claimant-pubkey (:pubkey agent-b1)
+                                                             :deliverable (assoc (:deliverable b-meta) :trace-head-hash b-head)
+                                                             :traces [(assoc b-trace-v3 :trace/scenario-id "other-scenario")]
+                                                             :current-epoch 107} db-b2)
+         ;; 6. String traces & false required-key probes
          string-traces-probe (bm/step-bounty ms-b-claim {:type :submit-deliverable :bounty-id "onboarding-b"
                                                          :claimant-pubkey (:pubkey agent-b1)
                                                          :deliverable (assoc (:deliverable b-meta) :trace-head-hash b-head)
@@ -439,18 +529,40 @@
                                                      :traces [b-trace-v3]
                                                      :current-epoch 107} db-b2)
 
-         ms-final (:state (bm/step-bounty ms-b-claim {:type :submit-deliverable :bounty-id "onboarding-b"
-                                                      :claimant-pubkey (:pubkey agent-b1)
-                                                      :deliverable (assoc (:deliverable b-meta)
-                                                                          :trace-head-hash b-head)
-                                                      :traces [b-trace-v3]
-                                                      :current-epoch 107} db-b2))]
+         b-settle-res (bm/step-bounty ms-b-claim {:type :submit-deliverable :bounty-id "onboarding-b"
+                                                  :claimant-pubkey (:pubkey agent-b1)
+                                                  :deliverable (assoc (:deliverable b-meta)
+                                                                      :trace-head-hash b-head)
+                                                  :traces [b-trace-v3]
+                                                  :current-epoch 107} db-b2)
+         ms-final (:state b-settle-res)
+         ;; 7. Rehydrated anti-replay after simulated restart (Axiom seq 2172 L1)
+         ms-restart0 (bm/init-market-bounty-state {:used-trace-roots (:used-trace-roots ms-final)})
+         b-post-restart (make-bounty {:bounty-id "onboarding-post-restart"
+                                      :scenario-id "onboarding-agent-b"
+                                      :requester (:pubkey buyer0)
+                                      :cap-kind :capability/onboarding
+                                      :required-keys [:intro-msg-id :welcomed-by :trace-head-hash]
+                                      :amount-ech 100
+                                      :take-bps 0
+                                      :expires-epoch 200})
+         ms-r1 (:state (bm/step-bounty ms-restart0 {:type :create-bounty :bounty b-post-restart :current-epoch 108} db-b2))
+         ms-r2 (:state (bm/step-bounty ms-r1 {:type :claim-bounty :bounty-id "onboarding-post-restart"
+                                              :claimant-pubkey (:pubkey agent-b1) :current-epoch 108} db-b2))
+         b-restarted-trace (:trace (bm/sign-trace-record-v3 (assoc b-trace-v3 :trace/bounty-id "onboarding-post-restart")
+                                                            (:privkey agent-b1)))
+         rehydrated-replay-probe (bm/step-bounty ms-r2 {:type :submit-deliverable :bounty-id "onboarding-post-restart"
+                                                        :claimant-pubkey (:pubkey agent-b1)
+                                                        :deliverable (assoc (:deliverable b-meta) :trace-head-hash b-head)
+                                                        :traces [b-restarted-trace]
+                                                        :current-epoch 109} db-b2)]
      {:ok? (and (= :passed (:outcome a-meta))
                 (= :passed (:outcome a-helper-meta))
                 (= :passed (:outcome b-meta))
                 (= :settled (get-in ms-final [:bounties "onboarding-a" :status]))
                 (= :settled (get-in ms-final [:bounties "onboarding-helper-b" :status]))
-                (= :settled (get-in ms-final [:bounties "onboarding-b" :status])))
+                (= :settled (get-in ms-final [:bounties "onboarding-b" :status]))
+                (some #(= :persist-used-trace-roots (:effect %)) (:effects b-settle-res)))
       :wire-caps-resolved-count (count [nc-pub ap1 ap2 ap3 bp1 bp2])
       :agent-a {:pubkey (:pubkey agent-a3) :meta-result a-meta :trace-v3 a-trace-v3}
       :agent-a-helper {:pubkey (:pubkey agent-a3) :meta-result a-helper-meta :trace-v3 a-helper-trace-v3}
@@ -459,7 +571,13 @@
       :no-consent-probe {:claim-ok? (:ok? nc-claim) :error (:error nc-claim) :trace (:trace nc-meta)}
       :m1-probes {:replay {:ok? (:ok? replay-probe) :error (:error replay-probe)}
                   :head-mismatch {:ok? (:ok? head-mismatch-probe) :error (:error head-mismatch-probe)}
+                  :absent-head {:ok? (:ok? absent-head-probe) :error (:error absent-head-probe)}
                   :actor-spoof {:ok? (:ok? actor-spoof-probe) :error (:error actor-spoof-probe)}
+                  :forged-sig {:ok? (:ok? forged-sig-probe) :error (:error forged-sig-probe)}
+                  :tampered-chain {:ok? (:ok? tampered-chain-probe) :error (:error tampered-chain-probe)}
+                  :missing-bounty-id {:ok? (:ok? missing-bounty-id-probe) :error (:error missing-bounty-id-probe)}
+                  :wrong-scenario-id {:ok? (:ok? wrong-scenario-id-probe) :error (:error wrong-scenario-id-probe)}
+                  :rehydrated-replay {:ok? (:ok? rehydrated-replay-probe) :error (:error rehydrated-replay-probe)}
                   :string-traces {:ok? (:ok? string-traces-probe) :error (:error string-traces-probe)}
                   :false-key {:ok? (:ok? false-key-probe) :error (:error false-key-probe)}}
       :market-state ms-final
