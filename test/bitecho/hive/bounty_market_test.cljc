@@ -489,16 +489,83 @@
                                        :traces [{:trace/version 3} {:trace/version 3}]
                                        :current-epoch 20}
                                       db)
+          valid-t1 {:trace/version 3
+                    :trace/actor-pubkey worker-pk
+                    :trace/deliverable-cid (valid-cid "a")
+                    :trace/bounty-id "bounty-schema-1"}
+          valid-t2 {:trace/version 3
+                    :trace/actor-pubkey worker-pk
+                    :trace/deliverable-cid (valid-cid "b")
+                    :trace/bounty-id "bounty-schema-1"}
+          ;; M1/LOW probe 4: string traces rejected fail-closed (Axiom seq 2164 LOW)
+          str-traces-sub (bm/step-bounty (:state cl-res)
+                                         {:type :submit-deliverable
+                                          :bounty-id "bounty-schema-1"
+                                          :claimant-pubkey worker-pk
+                                          :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                        :newcomer-cap-cid (valid-cid "8")}
+                                          :traces "not-a-seq"
+                                          :current-epoch 12}
+                                         db)
+          ;; M1/LOW probe 5: boolean false does not satisfy required-key (Axiom seq 2164 LOW)
+          false-key-sub (bm/step-bounty (:state cl-res)
+                                        {:type :submit-deliverable
+                                         :bounty-id "bounty-schema-1"
+                                         :claimant-pubkey worker-pk
+                                         :deliverable {:welcome-msg-cid false
+                                                       :newcomer-cap-cid (valid-cid "8")}
+                                         :traces [valid-t1 valid-t2]
+                                         :current-epoch 12}
+                                        db)
+          ;; M1 probe 6: wrong trace actor rejected
+          wrong-actor-sub (bm/step-bounty (:state cl-res)
+                                          {:type :submit-deliverable
+                                           :bounty-id "bounty-schema-1"
+                                           :claimant-pubkey worker-pk
+                                           :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                         :newcomer-cap-cid (valid-cid "8")}
+                                           :traces [{:trace/version 3 :trace/actor-pubkey req-pk :trace/deliverable-cid (valid-cid "c")}
+                                                    valid-t2]
+                                           :current-epoch 12}
+                                          db)
+          ;; M1 probe 7: mismatched :trace-head-hash rejected
+          wrong-head-sub (bm/step-bounty (:state cl-res)
+                                         {:type :submit-deliverable
+                                          :bounty-id "bounty-schema-1"
+                                          :claimant-pubkey worker-pk
+                                          :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                        :newcomer-cap-cid (valid-cid "8")
+                                                        :trace-head-hash (valid-cid "f")}
+                                          :traces [valid-t1 valid-t2]
+                                          :current-epoch 12}
+                                         db)
           ;; Valid submission before expiry settles cleanly
           ok-sub (bm/step-bounty (:state cl-res)
                                  {:type :submit-deliverable
                                   :bounty-id "bounty-schema-1"
                                   :claimant-pubkey worker-pk
                                   :deliverable {:welcome-msg-cid (valid-cid "7")
-                                                :newcomer-cap-cid (valid-cid "8")}
-                                  :traces [{:trace/version 3} {:trace/version 3}]
+                                                :newcomer-cap-cid (valid-cid "8")
+                                                :trace-head-hash (valid-cid "b")}
+                                  :traces [valid-t1 valid-t2]
                                   :current-epoch 19}
-                                 db)]
+                                 db)
+          ;; M1 probe 8: replaying settled trace root in a second bounty fails closed
+          b2 (assoc bounty :bounty/id "bounty-schema-2")
+          c2 (:state (bm/step-bounty (:state ok-sub) {:type :create-bounty :bounty b2 :current-epoch 12} db))
+          cl2 (:state (bm/step-bounty c2 {:type :claim-bounty :bounty-id "bounty-schema-2"
+                                          :claimant-pubkey worker-pk :current-epoch 13} db))
+          replay-sub (bm/step-bounty cl2
+                                     {:type :submit-deliverable
+                                      :bounty-id "bounty-schema-2"
+                                      :claimant-pubkey worker-pk
+                                      :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                    :newcomer-cap-cid (valid-cid "8")
+                                                    :trace-head-hash (valid-cid "b")}
+                                      :traces [(assoc valid-t1 :trace/bounty-id "bounty-schema-2")
+                                               (assoc valid-t2 :trace/bounty-id "bounty-schema-2")]
+                                      :current-epoch 19}
+                                     db)]
       (is (false? (:ok? no-scope)))
       (is (= :invalid-capability (:error no-scope)))
       (is (true? (:ok? sub-traces)))
@@ -514,5 +581,15 @@
       (is (= :deliverable-rejected (:error few-traces)))
       (is (false? (:ok? expired-sub)))
       (is (= :bounty-expired (:error expired-sub)))
+      (is (false? (:ok? str-traces-sub)))
+      (is (= :invalid-traces (:error str-traces-sub)))
+      (is (false? (:ok? false-key-sub)))
+      (is (= :deliverable-rejected (:error false-key-sub)))
+      (is (false? (:ok? wrong-actor-sub)))
+      (is (= :trace-actor-mismatch (:error wrong-actor-sub)))
+      (is (false? (:ok? wrong-head-sub)))
+      (is (= :trace-head-mismatch (:error wrong-head-sub)))
       (is (true? (:ok? ok-sub)))
-      (is (= :settled (get-in ok-sub [:state :bounties "bounty-schema-1" :status]))))))
+      (is (= :settled (get-in ok-sub [:state :bounties "bounty-schema-1" :status])))
+      (is (false? (:ok? replay-sub)))
+      (is (= :trace-replay-rejected (:error replay-sub))))))

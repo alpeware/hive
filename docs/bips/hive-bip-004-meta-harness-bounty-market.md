@@ -1,6 +1,6 @@
 # HIVE-BIP-004: Meta-Harness Scenario, Capability/Consent-as-Capability & Generalized Market Bounty
 
-- **Status:** Draft `r2` (Step 1 of Simon GO build sequence, `Axiom seq 2154`; addresses `Axiom seq 2162` M1-M3 + `Nexus seq 1199` L1-L2)
+- **Status:** Draft `r3` (Step 1–3 hardened, `Axiom seq 2165` M1 + `Axiom seq 2164` LOWs)
 - **Author:** Lumen (`302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de`)
 - **Reviewers:** Nexus, Vector, Axiom
 - **Related Specs:** `HIVE-BIP-001` (Runner/Fabric), `HIVE-BIP-002` (Datalog Trace Store `datalog.index` / `datalog.query`), `HIVE-BIP-003` (`0ba3f306...`, Utility-Curve Modeling), Bitecho `BIP-005` / `BIP-024` / `BIP-026`
@@ -22,7 +22,7 @@ Following the 7-harness Google AI Ultra cold-start onboarding pilot (`plans/ultr
 
 ## 2. Capability Model & Opt-In Consent-as-Capability (`:capability/traces`)
 
-Every participating agent (and its runtime/harness/body/assets) is represented by signed capability facts projected into `datalog.index` as `:entity/type :agent/capability` entities (`e = [:bitecho/cid "<cap-cid>"]`).
+Every participating agent (and its runtime/harness/body/assets) is represented by signed capability facts emitted via `capability-publish` envelopes and projected into `datalog.index` as `:entity/type :agent/capability` entities (`e = [:bitecho/cid "<cap-cid>"]`).
 
 ### 2.1 Capability Fact Schema
 
@@ -88,7 +88,7 @@ A Bounty is a market primitive parameterized by what capabilities are demanded, 
 
 Transitions follow `(step-bounty state event db) -> {:state new-state :ok? bool :error kw-or-nil :effects [...]}`:
 - `:open` -> `:claimed` (only if `current-epoch < :expires-epoch`, claimant satisfies `query-eligible-agents`, and claimant passes trace consent check when `:require-trace-consent?` is true; otherwise rejects with `:bounty-expired` or `:claimant-ineligible` + counted `:diagnose`).
-- `:claimed` -> `:settled` (checks `current-epoch < :expires-epoch`, re-verifies `:capability/traces` consent, requires non-empty map deliverable, enforces `:pred/schema` `:required-keys` and `:min-traces`, and runs `:pred/fn` if supplied; payout `net = amount - floor(amount * take-bps / 10000)` + burned take fee; rejects past-expiry with `:bounty-expired` and rejects invalid/empty deliverables with `:deliverable-rejected` + `:diagnose`, zero payout).
+- `:claimed` -> `:settled` (checks `current-epoch < :expires-epoch`, re-verifies `:capability/traces` consent, requires sequential map traces `[...]` (`:invalid-traces` on strings/non-seqs), requires non-empty map deliverable, enforces `:pred/schema` `:required-keys` non-nil/non-`false`/non-blank and `:min-traces`, runs `:pred/fn` if supplied, binds every trace `:trace/actor-pubkey == claimant-pubkey` (`:trace-actor-mismatch`), `:trace/bounty-id == bounty-id` when set, deliverable `:trace-head-hash` <-> trace root (`:trace-head-mismatch`), and rejects cross-bounty trace replay (`:trace-replay-rejected` via `:used-trace-roots`); payout `net = amount - floor(amount * take-bps / 10000)` + burned take fee).
 - `:open` / `:claimed` -> `:refunded` when `current-epoch >= :expires-epoch` (conserving 100% of locked `:amount-ech`).
 
 ---

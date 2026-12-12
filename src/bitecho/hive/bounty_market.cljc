@@ -391,6 +391,7 @@
   "Initializes pure Sans-IO state for generalized market bounties."
   []
   {:bounties {}
+   :used-trace-roots #{}
    :diagnostics {:bounty-rejected 0
                  :claim-rejected 0
                  :deliverable-rejected 0
@@ -403,6 +404,12 @@
 (defn- inc-diag
   [state k]
   (update-in state [:diagnostics k] (fnil inc 0)))
+
+(defn- trace-root-cid
+  [tr]
+  (when (map? tr)
+    (normalize-hex (or (:trace/deliverable-cid tr)
+                       (:head-hash tr)))))
 
 (defn step-bounty
   "Pure Sans-IO reducer for generalized HIVE-BIP-004 Bounties:
@@ -512,11 +519,36 @@
                 schema (:pred/schema dp)
                 req-keys (vec (or (:required-keys schema) []))
                 min-traces (long (or (:min-traces schema) 0))
+                traces-valid-shape? (or (nil? traces)
+                                        (and (sequential? traces)
+                                             (every? map? traces)))
+                traces-seq (when traces-valid-shape? (vec (or traces [])))
                 missing-keys (when (map? deliverable)
                                (vec (filter (fn [k]
                                               (let [v (get deliverable k)]
-                                                (or (nil? v) (and (string? v) (str/blank? v)))))
+                                                (or (nil? v)
+                                                    (false? v)
+                                                    (and (string? v) (str/blank? v)))))
                                             req-keys)))
+                deliv-head (normalize-hex (:trace-head-hash deliverable))
+                actor-mismatch? (and (seq traces-seq)
+                                     (some (fn [tr]
+                                             (let [apub (normalize-hex (:trace/actor-pubkey tr))]
+                                               (not= cpub apub)))
+                                           traces-seq))
+                bounty-mismatch? (and (seq traces-seq)
+                                      (some (fn [tr]
+                                              (when-let [tbid (:trace/bounty-id tr)]
+                                                (not= bounty-id tbid)))
+                                            traces-seq))
+                trace-roots (into #{} (keep trace-root-cid traces-seq))
+                head-mismatch? (and (some? deliv-head)
+                                    (or (not (valid-sha256-hex? deliv-head))
+                                        (not (contains? trace-roots deliv-head))))
+                used-roots (or (:used-trace-roots state) #{})
+                all-roots (cond-> trace-roots
+                            (valid-sha256-hex? deliv-head) (conj deliv-head))
+                replay-hit? (boolean (some used-roots all-roots))
                 pred-fn (:pred/fn dp)
                 pred-res (cond
                            (not (and (map? deliverable) (seq deliverable)))
@@ -525,8 +557,11 @@
                            (seq missing-keys)
                            {:ok? false :reason :missing-required-deliverable-keys :missing missing-keys}
 
-                           (< (count traces) min-traces)
-                           {:ok? false :reason :insufficient-traces :min-traces min-traces :actual (count traces)}
+                           (not traces-valid-shape?)
+                           {:ok? false :reason :invalid-traces}
+
+                           (< (count traces-seq) min-traces)
+                           {:ok? false :reason :insufficient-traces :min-traces min-traces :actual (count traces-seq)}
 
                            (fn? pred-fn)
                            (pred-fn deliverable)
@@ -539,7 +574,12 @@
                :state (-> state (inc-diag :deliverable-rejected) (inc-diag :trace-consent-denied))
                :effects [{:effect :diagnose :reason :trace-consent-denied :bounty-id bounty-id}]}
 
-              (and req-traces? (empty? traces))
+              (not traces-valid-shape?)
+              {:ok? false :error :invalid-traces
+               :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :invalid-traces :bounty-id bounty-id}]}
+
+              (and req-traces? (empty? traces-seq))
               {:ok? false :error :missing-required-traces
                :state (inc-diag state :deliverable-rejected)
                :effects [{:effect :diagnose :reason :missing-required-traces :bounty-id bounty-id}]}
@@ -549,6 +589,26 @@
                :state (inc-diag state :deliverable-rejected)
                :effects [{:effect :diagnose :reason :deliverable-rejected
                           :bounty-id bounty-id :detail pred-res}]}
+
+              actor-mismatch?
+              {:ok? false :error :trace-actor-mismatch
+               :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :trace-actor-mismatch :bounty-id bounty-id}]}
+
+              bounty-mismatch?
+              {:ok? false :error :trace-bounty-mismatch
+               :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :trace-bounty-mismatch :bounty-id bounty-id}]}
+
+              head-mismatch?
+              {:ok? false :error :trace-head-mismatch
+               :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :trace-head-mismatch :bounty-id bounty-id}]}
+
+              replay-hit?
+              {:ok? false :error :trace-replay-rejected
+               :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :trace-replay-rejected :bounty-id bounty-id :roots all-roots}]}
 
               :else
               (let [split (compute-escrow-split (get-in b [:bounty/escrow :amount-ech])
@@ -561,11 +621,13 @@
                             (update-in [:bounties bounty-id] assoc
                                        :status :settled
                                        :deliverable deliverable
-                                       :traces (when req-traces? (vec traces))
+                                       :traces (when req-traces? traces-seq)
+                                       :trace-roots all-roots
                                        :settled-epoch ep
                                        :locked-ech 0
                                        :payout-ech payout
                                        :take-burned-ech burned)
+                            (update :used-trace-roots (fnil into #{}) all-roots)
                             (update-in [:totals :locked-ech] - amt)
                             (update-in [:totals :settled-ech] (fnil + 0) payout)
                             (update-in [:totals :burned-ech] (fnil + 0) burned))

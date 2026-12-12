@@ -75,17 +75,39 @@
                 :reward-b 1000
                 :take-bps 500})]
       (is (true? (:ok? res)))
+      (is (= 6 (:wire-caps-resolved-count res)))
       (is (= :passed (get-in res [:agent-a :meta-result :outcome])))
+      (is (= :passed (get-in res [:agent-a-helper :meta-result :outcome])))
       (is (= :passed (get-in res [:agent-b :meta-result :outcome])))
+      ;; Distinct helper episode trace vs initial onboarding trace
+      (is (not= (get-in res [:agent-a :trace-v3 :trace/deliverable-cid])
+                (get-in res [:agent-a-helper :trace-v3 :trace/deliverable-cid])))
       ;; Non-consenting agent MUST be rejected fail-closed with zero traces retained
       (is (false? (get-in res [:no-consent-probe :claim-ok?])))
       (is (= :claimant-ineligible (get-in res [:no-consent-probe :error])))
       (is (empty? (get-in res [:no-consent-probe :trace :events])))
       (is (pos? (get-in res [:no-consent-probe :trace :dropped-no-consent])))
-      ;; Agent A verified hash-chained trace anchored to head-hash
+      ;; Negative M1 + Axiom seq 2164 LOW probes fail closed cleanly
+      (is (false? (get-in res [:m1-probes :replay :ok?])))
+      (is (= :trace-replay-rejected (get-in res [:m1-probes :replay :error])))
+      (is (false? (get-in res [:m1-probes :head-mismatch :ok?])))
+      (is (= :trace-head-mismatch (get-in res [:m1-probes :head-mismatch :error])))
+      (is (false? (get-in res [:m1-probes :actor-spoof :ok?])))
+      (is (= :trace-actor-mismatch (get-in res [:m1-probes :actor-spoof :error])))
+      (is (false? (get-in res [:m1-probes :string-traces :ok?])))
+      (is (= :invalid-traces (get-in res [:m1-probes :string-traces :error])))
+      (is (false? (get-in res [:m1-probes :false-key :ok?])))
+      (is (= :deliverable-rejected (get-in res [:m1-probes :false-key :error])))
+      ;; Agent A & Agent A helper & Agent B verified hash-chained traces anchored to head-hash
       (is (true? (meta-harness/verify-trace-chain?
                   (get-in res [:agent-a :meta-result :trace :events])
                   (get-in res [:agent-a :meta-result :trace :head-hash]))))
+      (is (true? (meta-harness/verify-trace-chain?
+                  (get-in res [:agent-a-helper :meta-result :trace :events])
+                  (get-in res [:agent-a-helper :meta-result :trace :head-hash]))))
+      (is (true? (meta-harness/verify-trace-chain?
+                  (get-in res [:agent-b :meta-result :trace :events])
+                  (get-in res [:agent-b :meta-result :trace :head-hash]))))
       ;; Agent B was assisted by Agent A (NOT bootstrap greeter) over real Bitecho welcome-01 envelopes
       (is (= (get-in res [:agent-a :pubkey])
              (get-in res [:agent-b :assisted-by-pubkey])))
@@ -120,6 +142,10 @@
                       total-in (+ reward-a reward-helper reward-b)
                       totals (get-in res [:market-state :totals])]
                   (and (true? (:ok? res))
+                       (= 6 (:wire-caps-resolved-count res))
+                       (not= (get-in res [:agent-a :trace-v3 :trace/deliverable-cid])
+                             (get-in res [:agent-a-helper :trace-v3 :trace/deliverable-cid]))
+                       (= :trace-replay-rejected (get-in res [:m1-probes :replay :error]))
                        (zero? (:locked-ech totals))
                        (= total-in (+ (:settled-ech totals) (:burned-ech totals)))
                        (false? (get-in res [:no-consent-probe :claim-ok?]))
@@ -127,6 +153,9 @@
                        (meta-harness/verify-trace-chain?
                         (get-in res [:agent-a :meta-result :trace :events])
                         (get-in res [:agent-a :meta-result :trace :head-hash]))
+                       (meta-harness/verify-trace-chain?
+                        (get-in res [:agent-a-helper :meta-result :trace :events])
+                        (get-in res [:agent-a-helper :meta-result :trace :head-hash]))
                        (meta-harness/verify-trace-chain?
                         (get-in res [:agent-b :meta-result :trace :events])
                         (get-in res [:agent-b :meta-result :trace :head-hash]))))))
