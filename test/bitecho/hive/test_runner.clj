@@ -19,6 +19,7 @@
             [bitecho.hive.path-coverage-test]
             [bitecho.hive.relay-defense-sim-test]
             [bitecho.hive.rl-env-test]
+            [bitecho.hive.rlvr-export-test]
             [bitecho.hive.rolling-upgrade-sim-test]
             [bitecho.hive.seed-to-round-test]
             [bitecho.hive.sim-fabric-test]
@@ -54,6 +55,7 @@
    'bitecho.hive.arena-bounty-test
    'bitecho.hive.relay-defense-sim-test
    'bitecho.hive.rl-env-test
+   'bitecho.hive.rlvr-export-test
    'bitecho.hive.rolling-upgrade-sim-test
    'bitecho.hive.top-loop-test
    'bitecho.hive.genesis-test

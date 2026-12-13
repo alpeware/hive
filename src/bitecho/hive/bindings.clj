@@ -169,37 +169,79 @@
 ;; =============================================================================
 
 (defn make-einsum-port
-  "Creates an `IIntelligencePort` binding to `clj-einsum` Gemma 4 E2B-it.
-   Defaults to `:uop-intel` GPU backend, `:int4` precision, `:thinking false` (no `<|think|>`).
-   Adapts `clj-einsum`'s 2-arity `generate-new-text-string [session prompt]` to
-   Mealy M2's canonical 1-arity `generate! [this req] -> {:text ... :model-ms ...}`.
+  "Creates an `IIntelligencePort` binding to `clj-einsum` Gemma 4 E2B-it / E4B-it.
+   Defaults to persistent `init-agent-vram-session` (multi-turn DeviceArena reuse across
+   `:uop-intel` and `:uop-rocm`), `:int4` precision, `:thinking false`.
+   Adapts `clj-einsum`'s `generate-new-tokens-and-text` (or 2-arity `generate-new-text-string`)
+   to Mealy M2's canonical 1-arity `generate! [this req] -> {:text ... :model-ms ...}`.
    Accepts injectable `:init-fn`, `:gen-fn`, `:close-fn` for hermetic testing."
   [opts]
   (let [session-atom (atom nil)
+        diag-atom (atom {:arena-reinits 0})
         model (resolve-einsum-model (:model opts))
         backend (keyword (or (:einsum-backend opts) (:backend opts) :uop-intel))
         precision (keyword (or (:precision opts) :int4))
         max-new-tokens (long (or (:max-new-tokens opts) 96))
+        max-seq-len (long (or (:max-seq-len opts) 2048))
         temperature (double (or (:temperature opts) 0.4))
         top-k (long (or (:top-k opts) 20))
-        rep-pen (double (or (:repetition-penalty opts) 1.15))]
+        rep-pen (double (or (:repetition-penalty opts) 1.15))
+        auto-reinit? (if (contains? opts :auto-reinit-on-closed-arena?)
+                       (boolean (:auto-reinit-on-closed-arena? opts))
+                       true)
+        init-session! (fn []
+                        (let [init-fn (or (:init-fn opts)
+                                          (try (requiring-resolve 'einsum.models.gemma4.runtime/init-agent-vram-session)
+                                               (catch Exception _ nil))
+                                          (requiring-resolve 'einsum.models.gemma4.runtime/init-inference-session))]
+                          (init-fn {:model model
+                                    :backend backend
+                                    :precision precision
+                                    :method :kv-cache
+                                    :max-seq-len max-seq-len
+                                    :max-new-tokens max-new-tokens
+                                    :temperature temperature
+                                    :top-k top-k
+                                    :repetition-penalty rep-pen
+                                    :thinking false
+                                    :quiet true
+                                    :profile false})))
+        close-sess! (fn [sess]
+                      (when sess
+                        (when-let [close-fn (or (:close-fn opts)
+                                                (try (requiring-resolve 'einsum.models.gemma4.runtime/close-agent-session!)
+                                                     (catch Exception _ nil)))]
+                          (try (close-fn sess) (catch Exception _ nil)))))
+        run-gen! (fn [sess prompt]
+                   (let [gen-fn (or (:gen-fn opts)
+                                    (try (requiring-resolve 'einsum.models.gemma4.runtime/generate-new-tokens-and-text)
+                                         (catch Exception _ nil))
+                                    (requiring-resolve 'einsum.models.gemma4.runtime/generate-new-text-string))]
+                     (gen-fn sess prompt)))
+        closed-arena-ex? (fn [^Throwable e]
+                           (let [m (or (.getMessage e) "")]
+                             (or (str/includes? m "closed DeviceArena")
+                                 (str/includes? m "DeviceArena"))))
+        format-out (fn [raw ms reinits]
+                     (let [m (if (map? raw) raw {:text (str (or raw ""))})
+                           pt (:prompt-tokens m)
+                           nt (:new-tokens m)
+                           real-split? (and (number? pt) (number? nt))]
+                       (cond-> {:text (str (or (:text m) ""))
+                                :model (str "clj-einsum/" (name backend) "/" (name precision))
+                                :model-ms ms
+                                :arena-reinits reinits}
+                         real-split? (assoc :prompt-tokens (long pt)
+                                            :new-tokens (long nt)
+                                            :token-accounting :real)
+                         (number? (:decode-tok-s m)) (assoc :decode-tok-s (double (:decode-tok-s m)))
+                         (pos? reinits) (assoc :diagnostics [{:effect :diagnose
+                                                              :reason :einsum-arena-reinitialized
+                                                              :count reinits}]))))]
     (reify intel-port/IIntelligencePort
       (start-session! [this _start-opts]
         (when-not @session-atom
-          (let [init-fn (or (:init-fn opts)
-                            (requiring-resolve 'einsum.models.gemma4.runtime/init-inference-session))
-                sess (init-fn {:model model
-                               :backend backend
-                               :precision precision
-                               :method :kv-cache
-                               :max-new-tokens max-new-tokens
-                               :temperature temperature
-                               :top-k top-k
-                               :repetition-penalty rep-pen
-                               :thinking false
-                               :quiet true
-                               :profile false})]
-            (reset! session-atom sess)))
+          (reset! session-atom (init-session!)))
         this)
 
       (generate! [_ req]
@@ -207,22 +249,25 @@
               _ (when-not sess
                   (throw (ex-info "Einsum intelligence port not started (call start-session! first)"
                                   {:model model :backend backend})))
-              gen-fn (or (:gen-fn opts)
-                         (requiring-resolve 'einsum.models.gemma4.runtime/generate-new-text-string))
               t0 (System/nanoTime)
-              txt (gen-fn sess (:prompt req))
+              raw (try
+                    (run-gen! sess (:prompt req))
+                    (catch Exception e
+                      (if (and auto-reinit? (closed-arena-ex? e))
+                        (do
+                          (close-sess! sess)
+                          (let [fresh (init-session!)]
+                            (reset! session-atom fresh)
+                            (swap! diag-atom update :arena-reinits inc)
+                            (run-gen! fresh (:prompt req))))
+                        (throw e))))
               ms (/ (- (System/nanoTime) t0) 1e6)]
-          {:text (str (or txt ""))
-           :model (str "clj-einsum/" (name backend) "/" (name precision))
-           :model-ms ms}))
+          (format-out raw ms (:arena-reinits @diag-atom))))
 
       (stop-session! [_]
         (when-let [sess @session-atom]
           (reset! session-atom nil)
-          (when-let [close-fn (or (:close-fn opts)
-                                  (try (requiring-resolve 'einsum.models.gemma4.runtime/close-agent-session!)
-                                       (catch Exception _ nil)))]
-            (try (close-fn sess) (catch Exception _ nil))))
+          (close-sess! sess))
         nil))))
 
 ;; =============================================================================
