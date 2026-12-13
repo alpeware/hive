@@ -953,12 +953,9 @@
                                                 :kp worker-kp
                                                 :tag "live-future"
                                                 :ts-ms (+ submit-wall-ms 5000)})
-          early-live-tr (make-signed-trace db {:bounty-id "bounty-live-clock-1"
-                                               :scenario-id "scen-live-1"
-                                               :actor-id "live-worker"
-                                               :kp worker-kp
-                                               :tag "live-retroactive"
-                                               :ts-ms (- cap-wall-ms 1000)})
+          early-live-tr (:trace (bm/sign-trace-record-v3
+                                 (assoc live-tr :trace/timestamp-ms (- cap-wall-ms 1000))
+                                 (:private worker-kp)))
           st0 (bm/init-market-bounty-state)
           st1 (:state (bm/step-bounty st0 {:type :create-bounty :bounty bounty :current-epoch cap-epoch} db))
           st2 (:state (bm/step-bounty st1 {:type :claim-bounty
@@ -1006,7 +1003,89 @@
                                            :traces [live-tr]
                                            :current-epoch submit-epoch
                                            :now-ms submit-wall-ms
-                                           :time-config time-cfg} db)]
+                                           :time-config time-cfg} db)
+          ;; Axiom 527d920e M1 fail-closed host time-config/now-ms/epoch probes (never vacuous or throwing)
+          dur0-res (bm/step-bounty st2 {:type :submit-deliverable
+                                        :bounty-id "bounty-live-clock-1"
+                                        :claimant-pubkey worker-pk
+                                        :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid early-live-tr)}
+                                        :traces [early-live-tr]
+                                        :current-epoch submit-epoch
+                                        :time-config {:genesis-ts-ms 0 :epoch-duration-ms 0}} db)
+          str-dur-res (bm/step-bounty st2 {:type :submit-deliverable
+                                           :bounty-id "bounty-live-clock-1"
+                                           :claimant-pubkey worker-pk
+                                           :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                           :traces [live-tr]
+                                           :current-epoch submit-epoch
+                                           :time-config {:epoch-duration-ms "1000"}} db)
+          float-dur-res (bm/step-bounty st2 {:type :submit-deliverable
+                                             :bounty-id "bounty-live-clock-1"
+                                             :claimant-pubkey worker-pk
+                                             :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                             :traces [live-tr]
+                                             :current-epoch submit-epoch
+                                             :time-config {:epoch-duration-ms 1.5}} db)
+          overflow-ep-res (bm/step-bounty st2 {:type :submit-deliverable
+                                               :bounty-id "bounty-live-clock-1"
+                                               :claimant-pubkey worker-pk
+                                               :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                               :traces [live-tr]
+                                               :current-epoch 9223372036854775807
+                                               :time-config time-cfg} db)
+          bad-now-res (bm/step-bounty st2 {:type :submit-deliverable
+                                           :bounty-id "bounty-live-clock-1"
+                                           :claimant-pubkey worker-pk
+                                           :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                           :traces [live-tr]
+                                           :current-epoch submit-epoch
+                                           :now-ms "not-an-int"} db)
+          bad-ep-res (bm/step-bounty st2 {:type :submit-deliverable
+                                          :bounty-id "bounty-live-clock-1"
+                                          :claimant-pubkey worker-pk
+                                          :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                          :traces [live-tr]
+                                          :current-epoch "256010"} db)
+          verify-nil-now (bm/verify-trace-record-v3 db live-tr
+                                                    {:bounty-id "bounty-live-clock-1"
+                                                     :actor-pubkey worker-pk
+                                                     :required-scope :subnet-only
+                                                     :consent-cap-cids #{(valid-cid "a")}})
+          ;; Axiom 527d920e L1 strict typing residuals
+          neg-tok-res (bm/step-bounty st2 {:type :submit-deliverable
+                                           :bounty-id "bounty-live-clock-1"
+                                           :claimant-pubkey worker-pk
+                                           :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                           :traces [(assoc live-tr :trace/thinking-tokens -5)]
+                                           :current-epoch submit-epoch
+                                           :now-ms submit-wall-ms
+                                           :time-config time-cfg} db)
+          bad-tc-res (bm/step-bounty st2 {:type :submit-deliverable
+                                          :bounty-id "bounty-live-clock-1"
+                                          :claimant-pubkey worker-pk
+                                          :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                          :traces [(assoc live-tr :trace/tool-calls ["bad-string"])]
+                                          :current-epoch submit-epoch
+                                          :now-ms submit-wall-ms
+                                          :time-config time-cfg} db)
+          bad-build-res (bm/build-trace-record-v3 db {:scenario-id "scen-live-1"
+                                                      :actor-id "live-worker"
+                                                      :actor-pubkey worker-pk
+                                                      :harness 123
+                                                      :timestamp-ms trace-wall-ms})
+          ;; Axiom 527d920e L2 project-resolved-capability non-integer host arg checks
+          bad-proj-ep (bm/project-resolved-capability (bm/init-capability-db) wire-traces-resp {:epoch "bad"})
+          bad-proj-exp (bm/project-resolved-capability (bm/init-capability-db) wire-traces-resp
+                                                       {:epoch 10 :expected {:cap/burn-floor "0"}})
+          ;; Axiom 527d920e L3 future-dated cap excluded from consent & claim eligibility
+          db-fut (:db (bm/transact-capability
+                       (bm/init-capability-db)
+                       {:cap/id "cap-fut-tr" :cap/cid (valid-cid "c") :agent/id "live-worker"
+                        :agent/pubkey worker-pk :cap/kind :capability/traces
+                        :cap/scope :subnet-only :cap/epoch 256000
+                        :cap/timestamp-ms (+ submit-wall-ms 60000)}))
+          fut-consent (bm/validate-trace-collection-consent db-fut worker-pk :subnet-only
+                                                            {:now-ms submit-wall-ms :time-config time-cfg})]
       (is (false? (:ok? burn-mismatch)))
       (is (= :wire-capability-mismatch (:error burn-mismatch)))
       (is (true? (:ok? p1)))
@@ -1020,4 +1099,30 @@
       (is (false? (:ok? future-live-res)))
       (is (= :trace-timestamp-invalid (:error future-live-res)))
       (is (true? (:ok? ok-live-res)))
-      (is (= :settled (get-in ok-live-res [:state :bounties "bounty-live-clock-1" :status]))))))
+      (is (= :settled (get-in ok-live-res [:state :bounties "bounty-live-clock-1" :status])))
+      (is (false? (:ok? dur0-res)))
+      (is (= :invalid-time-config (:error dur0-res)))
+      (is (false? (:ok? str-dur-res)))
+      (is (= :invalid-time-config (:error str-dur-res)))
+      (is (false? (:ok? float-dur-res)))
+      (is (= :invalid-time-config (:error float-dur-res)))
+      (is (false? (:ok? overflow-ep-res)))
+      (is (= :invalid-time-config (:error overflow-ep-res)))
+      (is (false? (:ok? bad-now-res)))
+      (is (= :invalid-now-ms (:error bad-now-res)))
+      (is (false? (:ok? bad-ep-res)))
+      (is (= :invalid-epoch (:error bad-ep-res)))
+      (is (false? (:ok? verify-nil-now)))
+      (is (= :invalid-now-ms (:error verify-nil-now)))
+      (is (false? (:ok? neg-tok-res)))
+      (is (= :invalid-traces (:error neg-tok-res)))
+      (is (false? (:ok? bad-tc-res)))
+      (is (= :invalid-traces (:error bad-tc-res)))
+      (is (false? (:ok? bad-build-res)))
+      (is (= :invalid-trace-record (:error bad-build-res)))
+      (is (false? (:ok? bad-proj-ep)))
+      (is (= :invalid-epoch (:error bad-proj-ep)))
+      (is (false? (:ok? bad-proj-exp)))
+      (is (= :invalid-expected-capability (:error bad-proj-exp)))
+      (is (false? (:ok? fut-consent)))
+      (is (= :trace-consent-required (:error fut-consent))))))

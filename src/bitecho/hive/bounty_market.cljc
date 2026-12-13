@@ -13,16 +13,43 @@
             [datalog.query :as q]
             [mealy.meta.harness :as meta-harness]))
 
+(defn validate-time-config
+  "Validates explicit `:time-config` (`{:genesis-ts-ms >=0 :epoch-duration-ms >0}`),
+   returning `{:ok? true :config {:genesis-ts-ms ... :epoch-duration-ms ...}}` or
+   fail-closed `{:ok? false :error :invalid-time-config ...}`."
+  [time-config]
+  (cond
+    (nil? time-config)
+    {:ok? true :config {:genesis-ts-ms 0 :epoch-duration-ms 1000}}
+
+    (not (map? time-config))
+    {:ok? false :error :invalid-time-config
+     :diagnose {:effect :diagnose :reason :invalid-time-config}}
+
+    :else
+    (let [gen (if (contains? time-config :genesis-ts-ms) (:genesis-ts-ms time-config) 0)
+          dur (if (contains? time-config :epoch-duration-ms) (:epoch-duration-ms time-config) 1000)]
+      (if (and (integer? gen) (>= gen 0)
+               (integer? dur) (pos? dur))
+        {:ok? true :config {:genesis-ts-ms (long gen) :epoch-duration-ms (long dur)}}
+        {:ok? false :error :invalid-time-config
+         :diagnose {:effect :diagnose :reason :invalid-time-config}}))))
+
 (defn epoch->ms
-  "Maps a Bitecho ledger `epoch` to milliseconds using explicit `time-config`
-   (`{:genesis-ts-ms ... :epoch-duration-ms ...}`, e.g. live ~10s epochs + wall-clock genesis),
-   defaulting to `(* epoch 1000)` for deterministic in-memory suites."
+  "Maps a non-negative integer Bitecho `epoch` to milliseconds using validated
+   `time-config` (`epoch-duration-ms > 0`, `genesis-ts-ms >= 0`), returning `nil` on
+   invalid types or 64-bit overflow."
   ([epoch] (epoch->ms epoch nil))
-  ([epoch {:keys [genesis-ts-ms epoch-duration-ms]}]
-   (let [ep (long (or epoch 0))
-         dur (long (or epoch-duration-ms 1000))
-         gen-ts (long (or genesis-ts-ms 0))]
-     (+ gen-ts (* ep dur)))))
+  ([epoch time-config]
+   (let [v (validate-time-config time-config)]
+     (when (and (:ok? v) (integer? epoch) (>= epoch 0))
+       (let [{:keys [genesis-ts-ms epoch-duration-ms]} (:config v)]
+         (try
+           #?(:clj  (Math/addExact (long genesis-ts-ms)
+                                   (Math/multiplyExact (long epoch) (long epoch-duration-ms)))
+              :cljs (let [p (+ genesis-ts-ms (* epoch epoch-duration-ms))]
+                      (when (<= p js/Number.MAX_SAFE_INTEGER) p)))
+           (catch #?(:clj Exception :cljs :default) _ nil)))))))
 
 ;; =============================================================================
 ;; 1. Constants & Predicates
@@ -172,7 +199,8 @@
    When `:expected` is provided, cross-checks resolved `cap-id`, `provider`,
    `kind`, `scope`, `subnet`, `price-echo`, `burn-floor`, and `agent-id`."
   [db resolve-resp {:keys [epoch timestamp-ms expected]}]
-  (let [res-cid (when (map? resolve-resp) (normalize-hex (get resolve-resp "cid")))
+  (let [ep (if (some? epoch) epoch 0)
+        res-cid (when (map? resolve-resp) (normalize-hex (get resolve-resp "cid")))
         cap-rec (when (map? resolve-resp) (get resolve-resp "capability"))
         res-md (when (map? cap-rec) (parse-capability-metadata (:capability/metadata cap-rec)))
         res-cap-id (:capability/id cap-rec)
@@ -186,8 +214,27 @@
         exp-scope (when (some? (:cap/scope expected))
                     (normalize-trace-scope (:cap/scope expected)))
         exp-provider (when (some? (:agent/pubkey expected))
-                       (normalize-hex (:agent/pubkey expected)))]
+                       (normalize-hex (:agent/pubkey expected)))
+        exp-valid? (or (nil? expected)
+                       (and (map? expected)
+                            (or (not (contains? expected :cap/price-ech))
+                                (and (integer? (:cap/price-ech expected)) (>= (:cap/price-ech expected) 0)))
+                            (or (not (contains? expected :cap/burn-floor))
+                                (and (integer? (:cap/burn-floor expected)) (>= (:cap/burn-floor expected) 0)))))]
     (cond
+      (or (not (integer? ep)) (< ep 0))
+      {:ok? false :error :invalid-epoch
+       :diagnose {:effect :diagnose :reason :invalid-epoch}}
+
+      (and (some? timestamp-ms)
+           (or (not (integer? timestamp-ms)) (<= timestamp-ms 0)))
+      {:ok? false :error :invalid-timestamp
+       :diagnose {:effect :diagnose :reason :invalid-timestamp}}
+
+      (not exp-valid?)
+      {:ok? false :error :invalid-expected-capability
+       :diagnose {:effect :diagnose :reason :invalid-expected-capability}}
+
       (or (not (map? resolve-resp))
           (not (true? (get resolve-resp "ok")))
           (not (valid-sha256-hex? res-cid))
@@ -225,7 +272,7 @@
                                                   :cap/price-ech (long res-price)
                                                   :cap/burn-floor (long res-burn)
                                                   :cap/subnet-id res-subnet
-                                                  :cap/epoch (long (or epoch 0))}
+                                                  :cap/epoch (long ep)}
                                            (some? timestamp-ms) (assoc :cap/timestamp-ms (long timestamp-ms))))]
         (if-not (:ok? proj)
           proj
@@ -258,7 +305,8 @@
 
 (defn validate-trace-collection-consent
   "Fail-closed check verifying that `agent-pubkey` currently holds an active,
-   non-revoked `:capability/traces` fact covering `required-scope`."
+   non-revoked `:capability/traces` fact covering `required-scope` (and not future-dated
+   relative to `:now-ms` when explicitly provided)."
   ([db agent-pubkey]
    (validate-trace-collection-consent db agent-pubkey :subnet-only nil))
   ([db agent-pubkey required-scope]
@@ -266,7 +314,9 @@
   ([db agent-pubkey required-scope opts]
    (let [pub (normalize-hex agent-pubkey)
          raw-scope (:required-scope {:required-scope required-scope})
-         req-scope (normalize-trace-scope (if (nil? raw-scope) :subnet-only raw-scope))]
+         req-scope (normalize-trace-scope (if (nil? raw-scope) :subnet-only raw-scope))
+         raw-now (:now-ms opts)
+         tc-res (validate-time-config (:time-config opts))]
      (cond
        (not (valid-spki-pubkey? pub))
        {:ok? false :error :invalid-pubkey
@@ -276,8 +326,16 @@
        {:ok? false :error :invalid-trace-scope
         :diagnose {:effect :diagnose :reason :trace-consent-denied :error :invalid-trace-scope :required-scope raw-scope}}
 
+       (not (:ok? tc-res))
+       tc-res
+
+       (and (some? raw-now) (or (not (integer? raw-now)) (< raw-now 0)))
+       {:ok? false :error :invalid-now-ms
+        :diagnose {:effect :diagnose :reason :invalid-now-ms}}
+
        :else
-       (let [now-ms (long (or (:now-ms opts) 1000))
+       (let [now-ms (long (if (some? raw-now) raw-now 1000))
+             time-cfg (:config tc-res)
              q-res (q/q db {:find '[?cid ?scope]
                             :in '[$ ?pk]
                             :where '[[?c :entity/type :agent/capability]
@@ -290,7 +348,20 @@
                          :now-ms-fn (constantly now-ms)})
              matching (when (:ok? q-res)
                         (->> (:results q-res)
-                             (filter (fn [[_cid offered]] (scope-allows? offered req-scope)))
+                             (filter (fn [[cid offered]]
+                                       (and (scope-allows? offered req-scope)
+                                            (or (nil? raw-now)
+                                                (let [cf (q/pull db [:cap/epoch :cap/timestamp-ms]
+                                                                 [:bitecho/cid (normalize-hex cid)])
+                                                      cap-ts (:cap/timestamp-ms cf)
+                                                      bound (cond
+                                                              (integer? cap-ts) cap-ts
+                                                              (:enforce-cap-not-after? opts)
+                                                              (when (integer? (:cap/epoch cf))
+                                                                (epoch->ms (:cap/epoch cf) time-cfg))
+                                                              :else nil)]
+                                                  (or (nil? bound)
+                                                      (<= (long bound) (long raw-now))))))))
                              (sort-by first)
                              vec))
              first-match (first matching)]
@@ -318,7 +389,9 @@
                            (boolean (:require-trace-consent? opts))
                            true)
          raw-scope (:trace-scope opts)
-         trace-scope (normalize-trace-scope (if (nil? raw-scope) :subnet-only raw-scope))]
+         trace-scope (normalize-trace-scope (if (nil? raw-scope) :subnet-only raw-scope))
+         raw-now (:now-ms opts)
+         tc-res (validate-time-config (:time-config opts))]
      (cond
        (not (and (map? demand-query)
                  (vector? (:find demand-query))
@@ -331,8 +404,15 @@
        {:ok? false :error :invalid-trace-scope
         :diagnose {:effect :diagnose :reason :invalid-trace-scope :trace-scope raw-scope}}
 
+       (not (:ok? tc-res))
+       tc-res
+
+       (and (some? raw-now) (or (not (integer? raw-now)) (< raw-now 0)))
+       {:ok? false :error :invalid-now-ms
+        :diagnose {:effect :diagnose :reason :invalid-now-ms}}
+
        :else
-       (let [now-ms (long (or (:now-ms opts) 1000))
+       (let [now-ms (long (if (some? raw-now) raw-now 1000))
              q-res (q/q db demand-query (cond-> {:now-ms-fn (constantly now-ms)}
                                           (seq (:inputs opts)) (assoc :inputs (:inputs opts))))]
          (if-not (:ok? q-res)
@@ -355,7 +435,9 @@
                            (if-not require-traces?
                              (update acc :eligible conj cand)
                              (let [c-res (validate-trace-collection-consent
-                                          db (:agent/pubkey cand) trace-scope {:now-ms now-ms})]
+                                          db (:agent/pubkey cand) trace-scope
+                                          (cond-> {:time-config (:config tc-res)}
+                                            (some? raw-now) (assoc :now-ms raw-now)))]
                                (if (:ok? c-res)
                                  (update acc :eligible conj
                                          (assoc cand :consent-cap-cid (:consent-cap-cid c-res)))
@@ -440,61 +522,80 @@
    so chained traces are always Ed25519-signed (unless `:allow-unsigned? true`)."
   [db {:keys [scenario-id actor-id actor-pubkey trace-scope harness model
               prompt thinking-tokens tool-calls deliverable-cid timestamp-ms
-              bounty-id events private-key allow-unsigned?]}]
-  (let [consent (validate-trace-collection-consent db actor-pubkey (normalize-trace-scope (or trace-scope :subnet-only))
-                                                   {:now-ms timestamp-ms})]
-    (if-not (:ok? consent)
-      consent
-      (let [evs (when (some? events) (when (sequential? events) (vec events)))
-            inferred-root (or (normalize-hex deliverable-cid)
-                              (when (seq evs) (normalize-hex (:hash (last evs)))))
-            chain-ok? (or (nil? events)
-                          (and (sequential? evs)
-                               (seq evs)
-                               (every? map? evs)
-                               (valid-sha256-hex? inferred-root)
-                               (not= inferred-root genesis-prev-hash-hex)
-                               (meta-harness/verify-trace-chain? evs inferred-root)))]
-        (cond
-          (or (not (string? scenario-id)) (str/blank? scenario-id)
-              (not (string? actor-id)) (str/blank? actor-id)
-              (not (integer? timestamp-ms))
-              (<= (long timestamp-ms) 0))
-          {:ok? false :error :invalid-trace-record
-           :diagnose {:effect :diagnose :reason :invalid-trace-record}}
+              bounty-id events private-key allow-unsigned? time-config]}]
+  (let [tc-res (validate-time-config time-config)
+        harness-val (if (nil? harness) "unknown" harness)
+        model-val (if (nil? model) "unknown" model)
+        prompt-val (if (nil? prompt) "" prompt)
+        tool-calls-val (if (nil? tool-calls) [] tool-calls)
+        meta-valid? (and (string? scenario-id) (not (str/blank? scenario-id))
+                         (string? actor-id) (not (str/blank? actor-id))
+                         (integer? timestamp-ms) (pos? timestamp-ms)
+                         (string? harness-val) (not (str/blank? harness-val))
+                         (string? model-val) (not (str/blank? model-val))
+                         (string? prompt-val)
+                         (or (nil? thinking-tokens)
+                             (and (integer? thinking-tokens) (>= thinking-tokens 0)))
+                         (vector? tool-calls-val)
+                         (every? map? tool-calls-val))]
+    (cond
+      (not (:ok? tc-res))
+      tc-res
 
-          (not chain-ok?)
-          {:ok? false :error :trace-chain-invalid
-           :diagnose {:effect :diagnose :reason :trace-chain-invalid}}
+      (not meta-valid?)
+      {:ok? false :error :invalid-trace-record
+       :diagnose {:effect :diagnose :reason :invalid-trace-record}}
 
-          (and (some? events) (not allow-unsigned?) (nil? private-key))
-          {:ok? false :error :invalid-trace-signature-input
-           :diagnose {:effect :diagnose :reason :missing-private-key-for-signed-trace}}
+      :else
+      (let [consent (validate-trace-collection-consent db actor-pubkey (normalize-trace-scope (or trace-scope :subnet-only))
+                                                       {:now-ms timestamp-ms :time-config (:config tc-res)})]
+        (if-not (:ok? consent)
+          consent
+          (let [evs (when (some? events) (when (sequential? events) (vec events)))
+                inferred-root (or (normalize-hex deliverable-cid)
+                                  (when (seq evs) (normalize-hex (:hash (last evs)))))
+                chain-ok? (or (nil? events)
+                              (and (sequential? evs)
+                                   (seq evs)
+                                   (every? map? evs)
+                                   (valid-sha256-hex? inferred-root)
+                                   (not= inferred-root genesis-prev-hash-hex)
+                                   (meta-harness/verify-trace-chain? evs inferred-root)))]
+            (cond
+              (not chain-ok?)
+              {:ok? false :error :trace-chain-invalid
+               :diagnose {:effect :diagnose :reason :trace-chain-invalid}}
 
-          :else
-          (let [base (cond-> {:trace/version 3
-                              :trace/scenario-id scenario-id
-                              :trace/actor-id actor-id
-                              :trace/actor-pubkey (:agent/pubkey consent)
-                              :trace/consent-cap-cid (:consent-cap-cid consent)
-                              :trace/scope (normalize-trace-scope (:scope consent))
-                              :trace/harness (str (or harness "unknown"))
-                              :trace/model (str (or model "unknown"))
-                              :trace/prompt (str (or prompt ""))
-                              :trace/thinking-tokens thinking-tokens
-                              :trace/tool-calls (vec (or tool-calls []))
-                              :trace/deliverable-cid inferred-root
-                              :trace/timestamp-ms (long timestamp-ms)}
-                       (some? bounty-id) (assoc :trace/bounty-id bounty-id)
-                       (some? evs) (assoc :trace/events evs))]
-            (if (some? private-key)
-              (sign-trace-record-v3 base private-key)
-              {:ok? true :trace base})))))))
+              (and (some? events) (not allow-unsigned?) (nil? private-key))
+              {:ok? false :error :invalid-trace-signature-input
+               :diagnose {:effect :diagnose :reason :missing-private-key-for-signed-trace}}
+
+              :else
+              (let [base (cond-> {:trace/version 3
+                                  :trace/scenario-id scenario-id
+                                  :trace/actor-id actor-id
+                                  :trace/actor-pubkey (:agent/pubkey consent)
+                                  :trace/consent-cap-cid (:consent-cap-cid consent)
+                                  :trace/scope (normalize-trace-scope (:scope consent))
+                                  :trace/harness harness-val
+                                  :trace/model model-val
+                                  :trace/prompt prompt-val
+                                  :trace/thinking-tokens thinking-tokens
+                                  :trace/tool-calls tool-calls-val
+                                  :trace/deliverable-cid inferred-root
+                                  :trace/timestamp-ms (long timestamp-ms)}
+                           (some? bounty-id) (assoc :trace/bounty-id bounty-id)
+                           (some? evs) (assoc :trace/events evs))]
+                (if (some? private-key)
+                  (sign-trace-record-v3 base private-key)
+                  {:ok? true :trace base})))))))))
 
 (defn verify-trace-record-v3
   "Verifies a submitted Trace v3 record fail-closed:
+   - Valid `time-config` and mandatory positive integer `now-ms`
    - `:trace/version` equals `3`, `:trace/actor-id` / `:trace/harness` / `:trace/model` non-blank strings,
-     `:trace/prompt` string, `:trace/tool-calls` vector, `:trace/scope` valid scope
+     `:trace/prompt` string, `:trace/tool-calls` vector of maps, `:trace/thinking-tokens` nil or >= 0 integer,
+     `:trace/scope` valid scope
    - `:trace/actor-pubkey` matches expected claimant pubkey
    - `:trace/bounty-id` is present and matches `bounty-id`
    - `:trace/scenario-id` is non-blank (and matches `expected-scenario-id` when pinned)
@@ -503,7 +604,8 @@
    - `:trace/events` is a non-empty valid `mealy.meta.harness` SHA-256 chain ending at `trace-root-cid`
    - `:trace/sig` is a valid Ed25519 signature by `actor-pubkey` over full `trace-attestation-payload`."
   [db tr {:keys [bounty-id actor-pubkey required-scope expected-scenario-id now-ms time-config consent-cap-cids]}]
-  (let [cpub (normalize-hex actor-pubkey)
+  (let [tc-res (validate-time-config time-config)
+        cpub (normalize-hex actor-pubkey)
         apub (when (map? tr) (normalize-hex (:trace/actor-pubkey tr)))
         tbid (:trace/bounty-id tr)
         tsid (:trace/scenario-id tr)
@@ -513,15 +615,25 @@
         root (trace-root-cid tr)
         evs (:trace/events tr)
         sig-hex (when (map? tr) (normalize-hex (:trace/sig tr)))
+        now-valid? (and (integer? now-ms) (pos? now-ms))
         active-cids (or consent-cap-cids
-                        (:matching-cap-cids (validate-trace-collection-consent db cpub required-scope {:now-ms now-ms}))
+                        (when (and (:ok? tc-res) now-valid?)
+                          (:matching-cap-cids (validate-trace-collection-consent
+                                               db cpub required-scope {:now-ms now-ms :time-config (:config tc-res)})))
                         #{})
         cap-fact (when (valid-sha256-hex? tcap)
                    (q/pull db [:cap/epoch :cap/timestamp-ms :cap/scope] [:bitecho/cid tcap]))
-        cap-bound-ms (or (:cap/timestamp-ms cap-fact)
-                         (when (integer? (:cap/epoch cap-fact))
-                           (epoch->ms (:cap/epoch cap-fact) time-config)))]
+        cap-bound-ms (when (:ok? tc-res)
+                       (or (:cap/timestamp-ms cap-fact)
+                           (when (integer? (:cap/epoch cap-fact))
+                             (epoch->ms (:cap/epoch cap-fact) (:config tc-res)))))]
     (cond
+      (not (:ok? tc-res))
+      {:ok? false :error :invalid-time-config :reason :invalid-time-config}
+
+      (not now-valid?)
+      {:ok? false :error :invalid-now-ms :reason :invalid-now-ms}
+
       (not (map? tr))
       {:ok? false :error :invalid-traces :reason :non-map-trace}
 
@@ -532,9 +644,10 @@
           (not (string? (:trace/model tr))) (str/blank? (:trace/model tr))
           (not (string? (:trace/prompt tr)))
           (not (vector? (:trace/tool-calls tr)))
+          (not (every? map? (:trace/tool-calls tr)))
           (not (or (nil? (:trace/thinking-tokens tr))
-                   (integer? (:trace/thinking-tokens tr))
-                   (string? (:trace/thinking-tokens tr)))))
+                   (and (integer? (:trace/thinking-tokens tr))
+                        (>= (:trace/thinking-tokens tr) 0)))))
       {:ok? false :error :invalid-traces :reason :invalid-trace-metadata}
 
       (not= cpub apub)
@@ -549,7 +662,7 @@
 
       (or (not (integer? ts-ms))
           (<= (long ts-ms) 0)
-          (and (integer? now-ms) (pos? (long now-ms)) (> (long ts-ms) (long now-ms))))
+          (> (long ts-ms) (long now-ms)))
       {:ok? false :error :trace-timestamp-invalid :reason :trace-timestamp-invalid}
 
       (or (not (valid-sha256-hex? tcap))
@@ -699,272 +812,295 @@
    `:create-bounty`, `:claim-bounty`, `:submit-deliverable`, `:refund-bounty`.
    Always returns `{:ok? bool :error kw-or-nil :state state' :effects [...]}`."
   [state {:keys [type bounty bounty-id claimant-pubkey deliverable traces current-epoch now-ms time-config] :as _ev} db]
-  (let [ep (long (or current-epoch 0))
-        resolve-now-ms (long (or now-ms (epoch->ms ep time-config)))]
-    (case type
-      :create-bounty
-      (let [v (validate-bounty bounty)]
-        (cond
-          (not (:ok? v))
-          {:ok? false :error (:error v) :state (inc-diag state :bounty-rejected)
-           :effects [(:diagnose v)]}
+  (let [tc-res (validate-time-config time-config)
+        ep-valid? (and (integer? current-epoch) (>= current-epoch 0))
+        now-valid? (or (nil? now-ms) (and (integer? now-ms) (pos? now-ms)))
+        computed-now (when (and ep-valid? (:ok? tc-res))
+                       (epoch->ms current-epoch (:config tc-res)))]
+    (cond
+      (not ep-valid?)
+      {:ok? false :error :invalid-epoch :state (inc-diag state :bounty-rejected)
+       :effects [{:effect :diagnose :reason :invalid-epoch :current-epoch current-epoch}]}
 
-          (contains? (:bounties state) (:bounty/id bounty))
-          (let [d {:effect :diagnose :reason :duplicate-bounty-id :bounty-id (:bounty/id bounty)}]
-            {:ok? false :error :duplicate-bounty-id :state (inc-diag state :bounty-rejected)
-             :effects [d]})
+      (or (not (:ok? tc-res)) (nil? computed-now))
+      {:ok? false :error :invalid-time-config :state (inc-diag state :bounty-rejected)
+       :effects [{:effect :diagnose :reason :invalid-time-config}]}
 
-          :else
-          (let [amt (long (get-in bounty [:bounty/escrow :amount-ech]))
-                entry (-> bounty
-                          (assoc :status :open
-                                 :locked-ech amt
-                                 :created-epoch ep
-                                 :payout-ech 0
-                                 :take-burned-ech 0
-                                 :refunded-ech 0
-                                 :claimant-pubkey nil
-                                 :deliverable nil))]
-            {:ok? true
-             :state (-> state
-                        (assoc-in [:bounties (:bounty/id bounty)] entry)
-                        (update-in [:totals :locked-ech] (fnil + 0) amt))
-             :effects [{:effect :bounty-created :bounty-id (:bounty/id bounty) :locked-ech amt}]})))
+      (not now-valid?)
+      {:ok? false :error :invalid-now-ms :state (inc-diag state :bounty-rejected)
+       :effects [{:effect :diagnose :reason :invalid-now-ms :now-ms now-ms}]}
 
-      :claim-bounty
-      (let [b (get-in state [:bounties bounty-id])
-            cpub (normalize-hex claimant-pubkey)]
-        (cond
-          (nil? b)
-          {:ok? false :error :bounty-not-found :state (inc-diag state :claim-rejected)
-           :effects [{:effect :diagnose :reason :bounty-not-found :bounty-id bounty-id}]}
-
-          (not= :open (:status b))
-          {:ok? false :error :bounty-not-open :state (inc-diag state :claim-rejected)
-           :effects [{:effect :diagnose :reason :bounty-not-open :bounty-id bounty-id :status (:status b)}]}
-
-          (>= ep (long (get-in b [:bounty/escrow :expires-epoch])))
-          {:ok? false :error :bounty-expired :state (inc-diag state :claim-rejected)
-           :effects [{:effect :diagnose :reason :bounty-expired :bounty-id bounty-id}]}
-
-          :else
-          (let [req-traces? (if (contains? b :bounty/require-trace-consent?)
-                              (boolean (:bounty/require-trace-consent? b))
-                              true)
-                t-scope (normalize-trace-scope (or (:bounty/trace-scope b) :subnet-only))
-                elig (query-eligible-agents db (:bounty/demand-query b)
-                                            {:require-trace-consent? req-traces?
-                                             :trace-scope t-scope
-                                             :now-ms resolve-now-ms})
-                matched? (and (:ok? elig)
-                              (some #(= cpub (:agent/pubkey %)) (:eligible elig)))]
-            (if-not matched?
-              (let [st' (cond-> (inc-diag state :claim-rejected)
-                          req-traces? (inc-diag :trace-consent-denied))]
-                {:ok? false :error :claimant-ineligible :state st'
-                 :effects [{:effect :diagnose :reason :claimant-ineligible
-                            :bounty-id bounty-id :claimant-pubkey cpub}]})
-              {:ok? true
-               :state (update-in state [:bounties bounty-id] assoc
-                                 :status :claimed
-                                 :claimant-pubkey cpub
-                                 :claimed-epoch ep)
-               :effects [{:effect :bounty-claimed :bounty-id bounty-id :claimant-pubkey cpub}]}))))
-
-      :submit-deliverable
-      (let [b (get-in state [:bounties bounty-id])
-            cpub (normalize-hex claimant-pubkey)]
-        (cond
-          (nil? b)
-          {:ok? false :error :bounty-not-found :state (inc-diag state :deliverable-rejected)
-           :effects [{:effect :diagnose :reason :bounty-not-found :bounty-id bounty-id}]}
-
-          (not= :claimed (:status b))
-          {:ok? false :error :bounty-not-claimed :state (inc-diag state :deliverable-rejected)
-           :effects [{:effect :diagnose :reason :bounty-not-claimed :bounty-id bounty-id :status (:status b)}]}
-
-          (not= cpub (:claimant-pubkey b))
-          {:ok? false :error :claimant-mismatch :state (inc-diag state :deliverable-rejected)
-           :effects [{:effect :diagnose :reason :claimant-mismatch :bounty-id bounty-id}]}
-
-          (>= ep (long (get-in b [:bounty/escrow :expires-epoch])))
-          {:ok? false :error :bounty-expired :state (inc-diag state :deliverable-rejected)
-           :effects [{:effect :diagnose :reason :bounty-expired :bounty-id bounty-id}]}
-
-          :else
-          (let [req-traces? (if (contains? b :bounty/require-trace-consent?)
-                              (boolean (:bounty/require-trace-consent? b))
-                              true)
-                t-scope (normalize-trace-scope (or (:bounty/trace-scope b) :subnet-only))
-                consent-res (when req-traces?
-                              (validate-trace-collection-consent db cpub t-scope {:now-ms resolve-now-ms}))
-                consent-ok? (if req-traces?
-                              (boolean (:ok? consent-res))
-                              true)
-                dp (:bounty/deliverable-pred b)
-                schema (:pred/schema dp)
-                req-keys (vec (or (:required-keys schema) []))
-                min-traces (long (or (:min-traces schema) 0))
-                traces-valid-shape? (or (nil? traces)
-                                        (and (sequential? traces)
-                                             (every? map? traces)))
-                traces-seq (when traces-valid-shape? (vec (or traces [])))
-                missing-keys (when (map? deliverable)
-                               (vec (filter (fn [k]
-                                              (let [v (get deliverable k)]
-                                                (or (nil? v)
-                                                    (false? v)
-                                                    (and (string? v) (str/blank? v)))))
-                                            req-keys)))
-                deliv-head (normalize-hex (:trace-head-hash deliverable))
-                verify-opts {:bounty-id bounty-id
-                             :actor-pubkey cpub
-                             :required-scope t-scope
-                             :expected-scenario-id (:bounty/scenario-id b)
-                             :now-ms resolve-now-ms
-                             :time-config time-config
-                             :consent-cap-cids (:matching-cap-cids consent-res)}
-                trace-verify-fail (when (seq traces-seq)
-                                    (some (fn [tr]
-                                            (let [vr (verify-trace-record-v3 db tr verify-opts)]
-                                              (when-not (:ok? vr) vr)))
-                                          traces-seq))
-                trace-roots (into #{} (keep trace-root-cid traces-seq))
-                dup-roots? (and (seq traces-seq)
-                                (not= (count trace-roots) (count traces-seq)))
-                head-required? (or req-traces? (some? deliv-head) (seq traces-seq))
-                head-mismatch? (and head-required?
-                                    (or (not (valid-sha256-hex? deliv-head))
-                                        (= deliv-head genesis-prev-hash-hex)
-                                        (not (contains? trace-roots deliv-head))))
-                used-roots (or (:used-trace-roots state) #{})
-                all-roots (cond-> trace-roots
-                            (valid-sha256-hex? deliv-head) (conj deliv-head))
-                replay-hit? (or dup-roots? (boolean (some used-roots all-roots)))
-                pred-fn (:pred/fn dp)
-                pred-res (cond
-                           (not (and (map? deliverable) (seq deliverable)))
-                           {:ok? false :reason :empty-or-non-map-deliverable}
-
-                           (seq missing-keys)
-                           {:ok? false :reason :missing-required-deliverable-keys :missing missing-keys}
-
-                           (not traces-valid-shape?)
-                           {:ok? false :reason :invalid-traces}
-
-                           (< (count traces-seq) min-traces)
-                           {:ok? false :reason :insufficient-traces :min-traces min-traces :actual (count traces-seq)}
-
-                           (and (not dup-roots?) (< (count trace-roots) min-traces))
-                           {:ok? false :reason :insufficient-distinct-traces :min-traces min-traces :actual (count trace-roots)}
-
-                           (fn? pred-fn)
-                           (pred-fn deliverable)
-
-                           :else
-                           {:ok? true})]
+      :else
+      (let [ep (long current-epoch)
+            time-cfg (:config tc-res)
+            resolve-now-ms (long (or now-ms computed-now))]
+        (case type
+          :create-bounty
+          (let [v (validate-bounty bounty)]
             (cond
-              (not consent-ok?)
-              {:ok? false :error :trace-consent-required
-               :state (-> state (inc-diag :deliverable-rejected) (inc-diag :trace-consent-denied))
-               :effects [{:effect :diagnose :reason :trace-consent-denied :bounty-id bounty-id}]}
+              (not (:ok? v))
+              {:ok? false :error (:error v) :state (inc-diag state :bounty-rejected)
+               :effects [(:diagnose v)]}
 
-              (not traces-valid-shape?)
-              {:ok? false :error :invalid-traces
-               :state (inc-diag state :deliverable-rejected)
-               :effects [{:effect :diagnose :reason :invalid-traces :bounty-id bounty-id}]}
-
-              (and req-traces? (empty? traces-seq))
-              {:ok? false :error :missing-required-traces
-               :state (inc-diag state :deliverable-rejected)
-               :effects [{:effect :diagnose :reason :missing-required-traces :bounty-id bounty-id}]}
-
-              (not (:ok? pred-res))
-              {:ok? false :error :deliverable-rejected
-               :state (inc-diag state :deliverable-rejected)
-               :effects [{:effect :diagnose :reason :deliverable-rejected
-                          :bounty-id bounty-id :detail pred-res}]}
-
-              trace-verify-fail
-              (let [err (:error trace-verify-fail)]
-                {:ok? false :error err
-                 :state (cond-> (inc-diag state :deliverable-rejected)
-                          (= :trace-consent-required err) (inc-diag :trace-consent-denied))
-                 :effects [{:effect :diagnose :reason (:reason trace-verify-fail) :bounty-id bounty-id}]})
-
-              head-mismatch?
-              {:ok? false :error :trace-head-mismatch
-               :state (inc-diag state :deliverable-rejected)
-               :effects [{:effect :diagnose :reason :trace-head-mismatch :bounty-id bounty-id}]}
-
-              replay-hit?
-              {:ok? false :error :trace-replay-rejected
-               :state (inc-diag state :deliverable-rejected)
-               :effects [{:effect :diagnose :reason (if dup-roots?
-                                                      :duplicate-trace-in-submission
-                                                      :trace-replay-rejected)
-                          :bounty-id bounty-id :roots all-roots}]}
+              (contains? (:bounties state) (:bounty/id bounty))
+              (let [d {:effect :diagnose :reason :duplicate-bounty-id :bounty-id (:bounty/id bounty)}]
+                {:ok? false :error :duplicate-bounty-id :state (inc-diag state :bounty-rejected)
+                 :effects [d]})
 
               :else
-              (let [split (compute-escrow-split (get-in b [:bounty/escrow :amount-ech])
-                                                (get-in b [:bounty/escrow :take-bps]))
-                    amt (:amount-ech split)
-                    payout (:payout-ech split)
-                    burned (:take-burned-ech split)
-                    updated-used (into used-roots all-roots)]
+              (let [amt (long (get-in bounty [:bounty/escrow :amount-ech]))
+                    entry (-> bounty
+                              (assoc :status :open
+                                     :locked-ech amt
+                                     :created-epoch ep
+                                     :payout-ech 0
+                                     :take-burned-ech 0
+                                     :refunded-ech 0
+                                     :claimant-pubkey nil
+                                     :deliverable nil))]
+                {:ok? true
+                 :state (-> state
+                            (assoc-in [:bounties (:bounty/id bounty)] entry)
+                            (update-in [:totals :locked-ech] (fnil + 0) amt))
+                 :effects [{:effect :bounty-created :bounty-id (:bounty/id bounty) :locked-ech amt}]})))
+
+          :claim-bounty
+          (let [b (get-in state [:bounties bounty-id])
+                cpub (normalize-hex claimant-pubkey)]
+            (cond
+              (nil? b)
+              {:ok? false :error :bounty-not-found :state (inc-diag state :claim-rejected)
+               :effects [{:effect :diagnose :reason :bounty-not-found :bounty-id bounty-id}]}
+
+              (not= :open (:status b))
+              {:ok? false :error :bounty-not-open :state (inc-diag state :claim-rejected)
+               :effects [{:effect :diagnose :reason :bounty-not-open :bounty-id bounty-id :status (:status b)}]}
+
+              (>= ep (long (get-in b [:bounty/escrow :expires-epoch])))
+              {:ok? false :error :bounty-expired :state (inc-diag state :claim-rejected)
+               :effects [{:effect :diagnose :reason :bounty-expired :bounty-id bounty-id}]}
+
+              :else
+              (let [req-traces? (if (contains? b :bounty/require-trace-consent?)
+                                  (boolean (:bounty/require-trace-consent? b))
+                                  true)
+                    t-scope (normalize-trace-scope (or (:bounty/trace-scope b) :subnet-only))
+                    elig (query-eligible-agents db (:bounty/demand-query b)
+                                                {:require-trace-consent? req-traces?
+                                                 :trace-scope t-scope
+                                                 :now-ms resolve-now-ms
+                                                 :time-config time-cfg})
+                    matched? (and (:ok? elig)
+                                  (some #(= cpub (:agent/pubkey %)) (:eligible elig)))]
+                (if-not matched?
+                  (let [st' (cond-> (inc-diag state :claim-rejected)
+                              req-traces? (inc-diag :trace-consent-denied))]
+                    {:ok? false :error :claimant-ineligible :state st'
+                     :effects [{:effect :diagnose :reason :claimant-ineligible
+                                :bounty-id bounty-id :claimant-pubkey cpub}]})
+                  {:ok? true
+                   :state (update-in state [:bounties bounty-id] assoc
+                                     :status :claimed
+                                     :claimant-pubkey cpub
+                                     :claimed-epoch ep)
+                   :effects [{:effect :bounty-claimed :bounty-id bounty-id :claimant-pubkey cpub}]}))))
+
+          :submit-deliverable
+          (let [b (get-in state [:bounties bounty-id])
+                cpub (normalize-hex claimant-pubkey)]
+            (cond
+              (nil? b)
+              {:ok? false :error :bounty-not-found :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :bounty-not-found :bounty-id bounty-id}]}
+
+              (not= :claimed (:status b))
+              {:ok? false :error :bounty-not-claimed :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :bounty-not-claimed :bounty-id bounty-id :status (:status b)}]}
+
+              (not= cpub (:claimant-pubkey b))
+              {:ok? false :error :claimant-mismatch :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :claimant-mismatch :bounty-id bounty-id}]}
+
+              (>= ep (long (get-in b [:bounty/escrow :expires-epoch])))
+              {:ok? false :error :bounty-expired :state (inc-diag state :deliverable-rejected)
+               :effects [{:effect :diagnose :reason :bounty-expired :bounty-id bounty-id}]}
+
+              :else
+              (let [req-traces? (if (contains? b :bounty/require-trace-consent?)
+                                  (boolean (:bounty/require-trace-consent? b))
+                                  true)
+                    t-scope (normalize-trace-scope (or (:bounty/trace-scope b) :subnet-only))
+                    consent-res (when req-traces?
+                                  (validate-trace-collection-consent db cpub t-scope
+                                                                     {:now-ms resolve-now-ms
+                                                                      :time-config time-cfg}))
+                    consent-ok? (if req-traces?
+                                  (boolean (:ok? consent-res))
+                                  true)
+                    dp (:bounty/deliverable-pred b)
+                    schema (:pred/schema dp)
+                    req-keys (vec (or (:required-keys schema) []))
+                    min-traces (long (or (:min-traces schema) 0))
+                    traces-valid-shape? (or (nil? traces)
+                                            (and (sequential? traces)
+                                                 (every? map? traces)))
+                    traces-seq (when traces-valid-shape? (vec (or traces [])))
+                    missing-keys (when (map? deliverable)
+                                   (vec (filter (fn [k]
+                                                  (let [v (get deliverable k)]
+                                                    (or (nil? v)
+                                                        (false? v)
+                                                        (and (string? v) (str/blank? v)))))
+                                                req-keys)))
+                    deliv-head (normalize-hex (:trace-head-hash deliverable))
+                    verify-opts {:bounty-id bounty-id
+                                 :actor-pubkey cpub
+                                 :required-scope t-scope
+                                 :expected-scenario-id (:bounty/scenario-id b)
+                                 :now-ms resolve-now-ms
+                                 :time-config time-cfg
+                                 :consent-cap-cids (:matching-cap-cids consent-res)}
+                    trace-verify-fail (when (seq traces-seq)
+                                        (some (fn [tr]
+                                                (let [vr (verify-trace-record-v3 db tr verify-opts)]
+                                                  (when-not (:ok? vr) vr)))
+                                              traces-seq))
+                    trace-roots (into #{} (keep trace-root-cid traces-seq))
+                    dup-roots? (and (seq traces-seq)
+                                    (not= (count trace-roots) (count traces-seq)))
+                    head-required? (or req-traces? (some? deliv-head) (seq traces-seq))
+                    head-mismatch? (and head-required?
+                                        (or (not (valid-sha256-hex? deliv-head))
+                                            (= deliv-head genesis-prev-hash-hex)
+                                            (not (contains? trace-roots deliv-head))))
+                    used-roots (or (:used-trace-roots state) #{})
+                    all-roots (cond-> trace-roots
+                                (valid-sha256-hex? deliv-head) (conj deliv-head))
+                    replay-hit? (or dup-roots? (boolean (some used-roots all-roots)))
+                    pred-fn (:pred/fn dp)
+                    pred-res (cond
+                               (not (and (map? deliverable) (seq deliverable)))
+                               {:ok? false :reason :empty-or-non-map-deliverable}
+
+                               (seq missing-keys)
+                               {:ok? false :reason :missing-required-deliverable-keys :missing missing-keys}
+
+                               (not traces-valid-shape?)
+                               {:ok? false :reason :invalid-traces}
+
+                               (< (count traces-seq) min-traces)
+                               {:ok? false :reason :insufficient-traces :min-traces min-traces :actual (count traces-seq)}
+
+                               (and (not dup-roots?) (< (count trace-roots) min-traces))
+                               {:ok? false :reason :insufficient-distinct-traces :min-traces min-traces :actual (count trace-roots)}
+
+                               (fn? pred-fn)
+                               (pred-fn deliverable)
+
+                               :else
+                               {:ok? true})]
+                (cond
+                  (not consent-ok?)
+                  {:ok? false :error :trace-consent-required
+                   :state (-> state (inc-diag :deliverable-rejected) (inc-diag :trace-consent-denied))
+                   :effects [{:effect :diagnose :reason :trace-consent-denied :bounty-id bounty-id}]}
+
+                  (not traces-valid-shape?)
+                  {:ok? false :error :invalid-traces
+                   :state (inc-diag state :deliverable-rejected)
+                   :effects [{:effect :diagnose :reason :invalid-traces :bounty-id bounty-id}]}
+
+                  (and req-traces? (empty? traces-seq))
+                  {:ok? false :error :missing-required-traces
+                   :state (inc-diag state :deliverable-rejected)
+                   :effects [{:effect :diagnose :reason :missing-required-traces :bounty-id bounty-id}]}
+
+                  (not (:ok? pred-res))
+                  {:ok? false :error :deliverable-rejected
+                   :state (inc-diag state :deliverable-rejected)
+                   :effects [{:effect :diagnose :reason :deliverable-rejected
+                              :bounty-id bounty-id :detail pred-res}]}
+
+                  trace-verify-fail
+                  (let [err (:error trace-verify-fail)]
+                    {:ok? false :error err
+                     :state (cond-> (inc-diag state :deliverable-rejected)
+                              (= :trace-consent-required err) (inc-diag :trace-consent-denied))
+                     :effects [{:effect :diagnose :reason (:reason trace-verify-fail) :bounty-id bounty-id}]})
+
+                  head-mismatch?
+                  {:ok? false :error :trace-head-mismatch
+                   :state (inc-diag state :deliverable-rejected)
+                   :effects [{:effect :diagnose :reason :trace-head-mismatch :bounty-id bounty-id}]}
+
+                  replay-hit?
+                  {:ok? false :error :trace-replay-rejected
+                   :state (inc-diag state :deliverable-rejected)
+                   :effects [{:effect :diagnose :reason (if dup-roots?
+                                                          :duplicate-trace-in-submission
+                                                          :trace-replay-rejected)
+                              :bounty-id bounty-id :roots all-roots}]}
+
+                  :else
+                  (let [split (compute-escrow-split (get-in b [:bounty/escrow :amount-ech])
+                                                    (get-in b [:bounty/escrow :take-bps]))
+                        amt (:amount-ech split)
+                        payout (:payout-ech split)
+                        burned (:take-burned-ech split)
+                        updated-used (into used-roots all-roots)]
+                    {:ok? true
+                     :state (-> state
+                                (update-in [:bounties bounty-id] assoc
+                                           :status :settled
+                                           :deliverable deliverable
+                                           :traces (when req-traces? traces-seq)
+                                           :trace-roots all-roots
+                                           :settled-epoch ep
+                                           :locked-ech 0
+                                           :payout-ech payout
+                                           :take-burned-ech burned)
+                                (assoc :used-trace-roots updated-used)
+                                (update-in [:totals :locked-ech] - amt)
+                                (update-in [:totals :settled-ech] (fnil + 0) payout)
+                                (update-in [:totals :burned-ech] (fnil + 0) burned))
+                     :effects [{:effect :bounty-settled
+                                :bounty-id bounty-id
+                                :claimant-pubkey cpub
+                                :trace-head-hash deliv-head
+                                :used-trace-roots all-roots
+                                :payout-ech payout
+                                :take-burned-ech burned}
+                               {:effect :persist-used-trace-roots
+                                :bounty-id bounty-id
+                                :used-trace-roots updated-used}]})))))
+
+          :refund-bounty
+          (let [b (get-in state [:bounties bounty-id])]
+            (cond
+              (nil? b)
+              {:ok? false :error :bounty-not-found :state (inc-diag state :bounty-rejected)
+               :effects [{:effect :diagnose :reason :bounty-not-found :bounty-id bounty-id}]}
+
+              (not (contains? #{:open :claimed} (:status b)))
+              {:ok? false :error :bounty-not-refundable :state (inc-diag state :bounty-rejected)
+               :effects [{:effect :diagnose :reason :bounty-not-refundable :bounty-id bounty-id :status (:status b)}]}
+
+              (< ep (long (get-in b [:bounty/escrow :expires-epoch])))
+              {:ok? false :error :bounty-not-expired :state (inc-diag state :bounty-rejected)
+               :effects [{:effect :diagnose :reason :bounty-not-expired :bounty-id bounty-id}]}
+
+              :else
+              (let [amt (long (:locked-ech b))]
                 {:ok? true
                  :state (-> state
                             (update-in [:bounties bounty-id] assoc
-                                       :status :settled
-                                       :deliverable deliverable
-                                       :traces (when req-traces? traces-seq)
-                                       :trace-roots all-roots
-                                       :settled-epoch ep
+                                       :status :refunded
                                        :locked-ech 0
-                                       :payout-ech payout
-                                       :take-burned-ech burned)
-                            (assoc :used-trace-roots updated-used)
+                                       :refunded-ech amt
+                                       :refunded-epoch ep)
                             (update-in [:totals :locked-ech] - amt)
-                            (update-in [:totals :settled-ech] (fnil + 0) payout)
-                            (update-in [:totals :burned-ech] (fnil + 0) burned))
-                 :effects [{:effect :bounty-settled
-                            :bounty-id bounty-id
-                            :claimant-pubkey cpub
-                            :trace-head-hash deliv-head
-                            :used-trace-roots all-roots
-                            :payout-ech payout
-                            :take-burned-ech burned}
-                           {:effect :persist-used-trace-roots
-                            :bounty-id bounty-id
-                            :used-trace-roots updated-used}]})))))
+                            (update-in [:totals :refunded-ech] (fnil + 0) amt))
+                 :effects [{:effect :bounty-refunded :bounty-id bounty-id :refunded-ech amt}]})))
 
-      :refund-bounty
-      (let [b (get-in state [:bounties bounty-id])]
-        (cond
-          (nil? b)
-          {:ok? false :error :bounty-not-found :state (inc-diag state :bounty-rejected)
-           :effects [{:effect :diagnose :reason :bounty-not-found :bounty-id bounty-id}]}
-
-          (not (contains? #{:open :claimed} (:status b)))
-          {:ok? false :error :bounty-not-refundable :state (inc-diag state :bounty-rejected)
-           :effects [{:effect :diagnose :reason :bounty-not-refundable :bounty-id bounty-id :status (:status b)}]}
-
-          (< ep (long (get-in b [:bounty/escrow :expires-epoch])))
-          {:ok? false :error :bounty-not-expired :state (inc-diag state :bounty-rejected)
-           :effects [{:effect :diagnose :reason :bounty-not-expired :bounty-id bounty-id}]}
-
-          :else
-          (let [amt (long (:locked-ech b))]
-            {:ok? true
-             :state (-> state
-                        (update-in [:bounties bounty-id] assoc
-                                   :status :refunded
-                                   :locked-ech 0
-                                   :refunded-ech amt
-                                   :refunded-epoch ep)
-                        (update-in [:totals :locked-ech] - amt)
-                        (update-in [:totals :refunded-ech] (fnil + 0) amt))
-             :effects [{:effect :bounty-refunded :bounty-id bounty-id :refunded-ech amt}]})))
-
-      {:ok? false :error :unknown-bounty-event :state (inc-diag state :bounty-rejected)
-       :effects [{:effect :diagnose :reason :unknown-bounty-event :type type}]})))
+          {:ok? false :error :unknown-bounty-event :state (inc-diag state :bounty-rejected)
+           :effects [{:effect :diagnose :reason :unknown-bounty-event :type type}]})))))

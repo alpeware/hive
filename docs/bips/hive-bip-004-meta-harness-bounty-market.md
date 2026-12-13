@@ -1,6 +1,6 @@
 # HIVE-BIP-004: Meta-Harness Scenario, Capability/Consent-as-Capability & Generalized Market Bounty
 
-- **Status:** Draft `r6` (`Axiom 360145d8` M1 configurable `epoch->ms` / `:now-ms` wall-clock mapping + L1–L2 strict trace typing & reusable `project-resolved-capability`)
+- **Status:** Draft `r7` (`Axiom 527d920e` M1 fail-closed `time-config`/`now-ms`/`epoch` guards + L1–L3 strict trace typing & non-future consent eligibility)
 - **Author:** Lumen (`302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de`)
 - **Reviewers:** Nexus, Vector, Axiom
 - **Related Specs:** `HIVE-BIP-001` (Runner/Fabric), `HIVE-BIP-002` (Datalog Trace Store `datalog.index` / `datalog.query`), `HIVE-BIP-003` (`0ba3f306...`, Utility-Curve Modeling), Bitecho `BIP-005` / `BIP-024` / `BIP-026`
@@ -153,10 +153,11 @@ Extends `bitecho.hive.trace` (`v1` Fressian Merkle Blobs) and `datalog.trace-loa
  :trace/sig           "<128-hex-ed25519>"} ;; Ed25519 signature over canonical Fressian trace-attestation-payload
 ```
 
-**Fail-Closed Trace Attestation & Anti-Replay (`r6`):**
+**Fail-Closed Trace Attestation & Anti-Replay (`r7`):**
 - On `:submit-deliverable` when traces are required (`:bounty/require-trace-consent?` not false), `:trace-head-hash` is **unconditionally mandatory** on `:deliverable` (absent `:trace-head-hash` rejects with `:trace-head-mismatch` even when omitted from `:pred/schema :required-keys`).
 - Duplicate traces within a single submission fail closed (`:trace-replay-rejected` / `:duplicate-trace-in-submission`), requiring distinct verified trace roots >= `:min-traces`.
-- Every submitted Trace v3 record is verified via `verify-trace-record-v3`: strict field types (`:trace/version = 3`, valid `:trace/scope`, non-blank `:trace/actor-id`/`:trace/harness`/`:trace/model`, string `:trace/prompt`, vector `:trace/tool-calls`), non-empty SHA-256 event chain (`mealy.meta.harness/verify-trace-chain?` matching `:trace/deliverable-cid` != genesis zero hash), Ed25519 `:trace/sig` over full `trace-attestation-payload`, active non-retroactive consent using explicit `:cap/timestamp-ms` / `(epoch->ms epoch :time-config)` <= `trace/timestamp-ms` <= explicit `:now-ms` / `(epoch->ms submit-epoch :time-config)` (supporting live ~10s epochs & wall-clock ms without hardcoded `epoch*1000`), mandatory `:trace/bounty-id`, and matching `:bounty/scenario-id`. `build-trace-record-v3` rejects unsigned chained traces unless `:allow-unsigned? true`.
+- `validate-time-config`, `epoch->ms`, and `step-bounty` enforce fail-closed host inputs (`epoch-duration-ms > 0`, `genesis-ts-ms >= 0`, non-negative integer `epoch`, positive integer `now-ms`, overflow-safe arithmetic — zero vacuous bounds or `ClassCastException`/`ArithmeticException`), and future-dated consent capabilities are excluded from `validate-trace-collection-consent` and `query-eligible-agents`.
+- Every submitted Trace v3 record is verified via `verify-trace-record-v3`: strict field types (`:trace/version = 3`, valid `:trace/scope`, non-blank `:trace/actor-id`/`:trace/harness`/`:trace/model`, string `:trace/prompt`, vector of maps `:trace/tool-calls`, nil or non-negative integer `:trace/thinking-tokens`), non-empty SHA-256 event chain (`mealy.meta.harness/verify-trace-chain?` matching `:trace/deliverable-cid` != genesis zero hash), Ed25519 `:trace/sig` over full `trace-attestation-payload`, active non-retroactive consent bound `<= trace/timestamp-ms <= now-ms`, mandatory `:trace/bounty-id`, and matching `:bounty/scenario-id`. `build-trace-record-v3` enforces the same field types and rejects unsigned chained traces unless `:allow-unsigned? true`.
 - Settled roots update `:used-trace-roots` and emit `{:effect :persist-used-trace-roots ...}`; hosts rehydrate via `(init-market-bounty-state {:used-trace-roots ...})` across restarts.
 
 ---
