@@ -340,7 +340,48 @@
       (is (nil? (:prompt-tokens r2)))
       (is (nil? (:new-tokens r2)))
       (is (= 9000 (:cumulative-tokens r2)))
-      (is (= :unavailable (:token-accounting r2))))))
+      (is (= :unavailable (:token-accounting r2)))))
+
+  (testing "Axiom seq 2197: make-agy-port propagates thinking/cache tokens, num-turns, duration-ms, and scrubbed trace-events"
+    (let [port (bindings/make-agy-port
+                {:model "claude-sonnet-5-5-medium"
+                 :send-fn (fn [_]
+                            {:events [{:event "step_update"
+                                       :step_update {:step_index 1
+                                                     :step_type "tool"
+                                                     :state "ACTIVE"
+                                                     :tool_name "run_command"
+                                                     :tool_info {:name "run_command"
+                                                                 :parameters {:CommandLine "echo sk-or-v1-secret1234567890"}}}}
+                                      {:event "step_update"
+                                       :step_update {:step_index 1
+                                                     :step_type "tool"
+                                                     :state "DONE"
+                                                     :tool_name "run_command"
+                                                     :duration_seconds 0.5
+                                                     :tool_info {:name "run_command"
+                                                                 :parameters {:CommandLine "sha256sum app.cjs # sk-or-v1-secret1234567890"}}}}
+                                      {:event "result"
+                                       :result {:status "SUCCESS"
+                                                :response "done"
+                                                :num_turns 2
+                                                :duration_seconds 3.5
+                                                :usage {:input_tokens 300
+                                                        :output_tokens 90
+                                                        :thinking_tokens 45
+                                                        :cache_read_tokens 1200
+                                                        :total_tokens 390}}}]})})
+          r (intel-port/generate! port {:prompt "hi"})
+          evs (:trace-events r)]
+      (is (= 300 (:prompt-tokens r)))
+      (is (= 90 (:new-tokens r)))
+      (is (= 45 (:thinking-tokens r)))
+      (is (= 1200 (:cache-read-tokens r)))
+      (is (= 2 (:num-turns r)))
+      (is (= 3500 (:duration-ms r)))
+      (is (= 1 (:tool-calls r)))
+      (is (= 4 (count evs)))
+      (is (not (clojure.string/includes? (pr-str evs) "sk-or-v1-secret1234567890"))))))
 
 (defspec ^{:doc "H2 generative invariant: target-subnet filtering never leaks non-target broadcasts, preserves target broadcasts and DMs, and emits counted :non-target-subnet-ignored diagnostics for every dropped broadcast."}
   prop-h2-target-subnet-filter-never-leaks-and-counts-diagnose

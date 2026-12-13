@@ -289,7 +289,17 @@
                          :has-denied-actions? (boolean (seq denied))
                          :model-ms ms}
                   (number? (:tokens parsed))
-                  (assoc :cumulative-tokens (long (:tokens parsed)))))))))
+                  (assoc :cumulative-tokens (long (:tokens parsed)))
+                  (number? (:thinking-tokens parsed))
+                  (assoc :thinking-tokens (long (:thinking-tokens parsed)))
+                  (number? (:cache-read-tokens parsed))
+                  (assoc :cache-read-tokens (long (:cache-read-tokens parsed)))
+                  (number? (:num-turns parsed))
+                  (assoc :num-turns (long (:num-turns parsed)))
+                  (number? (:duration-ms parsed))
+                  (assoc :duration-ms (long (:duration-ms parsed)))
+                  (sequential? (:trace-events parsed))
+                  (assoc :trace-events (vec (:trace-events parsed)))))))))
 
       (stop-session! [_]
         (reset! restart-required-atom true)
