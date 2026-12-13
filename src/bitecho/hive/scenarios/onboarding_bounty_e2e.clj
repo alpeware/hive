@@ -17,7 +17,6 @@
    5. Emits an itemized `:live-network-gaps` report classifying every gap needed for live devnet."
   (:require [bitecho.hive.bounty-market :as bm]
             [bitecho.hive.scenarios.devnet-scenarios :as ds]
-            [clojure.edn :as edn]
             [mealy.graph.cas :as cas]
             [mealy.meta.harness :as meta-harness]))
 
@@ -35,7 +34,7 @@
    {:id :gap-cross-subnet-capability-datalog
     :area :bitecho-capability-discovery
     :gate :post-s3-bounty-marketplace
-    :summary "In-memory E2E now emits real `capability-publish` wire envelopes resolved & projected strictly from wire response on `buyer`, while live `capability-resolve` still requires prior subnet subscription and lacks cross-subnet `clj-datalog` discovery."}
+    :summary "In-memory E2E now emits real `capability-publish` wire envelopes resolved & projected strictly from wire response via `bm/project-resolved-capability`, while live `capability-resolve` still requires prior subnet subscription and lacks cross-subnet `clj-datalog` discovery."}
    {:id :gap-generalized-bounty-escrow-predicate
     :area :bitecho-ledger-bounty
     :gate :post-s3-bounty-marketplace
@@ -74,19 +73,11 @@
            :bounty/trace-scope :subnet-only}
     (some? scenario-id) (assoc :bounty/scenario-id scenario-id)))
 
-(defn- parse-resolved-metadata
-  [raw-md]
-  (cond
-    (map? raw-md) raw-md
-    (string? raw-md) (try (edn/read-string raw-md) (catch Exception _ nil))
-    :else nil))
-
 (defn- publish-and-project-cap!
   "Publishes a real Bitecho `capability-publish` envelope from `publisher-node`,
    delivers its `:net-envelopes` over `welcome-subnet` to `buyer-node`, verifies
-   `capability-resolve` succeeds on `buyer-node`, and projects the capability fact
-   into `datalog.index` (`db`) strictly from the resolved wire record and CID
-   (zero synthesized CID fallbacks or unverified local field trust; Axiom seq 2172 L2)."
+   `capability-resolve` succeeds on `buyer-node`, and projects via reusable
+   `bm/project-resolved-capability` (cross-checking all fields including `:burn-floor`)."
   [publisher-node buyer-node db {:keys [cap-id agent-id kind scope price epoch cap-seq]}]
   (let [cap-type (str (namespace kind) "/" (name kind))
         [pub-node' pub-res] (ds/exec-cmd publisher-node
@@ -106,56 +97,26 @@
                                            "capability_id" cap-id
                                            "provider" (:pubkey pub-node')})
         res-resp (:response resolve-res)
-        res-cid (bm/normalize-hex (get res-resp "cid"))
-        cap-rec (get res-resp "capability")
-        res-md (parse-resolved-metadata (:capability/metadata cap-rec))
-        res-cap-id (:capability/id cap-rec)
-        res-provider (bm/normalize-hex (:capability/provider cap-rec))
-        res-kind (:capability/type cap-rec)
-        res-price (:capability/price-echo cap-rec)
-        res-burn (:capability/burn-floor cap-rec)
-        res-subnet (:capability/subnet cap-rec)
-        res-scope (:cap/scope res-md)
-        res-agent-id (:agent/id res-md)
-        wire-ok? (and (true? (get-in pub-res [:response "ok"]))
-                      (zero? (:dropped drop-info))
-                      (true? (get res-resp "ok"))
-                      (bm/valid-sha256-hex? res-cid)
-                      (map? cap-rec)
-                      (string? res-cap-id)
-                      (bm/valid-spki-pubkey? res-provider)
-                      (keyword? res-kind)
-                      (integer? res-price)
-                      (integer? res-burn)
-                      (string? res-subnet)
-                      (keyword? res-scope)
-                      (string? res-agent-id)
-                      (= res-cap-id cap-id)
-                      (= res-provider (:pubkey pub-node'))
-                      (= res-kind kind)
-                      (= (bm/normalize-trace-scope res-scope) (bm/normalize-trace-scope scope))
-                      (= res-subnet welcome-subnet)
-                      (= (long res-price) (long (or price 0)))
-                      (= res-agent-id agent-id))
-        _ (when-not wire-ok?
-            (throw (ex-info "Wire capability-publish/resolve validation failed"
-                            {:cap-id cap-id :pub-res (:response pub-res) :drop-info drop-info :resolve res-resp})))
-        proj-res (bm/transact-capability db {:cap/id res-cap-id
-                                             :cap/cid res-cid
-                                             :agent/id res-agent-id
-                                             :agent/pubkey res-provider
-                                             :cap/kind res-kind
-                                             :cap/scope res-scope
-                                             :cap/price-ech (long res-price)
-                                             :cap/burn-floor (long res-burn)
-                                             :cap/subnet-id res-subnet
-                                             :cap/epoch (long epoch)})]
+        _ (when-not (and (true? (get-in pub-res [:response "ok"]))
+                         (zero? (:dropped drop-info)))
+            (throw (ex-info "Wire capability-publish/delivery failed"
+                            {:cap-id cap-id :pub-res (:response pub-res) :drop-info drop-info})))
+        proj-res (bm/project-resolved-capability db res-resp
+                                                 {:epoch (long epoch)
+                                                  :expected {:cap/id cap-id
+                                                             :agent/pubkey (:pubkey pub-node')
+                                                             :cap/kind kind
+                                                             :cap/scope scope
+                                                             :cap/subnet-id welcome-subnet
+                                                             :cap/price-ech (long (or price 0))
+                                                             :cap/burn-floor 0
+                                                             :agent/id agent-id}})]
     (when-not (:ok? proj-res)
       (throw (ex-info "Failed to project resolved wire capability into clj-datalog" proj-res)))
     {:node pub-node'
      :buyer buyer2
      :db (:db proj-res)
-     :cap-cid res-cid
+     :cap-cid (:cap-cid proj-res)
      :resolve-res res-resp}))
 
 (defn- make-welcome-node

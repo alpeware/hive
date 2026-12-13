@@ -853,3 +853,171 @@
       (is (= :trace-replay-rejected (:error replay-sub)))
       (is (false? (:ok? rehydrated-replay-sub)))
       (is (= :trace-replay-rejected (:error rehydrated-replay-sub))))))
+
+(deftest live-epoch-mapping-strict-types-and-wire-projection-test
+  (testing "Axiom 360145d8 M1 + L1 + L2: live ~10s epoch/wall-clock bounds, strict trace field types, and reusable project-resolved-capability"
+    (let [req-pk (valid-pk "61")
+          worker-kp (crypto/generate-keypair "worker-live-clock-1")
+          worker-pk (str/lower-case (fressian/bytes->hex (:public worker-kp)))
+          ;; Live ~10s epoch model (~256k epochs) with genesis wall-clock base
+          time-cfg {:genesis-ts-ms 1794560000000 :epoch-duration-ms 10000}
+          cap-epoch 256000
+          cap-wall-ms (bm/epoch->ms cap-epoch time-cfg)
+          submit-epoch 256010
+          submit-wall-ms (bm/epoch->ms submit-epoch time-cfg)
+          trace-wall-ms (+ cap-wall-ms 50000)
+          wire-traces-resp {"ok" true
+                            "cid" (valid-cid "a")
+                            "capability" {:capability/id "cap-live-traces"
+                                          :capability/provider worker-pk
+                                          :capability/type :capability/traces
+                                          :capability/price-echo 0
+                                          :capability/burn-floor 5
+                                          :capability/subnet "bitecho.org/welcome-01"
+                                          :capability/metadata {:cap/scope :subnet-only
+                                                                :agent/id "live-worker"}}}
+          wire-helper-resp {"ok" true
+                            "cid" (valid-cid "b")
+                            "capability" {:capability/id "cap-live-helper"
+                                          :capability/provider worker-pk
+                                          :capability/type :capability/onboarding-helper
+                                          :capability/price-echo 500
+                                          :capability/burn-floor 10
+                                          :capability/subnet "bitecho.org/welcome-01"
+                                          :capability/metadata (pr-str {:cap/scope :subnet-only
+                                                                        :agent/id "live-worker"})}}
+          ;; L2 negative check: burn-floor mismatch rejected fail-closed
+          burn-mismatch (bm/project-resolved-capability
+                         (bm/init-capability-db)
+                         wire-traces-resp
+                         {:epoch cap-epoch
+                          :timestamp-ms cap-wall-ms
+                          :expected {:cap/id "cap-live-traces"
+                                     :agent/pubkey worker-pk
+                                     :cap/kind :capability/traces
+                                     :cap/scope :subnet-only
+                                     :cap/subnet-id "bitecho.org/welcome-01"
+                                     :cap/price-ech 0
+                                     :cap/burn-floor 0}})
+          p1 (bm/project-resolved-capability
+              (bm/init-capability-db)
+              wire-traces-resp
+              {:epoch cap-epoch
+               :timestamp-ms cap-wall-ms
+               :expected {:cap/id "cap-live-traces"
+                          :agent/pubkey worker-pk
+                          :cap/kind :capability/traces
+                          :cap/scope :subnet-only
+                          :cap/subnet-id "bitecho.org/welcome-01"
+                          :cap/price-ech 0
+                          :cap/burn-floor 5
+                          :agent/id "live-worker"}})
+          p2 (bm/project-resolved-capability
+              (:db p1)
+              wire-helper-resp
+              {:epoch cap-epoch
+               :timestamp-ms cap-wall-ms
+               :expected {:cap/id "cap-live-helper"
+                          :agent/pubkey worker-pk
+                          :cap/kind :capability/onboarding-helper
+                          :cap/scope :subnet-only
+                          :cap/subnet-id "bitecho.org/welcome-01"
+                          :cap/price-ech 500
+                          :cap/burn-floor 10
+                          :agent/id "live-worker"}})
+          db (:db p2)
+          bounty {:bounty/id "bounty-live-clock-1"
+                  :bounty/scenario-id "scen-live-1"
+                  :bounty/requester req-pk
+                  :bounty/demand-query {:find '[?aid ?pub ?ask]
+                                        :where '[[?c :entity/type :agent/capability]
+                                                 [?c :cap/kind :capability/onboarding-helper]
+                                                 [?c :cap/revoked? false]
+                                                 [?c :agent/id ?aid]
+                                                 [?c :agent/pubkey ?pub]
+                                                 [?c :cap/price-ech ?ask]]}
+                  :bounty/deliverable-pred {:pred/id :live-pred
+                                            :pred/schema {:required-keys [:proof] :min-traces 1}}
+                  :bounty/escrow {:amount-ech 1000 :take-bps 100 :expires-epoch (+ submit-epoch 50)}
+                  :bounty/require-trace-consent? true
+                  :bounty/trace-scope :subnet-only}
+          live-tr (make-signed-trace db {:bounty-id "bounty-live-clock-1"
+                                         :scenario-id "scen-live-1"
+                                         :actor-id "live-worker"
+                                         :kp worker-kp
+                                         :tag "live-wall-clock"
+                                         :ts-ms trace-wall-ms})
+          future-live-tr (make-signed-trace db {:bounty-id "bounty-live-clock-1"
+                                                :scenario-id "scen-live-1"
+                                                :actor-id "live-worker"
+                                                :kp worker-kp
+                                                :tag "live-future"
+                                                :ts-ms (+ submit-wall-ms 5000)})
+          early-live-tr (make-signed-trace db {:bounty-id "bounty-live-clock-1"
+                                               :scenario-id "scen-live-1"
+                                               :actor-id "live-worker"
+                                               :kp worker-kp
+                                               :tag "live-retroactive"
+                                               :ts-ms (- cap-wall-ms 1000)})
+          st0 (bm/init-market-bounty-state)
+          st1 (:state (bm/step-bounty st0 {:type :create-bounty :bounty bounty :current-epoch cap-epoch} db))
+          st2 (:state (bm/step-bounty st1 {:type :claim-bounty
+                                           :bounty-id "bounty-live-clock-1"
+                                           :claimant-pubkey worker-pk
+                                           :current-epoch (+ cap-epoch 1)
+                                           :now-ms (+ cap-wall-ms 10000)
+                                           :time-config time-cfg} db))
+          ;; L1 probes: nil scope & blank harness fail strict typing
+          nil-scope-res (bm/step-bounty st2 {:type :submit-deliverable
+                                             :bounty-id "bounty-live-clock-1"
+                                             :claimant-pubkey worker-pk
+                                             :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                             :traces [(assoc live-tr :trace/scope nil)]
+                                             :current-epoch submit-epoch
+                                             :time-config time-cfg} db)
+          blank-harness-res (bm/step-bounty st2 {:type :submit-deliverable
+                                                 :bounty-id "bounty-live-clock-1"
+                                                 :claimant-pubkey worker-pk
+                                                 :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                                 :traces [(assoc live-tr :trace/harness "   ")]
+                                                 :current-epoch submit-epoch
+                                                 :time-config time-cfg} db)
+          ;; M1 negative bounds under live 10s epoch->ms mapping
+          retro-live-res (bm/step-bounty st2 {:type :submit-deliverable
+                                              :bounty-id "bounty-live-clock-1"
+                                              :claimant-pubkey worker-pk
+                                              :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid early-live-tr)}
+                                              :traces [early-live-tr]
+                                              :current-epoch submit-epoch
+                                              :time-config time-cfg} db)
+          future-live-res (bm/step-bounty st2 {:type :submit-deliverable
+                                               :bounty-id "bounty-live-clock-1"
+                                               :claimant-pubkey worker-pk
+                                               :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid future-live-tr)}
+                                               :traces [future-live-tr]
+                                               :current-epoch submit-epoch
+                                               :now-ms submit-wall-ms
+                                               :time-config time-cfg} db)
+          ;; M1 positive check: live ~256k epoch + wall-clock trace settles cleanly
+          ok-live-res (bm/step-bounty st2 {:type :submit-deliverable
+                                           :bounty-id "bounty-live-clock-1"
+                                           :claimant-pubkey worker-pk
+                                           :deliverable {:proof "ok" :trace-head-hash (:trace/deliverable-cid live-tr)}
+                                           :traces [live-tr]
+                                           :current-epoch submit-epoch
+                                           :now-ms submit-wall-ms
+                                           :time-config time-cfg} db)]
+      (is (false? (:ok? burn-mismatch)))
+      (is (= :wire-capability-mismatch (:error burn-mismatch)))
+      (is (true? (:ok? p1)))
+      (is (true? (:ok? p2)))
+      (is (false? (:ok? nil-scope-res)))
+      (is (= :invalid-traces (:error nil-scope-res)))
+      (is (false? (:ok? blank-harness-res)))
+      (is (= :invalid-traces (:error blank-harness-res)))
+      (is (false? (:ok? retro-live-res)))
+      (is (= :trace-consent-required (:error retro-live-res)))
+      (is (false? (:ok? future-live-res)))
+      (is (= :trace-timestamp-invalid (:error future-live-res)))
+      (is (true? (:ok? ok-live-res)))
+      (is (= :settled (get-in ok-live-res [:state :bounties "bounty-live-clock-1" :status]))))))

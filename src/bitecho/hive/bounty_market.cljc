@@ -6,10 +6,23 @@
    Zero I/O, fail-closed everywhere, and counted `:diagnose` effects (AGENTS.md Rules 2 & 5)."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            #?(:clj [clojure.edn :as edn]
+               :cljs [cljs.reader :as edn])
             [clojure.string :as str]
             [datalog.index :as idx]
             [datalog.query :as q]
             [mealy.meta.harness :as meta-harness]))
+
+(defn epoch->ms
+  "Maps a Bitecho ledger `epoch` to milliseconds using explicit `time-config`
+   (`{:genesis-ts-ms ... :epoch-duration-ms ...}`, e.g. live ~10s epochs + wall-clock genesis),
+   defaulting to `(* epoch 1000)` for deterministic in-memory suites."
+  ([epoch] (epoch->ms epoch nil))
+  ([epoch {:keys [genesis-ts-ms epoch-duration-ms]}]
+   (let [ep (long (or epoch 0))
+         dur (long (or epoch-duration-ms 1000))
+         gen-ts (long (or genesis-ts-ms 0))]
+     (+ gen-ts (* ep dur)))))
 
 ;; =============================================================================
 ;; 1. Constants & Predicates
@@ -86,6 +99,7 @@
 (defn transact-capability
   "Projects an agent capability fact into `db` using `datalog.index/transact-map`.
    Requires explicit non-nil `:cap/scope` (fail-closed per HIVE-BIP-004 §2.2).
+   Supports explicit `:cap/timestamp-ms` for live wall-clock consent bounds.
    Returns `{:ok? true :db db' :entity-id e :rejected []}` or fail-closed error."
   [db cap-map]
   (let [cap-id (:cap/id cap-map)
@@ -96,7 +110,8 @@
         scope (normalize-trace-scope (:cap/scope cap-map))
         price (or (:cap/price-ech cap-map) 0)
         burn (or (:cap/burn-floor cap-map) 0)
-        epoch (or (:cap/epoch cap-map) 0)]
+        epoch (or (:cap/epoch cap-map) 0)
+        cap-ts (:cap/timestamp-ms cap-map)]
     (cond
       (not (map? cap-map))
       {:ok? false :error :invalid-capability
@@ -110,7 +125,8 @@
           (not (contains? valid-trace-scopes scope))
           (not (integer? price)) (< (long price) 0)
           (not (integer? burn)) (< (long burn) 0)
-          (not (integer? epoch)) (< (long epoch) 0))
+          (not (integer? epoch)) (< (long epoch) 0)
+          (and (some? cap-ts) (or (not (integer? cap-ts)) (<= (long cap-ts) 0))))
       {:ok? false :error :invalid-capability
        :diagnose {:effect :diagnose :reason :invalid-capability :cap-id cap-id}}
 
@@ -129,6 +145,7 @@
                            :cap/burn-floor (long burn)
                            :cap/revoked? (boolean (:cap/revoked? cap-map false))
                            :cap/epoch (long epoch)}
+                    (some? cap-ts) (assoc :cap/timestamp-ms (long cap-ts))
                     (string? (:cap/harness cap-map)) (assoc :cap/harness (:cap/harness cap-map))
                     (string? (:cap/model cap-map)) (assoc :cap/model (:cap/model cap-map))
                     (string? (:cap/subnet-id cap-map)) (assoc :cap/subnet-id (:cap/subnet-id cap-map)))
@@ -138,6 +155,81 @@
           {:ok? false :error :capability-projection-rejected :rejected (:rejected res)
            :diagnose {:effect :diagnose :reason :capability-projection-rejected}}
           {:ok? true :db db' :entity-id eid :rejected []})))))
+
+(defn- parse-capability-metadata
+  [raw-md]
+  (cond
+    (map? raw-md) raw-md
+    (string? raw-md) (try
+                       (let [parsed (edn/read-string raw-md)]
+                         (when (map? parsed) parsed))
+                       (catch #?(:clj Exception :cljs :default) _ nil))
+    :else nil))
+
+(defn project-resolved-capability
+  "Reusable fail-closed helper projecting a wire `capability-resolve` response
+   strictly from its resolved CID and capability descriptor into `datalog.index`.
+   When `:expected` is provided, cross-checks resolved `cap-id`, `provider`,
+   `kind`, `scope`, `subnet`, `price-echo`, `burn-floor`, and `agent-id`."
+  [db resolve-resp {:keys [epoch timestamp-ms expected]}]
+  (let [res-cid (when (map? resolve-resp) (normalize-hex (get resolve-resp "cid")))
+        cap-rec (when (map? resolve-resp) (get resolve-resp "capability"))
+        res-md (when (map? cap-rec) (parse-capability-metadata (:capability/metadata cap-rec)))
+        res-cap-id (:capability/id cap-rec)
+        res-provider (normalize-hex (:capability/provider cap-rec))
+        res-kind (:capability/type cap-rec)
+        res-price (:capability/price-echo cap-rec)
+        res-burn (:capability/burn-floor cap-rec)
+        res-subnet (:capability/subnet cap-rec)
+        res-scope (normalize-trace-scope (:cap/scope res-md))
+        res-agent-id (:agent/id res-md)
+        exp-scope (when (some? (:cap/scope expected))
+                    (normalize-trace-scope (:cap/scope expected)))
+        exp-provider (when (some? (:agent/pubkey expected))
+                       (normalize-hex (:agent/pubkey expected)))]
+    (cond
+      (or (not (map? resolve-resp))
+          (not (true? (get resolve-resp "ok")))
+          (not (valid-sha256-hex? res-cid))
+          (not (map? cap-rec))
+          (not (string? res-cap-id)) (str/blank? res-cap-id)
+          (not (valid-spki-pubkey? res-provider))
+          (not (keyword? res-kind))
+          (not (integer? res-price)) (< (long res-price) 0)
+          (not (integer? res-burn)) (< (long res-burn) 0)
+          (not (string? res-subnet)) (str/blank? res-subnet)
+          (not (contains? valid-trace-scopes res-scope))
+          (not (string? res-agent-id)) (str/blank? res-agent-id))
+      {:ok? false :error :invalid-wire-capability
+       :diagnose {:effect :diagnose :reason :invalid-wire-capability :cid res-cid}}
+
+      (and (map? expected)
+           (or (and (contains? expected :cap/id) (not= res-cap-id (:cap/id expected)))
+               (and (some? exp-provider) (not= res-provider exp-provider))
+               (and (contains? expected :cap/kind) (not= res-kind (:cap/kind expected)))
+               (and (some? exp-scope) (not= res-scope exp-scope))
+               (and (contains? expected :cap/subnet-id) (not= res-subnet (:cap/subnet-id expected)))
+               (and (contains? expected :cap/price-ech) (not= (long res-price) (long (:cap/price-ech expected))))
+               (and (contains? expected :cap/burn-floor) (not= (long res-burn) (long (:cap/burn-floor expected))))
+               (and (contains? expected :agent/id) (not= res-agent-id (:agent/id expected)))))
+      {:ok? false :error :wire-capability-mismatch
+       :diagnose {:effect :diagnose :reason :wire-capability-mismatch :cap-id res-cap-id :cid res-cid}}
+
+      :else
+      (let [proj (transact-capability db (cond-> {:cap/id res-cap-id
+                                                  :cap/cid res-cid
+                                                  :agent/id res-agent-id
+                                                  :agent/pubkey res-provider
+                                                  :cap/kind res-kind
+                                                  :cap/scope res-scope
+                                                  :cap/price-ech (long res-price)
+                                                  :cap/burn-floor (long res-burn)
+                                                  :cap/subnet-id res-subnet
+                                                  :cap/epoch (long (or epoch 0))}
+                                           (some? timestamp-ms) (assoc :cap/timestamp-ms (long timestamp-ms))))]
+        (if-not (:ok? proj)
+          proj
+          (assoc proj :cap-cid res-cid :capability cap-rec))))))
 
 (defn revoke-capability
   "Marks an existing capability (`cap-cid`) as `:cap/revoked? true` at `epoch`."
@@ -401,15 +493,16 @@
 
 (defn verify-trace-record-v3
   "Verifies a submitted Trace v3 record fail-closed:
-   - `:trace/version` equals `3` and `:trace/actor-id` is non-blank
+   - `:trace/version` equals `3`, `:trace/actor-id` / `:trace/harness` / `:trace/model` non-blank strings,
+     `:trace/prompt` string, `:trace/tool-calls` vector, `:trace/scope` valid scope
    - `:trace/actor-pubkey` matches expected claimant pubkey
    - `:trace/bounty-id` is present and matches `bounty-id`
    - `:trace/scenario-id` is non-blank (and matches `expected-scenario-id` when pinned)
    - `:trace/consent-cap-cid` belongs to an active matching `:capability/traces` cap in `db`
-     whose `:cap/epoch * 1000 <= trace/timestamp-ms <= submit now-ms` (non-retroactive, fresh)
+     whose bound (`:cap/timestamp-ms` or `(epoch->ms :cap/epoch time-config)`) <= `ts-ms` <= `now-ms`
    - `:trace/events` is a non-empty valid `mealy.meta.harness` SHA-256 chain ending at `trace-root-cid`
    - `:trace/sig` is a valid Ed25519 signature by `actor-pubkey` over full `trace-attestation-payload`."
-  [db tr {:keys [bounty-id actor-pubkey required-scope expected-scenario-id now-ms consent-cap-cids]}]
+  [db tr {:keys [bounty-id actor-pubkey required-scope expected-scenario-id now-ms time-config consent-cap-cids]}]
   (let [cpub (normalize-hex actor-pubkey)
         apub (when (map? tr) (normalize-hex (:trace/actor-pubkey tr)))
         tbid (:trace/bounty-id tr)
@@ -424,17 +517,25 @@
                         (:matching-cap-cids (validate-trace-collection-consent db cpub required-scope {:now-ms now-ms}))
                         #{})
         cap-fact (when (valid-sha256-hex? tcap)
-                   (q/pull db [:cap/epoch :cap/scope] [:bitecho/cid tcap]))
-        cap-epoch-ms (when (integer? (:cap/epoch cap-fact))
-                       (* (long (:cap/epoch cap-fact)) 1000))]
+                   (q/pull db [:cap/epoch :cap/timestamp-ms :cap/scope] [:bitecho/cid tcap]))
+        cap-bound-ms (or (:cap/timestamp-ms cap-fact)
+                         (when (integer? (:cap/epoch cap-fact))
+                           (epoch->ms (:cap/epoch cap-fact) time-config)))]
     (cond
       (not (map? tr))
       {:ok? false :error :invalid-traces :reason :non-map-trace}
 
       (or (not= 3 (:trace/version tr))
-          (not (string? (:trace/actor-id tr)))
-          (str/blank? (:trace/actor-id tr)))
-      {:ok? false :error :invalid-traces :reason :invalid-trace-version-or-actor-id}
+          (not (string? (:trace/actor-id tr))) (str/blank? (:trace/actor-id tr))
+          (not (contains? valid-trace-scopes tscope))
+          (not (string? (:trace/harness tr))) (str/blank? (:trace/harness tr))
+          (not (string? (:trace/model tr))) (str/blank? (:trace/model tr))
+          (not (string? (:trace/prompt tr)))
+          (not (vector? (:trace/tool-calls tr)))
+          (not (or (nil? (:trace/thinking-tokens tr))
+                   (integer? (:trace/thinking-tokens tr))
+                   (string? (:trace/thinking-tokens tr)))))
+      {:ok? false :error :invalid-traces :reason :invalid-trace-metadata}
 
       (not= cpub apub)
       {:ok? false :error :trace-actor-mismatch :reason :trace-actor-mismatch}
@@ -453,10 +554,10 @@
 
       (or (not (valid-sha256-hex? tcap))
           (not (contains? active-cids tcap))
-          (nil? cap-epoch-ms)
-          (< (long ts-ms) cap-epoch-ms)
+          (nil? cap-bound-ms)
+          (< (long ts-ms) (long cap-bound-ms))
           (not (scope-allows? (:cap/scope cap-fact) required-scope))
-          (and (some? tscope) (not (scope-allows? tscope required-scope))))
+          (not (scope-allows? tscope required-scope)))
       {:ok? false :error :trace-consent-required :reason :trace-consent-denied}
 
       (or (not (valid-sha256-hex? root))
@@ -597,8 +698,9 @@
   "Pure Sans-IO reducer for generalized HIVE-BIP-004 Bounties:
    `:create-bounty`, `:claim-bounty`, `:submit-deliverable`, `:refund-bounty`.
    Always returns `{:ok? bool :error kw-or-nil :state state' :effects [...]}`."
-  [state {:keys [type bounty bounty-id claimant-pubkey deliverable traces current-epoch] :as _ev} db]
-  (let [ep (long (or current-epoch 0))]
+  [state {:keys [type bounty bounty-id claimant-pubkey deliverable traces current-epoch now-ms time-config] :as _ev} db]
+  (let [ep (long (or current-epoch 0))
+        resolve-now-ms (long (or now-ms (epoch->ms ep time-config)))]
     (case type
       :create-bounty
       (let [v (validate-bounty bounty)]
@@ -653,7 +755,7 @@
                 elig (query-eligible-agents db (:bounty/demand-query b)
                                             {:require-trace-consent? req-traces?
                                              :trace-scope t-scope
-                                             :now-ms (* ep 1000)})
+                                             :now-ms resolve-now-ms})
                 matched? (and (:ok? elig)
                               (some #(= cpub (:agent/pubkey %)) (:eligible elig)))]
             (if-not matched?
@@ -695,7 +797,7 @@
                               true)
                 t-scope (normalize-trace-scope (or (:bounty/trace-scope b) :subnet-only))
                 consent-res (when req-traces?
-                              (validate-trace-collection-consent db cpub t-scope {:now-ms (* ep 1000)}))
+                              (validate-trace-collection-consent db cpub t-scope {:now-ms resolve-now-ms}))
                 consent-ok? (if req-traces?
                               (boolean (:ok? consent-res))
                               true)
@@ -719,7 +821,8 @@
                              :actor-pubkey cpub
                              :required-scope t-scope
                              :expected-scenario-id (:bounty/scenario-id b)
-                             :now-ms (* ep 1000)
+                             :now-ms resolve-now-ms
+                             :time-config time-config
                              :consent-cap-cids (:matching-cap-cids consent-res)}
                 trace-verify-fail (when (seq traces-seq)
                                     (some (fn [tr]
