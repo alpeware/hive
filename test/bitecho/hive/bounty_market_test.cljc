@@ -513,14 +513,24 @@
                                           :actor-id "worker"
                                           :kp worker-kp
                                           :tag "schema-run-1"
-                                          :ts-ms 12000})
+                                          :ts-ms 11500})
           valid-t2 (make-signed-trace db {:bounty-id "bounty-schema-1"
                                           :scenario-id "scen-schema-1"
                                           :actor-id "worker"
                                           :kp worker-kp
                                           :tag "schema-run-2"
-                                          :ts-ms 12001})
+                                          :ts-ms 11501})
+          head1 (:trace/deliverable-cid valid-t1)
           head2 (:trace/deliverable-cid valid-t2)
+          ;; L4 probe: build-trace-record-v3 refuses chained :events without :private-key unless :allow-unsigned? true
+          unsigned-build-res (bm/build-trace-record-v3 db {:scenario-id "scen-schema-1"
+                                                           :bounty-id "bounty-schema-1"
+                                                           :actor-id "worker"
+                                                           :actor-pubkey worker-pk
+                                                           :trace-scope :subnet-only
+                                                           :events (:trace/events valid-t1)
+                                                           :deliverable-cid head1
+                                                           :timestamp-ms 11500})
           ;; M2 probe 1: {} + 1 trace rejected
           empty-sub (bm/step-bounty (:state cl-res)
                                     {:type :submit-deliverable
@@ -546,8 +556,19 @@
                                       :claimant-pubkey worker-pk
                                       :deliverable {:welcome-msg-cid (valid-cid "7")
                                                     :newcomer-cap-cid (valid-cid "8")
-                                                    :trace-head-hash (:trace/deliverable-cid valid-t1)}
+                                                    :trace-head-hash head1}
                                       :traces [valid-t1]
+                                      :current-epoch 12}
+                                     db)
+          ;; Axiom 44d1d516 M1: duplicate trace in one submission cannot satisfy :min-traces 2
+          dup-in-sub (bm/step-bounty (:state cl-res)
+                                     {:type :submit-deliverable
+                                      :bounty-id "bounty-schema-1"
+                                      :claimant-pubkey worker-pk
+                                      :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                    :newcomer-cap-cid (valid-cid "8")
+                                                    :trace-head-hash head1}
+                                      :traces [valid-t1 valid-t1]
                                       :current-epoch 12}
                                      db)
           ;; M2 / Nexus L1: submission at or past :expires-epoch rejected with :bounty-expired
@@ -662,6 +683,56 @@
                                         :traces [valid-t1 (dissoc valid-t2 :trace/sig)]
                                         :current-epoch 12}
                                        db)
+          ;; Axiom 44d1d516 L1: post-signing tamper on harness/prompt/tool-calls rejects `:trace-signature-invalid`
+          tampered-meta-sub (bm/step-bounty (:state cl-res)
+                                            {:type :submit-deliverable
+                                             :bounty-id "bounty-schema-1"
+                                             :claimant-pubkey worker-pk
+                                             :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                           :newcomer-cap-cid (valid-cid "8")
+                                                           :trace-head-hash head2}
+                                             :traces [valid-t1 (assoc valid-t2 :trace/harness "forged-harness")]
+                                             :current-epoch 12}
+                                            db)
+          ;; Axiom 44d1d516 L2: future timestamp (> submit epoch*1000) & retroactive consent fail closed
+          future-t2 (make-signed-trace db {:bounty-id "bounty-schema-1"
+                                           :scenario-id "scen-schema-1"
+                                           :actor-id "worker"
+                                           :kp worker-kp
+                                           :tag "schema-future"
+                                           :ts-ms 15000})
+          future-ts-sub (bm/step-bounty (:state cl-res)
+                                        {:type :submit-deliverable
+                                         :bounty-id "bounty-schema-1"
+                                         :claimant-pubkey worker-pk
+                                         :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                       :newcomer-cap-cid (valid-cid "8")
+                                                       :trace-head-hash (:trace/deliverable-cid future-t2)}
+                                         :traces [valid-t1 future-t2]
+                                         :current-epoch 12}
+                                        db)
+          db-late-cap (:db (bm/transact-capability
+                            db
+                            {:cap/id "cap-traces-late"
+                             :cap/cid (valid-cid "4")
+                             :agent/id "worker"
+                             :agent/pubkey worker-pk
+                             :cap/kind :capability/traces
+                             :cap/scope :subnet-only
+                             :cap/epoch 15}))
+          retro-t2 (:trace (bm/sign-trace-record-v3
+                            (assoc valid-t2 :trace/consent-cap-cid (valid-cid "4"))
+                            (:private worker-kp)))
+          retroactive-consent-sub (bm/step-bounty (:state cl-res)
+                                                  {:type :submit-deliverable
+                                                   :bounty-id "bounty-schema-1"
+                                                   :claimant-pubkey worker-pk
+                                                   :deliverable {:welcome-msg-cid (valid-cid "7")
+                                                                 :newcomer-cap-cid (valid-cid "8")
+                                                                 :trace-head-hash head2}
+                                                   :traces [valid-t1 retro-t2]
+                                                   :current-epoch 19}
+                                                  db-late-cap)
           ;; L3 probe 12: missing :trace/bounty-id & wrong :trace/scenario-id fail closed (Axiom seq 2172 L3)
           missing-bounty-sub (bm/step-bounty (:state cl-res)
                                              {:type :submit-deliverable
@@ -735,12 +806,17 @@
       (is (= :subnet-only (:scope (bm/validate-trace-collection-consent db worker-pk :subnet-only))))
       (is (false? (:ok? (bm/validate-trace-collection-consent db worker-pk :public))))
       (is (true? (:ok? cl-res)))
+      (is (false? (:ok? unsigned-build-res)))
+      (is (= :invalid-trace-signature-input (:error unsigned-build-res)))
       (is (false? (:ok? empty-sub)))
       (is (= :deliverable-rejected (:error empty-sub)))
       (is (false? (:ok? partial-sub)))
       (is (= :deliverable-rejected (:error partial-sub)))
       (is (false? (:ok? few-traces)))
       (is (= :deliverable-rejected (:error few-traces)))
+      (is (false? (:ok? dup-in-sub)))
+      (is (= :trace-replay-rejected (:error dup-in-sub)))
+      (is (= :duplicate-trace-in-submission (get-in dup-in-sub [:effects 0 :reason])))
       (is (false? (:ok? expired-sub)))
       (is (= :bounty-expired (:error expired-sub)))
       (is (false? (:ok? str-traces-sub)))
@@ -761,6 +837,12 @@
       (is (= :trace-signature-invalid (:error wrong-signer-sub)))
       (is (false? (:ok? unsigned-sub)))
       (is (= :trace-signature-invalid (:error unsigned-sub)))
+      (is (false? (:ok? tampered-meta-sub)))
+      (is (= :trace-signature-invalid (:error tampered-meta-sub)))
+      (is (false? (:ok? future-ts-sub)))
+      (is (= :trace-timestamp-invalid (:error future-ts-sub)))
+      (is (false? (:ok? retroactive-consent-sub)))
+      (is (= :trace-consent-required (:error retroactive-consent-sub)))
       (is (false? (:ok? missing-bounty-sub)))
       (is (= :trace-bounty-mismatch (:error missing-bounty-sub)))
       (is (false? (:ok? wrong-scenario-sub)))

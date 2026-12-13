@@ -129,7 +129,14 @@
                       (integer? res-burn)
                       (string? res-subnet)
                       (keyword? res-scope)
-                      (string? res-agent-id))
+                      (string? res-agent-id)
+                      (= res-cap-id cap-id)
+                      (= res-provider (:pubkey pub-node'))
+                      (= res-kind kind)
+                      (= (bm/normalize-trace-scope res-scope) (bm/normalize-trace-scope scope))
+                      (= res-subnet welcome-subnet)
+                      (= (long res-price) (long (or price 0)))
+                      (= res-agent-id agent-id))
         _ (when-not wire-ok?
             (throw (ex-info "Wire capability-publish/resolve validation failed"
                             {:cap-id cap-id :pub-res (:response pub-res) :drop-info drop-info :resolve res-resp})))

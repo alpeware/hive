@@ -289,16 +289,25 @@
                        (:head-hash tr)))))
 
 (defn trace-attestation-payload
-  "Canonical Fressian-signable payload binding a Trace v3 record to its
-   bounty id, claimant actor pubkey, active consent cap CID, hash-chain head,
-   scenario id, and timestamp."
+  "Canonical Fressian-signable payload binding a Trace v3 record to all of its
+   provenance and execution fields (`version`, `bounty-id`, `scenario-id`, `actor-id`,
+   `actor-pubkey`, `consent-cap-cid`, `scope`, `harness`, `model`, `prompt`,
+   `thinking-tokens`, `tool-calls`, hash-chain head `deliverable-cid`, and `timestamp-ms`)."
   [tr]
   {:attest/kind :hive.trace.attestation/v3
+   :trace/version (long (or (:trace/version tr) 3))
    :trace/bounty-id (:trace/bounty-id tr)
+   :trace/scenario-id (:trace/scenario-id tr)
+   :trace/actor-id (:trace/actor-id tr)
    :trace/actor-pubkey (normalize-hex (:trace/actor-pubkey tr))
    :trace/consent-cap-cid (normalize-hex (:trace/consent-cap-cid tr))
+   :trace/scope (normalize-trace-scope (:trace/scope tr))
+   :trace/harness (:trace/harness tr)
+   :trace/model (:trace/model tr)
+   :trace/prompt (:trace/prompt tr)
+   :trace/thinking-tokens (:trace/thinking-tokens tr)
+   :trace/tool-calls (vec (or (:trace/tool-calls tr) []))
    :trace/deliverable-cid (trace-root-cid tr)
-   :trace/scenario-id (:trace/scenario-id tr)
    :trace/timestamp-ms (long (or (:trace/timestamp-ms tr) 0))})
 
 (defn sign-trace-record-v3
@@ -308,16 +317,21 @@
   [tr private-key]
   (let [root (trace-root-cid tr)
         apub (normalize-hex (:trace/actor-pubkey tr))
-        cap-cid (normalize-hex (:trace/consent-cap-cid tr))]
+        cap-cid (normalize-hex (:trace/consent-cap-cid tr))
+        scope (normalize-trace-scope (:trace/scope tr))]
     (if (or (nil? private-key)
             (not (map? tr))
+            (not= 3 (:trace/version tr))
             (not (string? (:trace/bounty-id tr))) (str/blank? (:trace/bounty-id tr))
             (not (string? (:trace/scenario-id tr))) (str/blank? (:trace/scenario-id tr))
+            (not (string? (:trace/actor-id tr))) (str/blank? (:trace/actor-id tr))
+            (not (contains? valid-trace-scopes scope))
             (not (valid-spki-pubkey? apub))
             (not (valid-sha256-hex? cap-cid))
             (not (valid-sha256-hex? root))
             (= root genesis-prev-hash-hex)
-            (not (integer? (:trace/timestamp-ms tr))))
+            (not (integer? (:trace/timestamp-ms tr)))
+            (<= (long (:trace/timestamp-ms tr)) 0))
       {:ok? false :error :invalid-trace-signature-input
        :diagnose {:effect :diagnose :reason :invalid-trace-signature-input}}
       (let [sig-hex (str/lower-case
@@ -330,11 +344,11 @@
   "Constructs a canonical HIVE-BIP-004 Trace v3 record iff `actor-pubkey`
    holds an active `:capability/traces` consent for `trace-scope`. Fails closed.
    When `:events` is provided, verifies the `mealy.meta.harness` hash chain against
-   `deliverable-cid` (or the final event hash). When `:private-key` (and `:bounty-id`)
-   are provided, attaches `:trace/sig` via `sign-trace-record-v3`."
+   `deliverable-cid` (or the final event hash) and requires `:private-key` + `:bounty-id`
+   so chained traces are always Ed25519-signed (unless `:allow-unsigned? true`)."
   [db {:keys [scenario-id actor-id actor-pubkey trace-scope harness model
               prompt thinking-tokens tool-calls deliverable-cid timestamp-ms
-              bounty-id events private-key]}]
+              bounty-id events private-key allow-unsigned?]}]
   (let [consent (validate-trace-collection-consent db actor-pubkey (normalize-trace-scope (or trace-scope :subnet-only))
                                                    {:now-ms timestamp-ms})]
     (if-not (:ok? consent)
@@ -352,7 +366,8 @@
         (cond
           (or (not (string? scenario-id)) (str/blank? scenario-id)
               (not (string? actor-id)) (str/blank? actor-id)
-              (not (integer? timestamp-ms)))
+              (not (integer? timestamp-ms))
+              (<= (long timestamp-ms) 0))
           {:ok? false :error :invalid-trace-record
            :diagnose {:effect :diagnose :reason :invalid-trace-record}}
 
@@ -360,13 +375,17 @@
           {:ok? false :error :trace-chain-invalid
            :diagnose {:effect :diagnose :reason :trace-chain-invalid}}
 
+          (and (some? events) (not allow-unsigned?) (nil? private-key))
+          {:ok? false :error :invalid-trace-signature-input
+           :diagnose {:effect :diagnose :reason :missing-private-key-for-signed-trace}}
+
           :else
           (let [base (cond-> {:trace/version 3
                               :trace/scenario-id scenario-id
                               :trace/actor-id actor-id
                               :trace/actor-pubkey (:agent/pubkey consent)
                               :trace/consent-cap-cid (:consent-cap-cid consent)
-                              :trace/scope (:scope consent)
+                              :trace/scope (normalize-trace-scope (:scope consent))
                               :trace/harness (str (or harness "unknown"))
                               :trace/model (str (or model "unknown"))
                               :trace/prompt (str (or prompt ""))
@@ -382,27 +401,40 @@
 
 (defn verify-trace-record-v3
   "Verifies a submitted Trace v3 record fail-closed:
+   - `:trace/version` equals `3` and `:trace/actor-id` is non-blank
    - `:trace/actor-pubkey` matches expected claimant pubkey
    - `:trace/bounty-id` is present and matches `bounty-id`
    - `:trace/scenario-id` is non-blank (and matches `expected-scenario-id` when pinned)
    - `:trace/consent-cap-cid` belongs to an active matching `:capability/traces` cap in `db`
+     whose `:cap/epoch * 1000 <= trace/timestamp-ms <= submit now-ms` (non-retroactive, fresh)
    - `:trace/events` is a non-empty valid `mealy.meta.harness` SHA-256 chain ending at `trace-root-cid`
-   - `:trace/sig` is a valid Ed25519 signature by `actor-pubkey` over `trace-attestation-payload`."
+   - `:trace/sig` is a valid Ed25519 signature by `actor-pubkey` over full `trace-attestation-payload`."
   [db tr {:keys [bounty-id actor-pubkey required-scope expected-scenario-id now-ms consent-cap-cids]}]
   (let [cpub (normalize-hex actor-pubkey)
         apub (when (map? tr) (normalize-hex (:trace/actor-pubkey tr)))
         tbid (:trace/bounty-id tr)
         tsid (:trace/scenario-id tr)
         tcap (when (map? tr) (normalize-hex (:trace/consent-cap-cid tr)))
+        tscope (when (map? tr) (normalize-trace-scope (:trace/scope tr)))
+        ts-ms (:trace/timestamp-ms tr)
         root (trace-root-cid tr)
         evs (:trace/events tr)
         sig-hex (when (map? tr) (normalize-hex (:trace/sig tr)))
         active-cids (or consent-cap-cids
                         (:matching-cap-cids (validate-trace-collection-consent db cpub required-scope {:now-ms now-ms}))
-                        #{})]
+                        #{})
+        cap-fact (when (valid-sha256-hex? tcap)
+                   (q/pull db [:cap/epoch :cap/scope] [:bitecho/cid tcap]))
+        cap-epoch-ms (when (integer? (:cap/epoch cap-fact))
+                       (* (long (:cap/epoch cap-fact)) 1000))]
     (cond
       (not (map? tr))
       {:ok? false :error :invalid-traces :reason :non-map-trace}
+
+      (or (not= 3 (:trace/version tr))
+          (not (string? (:trace/actor-id tr)))
+          (str/blank? (:trace/actor-id tr)))
+      {:ok? false :error :invalid-traces :reason :invalid-trace-version-or-actor-id}
 
       (not= cpub apub)
       {:ok? false :error :trace-actor-mismatch :reason :trace-actor-mismatch}
@@ -414,8 +446,17 @@
           (and (some? expected-scenario-id) (not= expected-scenario-id tsid)))
       {:ok? false :error :trace-scenario-mismatch :reason :trace-scenario-mismatch}
 
+      (or (not (integer? ts-ms))
+          (<= (long ts-ms) 0)
+          (and (integer? now-ms) (pos? (long now-ms)) (> (long ts-ms) (long now-ms))))
+      {:ok? false :error :trace-timestamp-invalid :reason :trace-timestamp-invalid}
+
       (or (not (valid-sha256-hex? tcap))
-          (not (contains? active-cids tcap)))
+          (not (contains? active-cids tcap))
+          (nil? cap-epoch-ms)
+          (< (long ts-ms) cap-epoch-ms)
+          (not (scope-allows? (:cap/scope cap-fact) required-scope))
+          (and (some? tscope) (not (scope-allows? tscope required-scope))))
       {:ok? false :error :trace-consent-required :reason :trace-consent-denied}
 
       (or (not (valid-sha256-hex? root))
@@ -426,8 +467,7 @@
           (not (meta-harness/verify-trace-chain? evs root)))
       {:ok? false :error :trace-chain-invalid :reason :trace-chain-invalid}
 
-      (or (not (integer? (:trace/timestamp-ms tr)))
-          (not (valid-ed25519-sig-hex? sig-hex))
+      (or (not (valid-ed25519-sig-hex? sig-hex))
           (not (crypto/verify cpub
                               (fressian/canonical-signing-bytes (trace-attestation-payload tr))
                               sig-hex)))
@@ -687,6 +727,8 @@
                                               (when-not (:ok? vr) vr)))
                                           traces-seq))
                 trace-roots (into #{} (keep trace-root-cid traces-seq))
+                dup-roots? (and (seq traces-seq)
+                                (not= (count trace-roots) (count traces-seq)))
                 head-required? (or req-traces? (some? deliv-head) (seq traces-seq))
                 head-mismatch? (and head-required?
                                     (or (not (valid-sha256-hex? deliv-head))
@@ -695,7 +737,7 @@
                 used-roots (or (:used-trace-roots state) #{})
                 all-roots (cond-> trace-roots
                             (valid-sha256-hex? deliv-head) (conj deliv-head))
-                replay-hit? (boolean (some used-roots all-roots))
+                replay-hit? (or dup-roots? (boolean (some used-roots all-roots)))
                 pred-fn (:pred/fn dp)
                 pred-res (cond
                            (not (and (map? deliverable) (seq deliverable)))
@@ -709,6 +751,9 @@
 
                            (< (count traces-seq) min-traces)
                            {:ok? false :reason :insufficient-traces :min-traces min-traces :actual (count traces-seq)}
+
+                           (and (not dup-roots?) (< (count trace-roots) min-traces))
+                           {:ok? false :reason :insufficient-distinct-traces :min-traces min-traces :actual (count trace-roots)}
 
                            (fn? pred-fn)
                            (pred-fn deliverable)
@@ -752,7 +797,10 @@
               replay-hit?
               {:ok? false :error :trace-replay-rejected
                :state (inc-diag state :deliverable-rejected)
-               :effects [{:effect :diagnose :reason :trace-replay-rejected :bounty-id bounty-id :roots all-roots}]}
+               :effects [{:effect :diagnose :reason (if dup-roots?
+                                                      :duplicate-trace-in-submission
+                                                      :trace-replay-rejected)
+                          :bounty-id bounty-id :roots all-roots}]}
 
               :else
               (let [split (compute-escrow-split (get-in b [:bounty/escrow :amount-ech])
