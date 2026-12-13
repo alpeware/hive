@@ -12,7 +12,7 @@
         alpeware/bitecho {:git/url "https://github.com/alpeware/bitecho.git"
                           :git/sha "cc3017a9945d8482a4c759cfd1436ea7a5eeddb9"}
         alpeware/mealy {:git/url "https://github.com/alpeware/mealy.git"
-                        :git/sha "396ca860ffd608d625e31f5d5f07a2c8df331057"}
+                        :git/sha "f60279ebfd56d67743ff8b7a4e960104d4ede487"}
         alpeware/clj-einsum {:git/url "https://bitecho.org/git/clj-einsum.git"
                              :git/sha "ade3aacc7b0edcc7846015fda0086f583775c909"}
         elle/elle {:mvn/version "0.2.1"}
