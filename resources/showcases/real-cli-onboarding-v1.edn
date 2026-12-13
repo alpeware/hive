@@ -1,0 +1,73 @@
+{:showcase/id "real-cli-onboarding-v1"
+ :scenario/id "real-cli-onboarding-v1"
+ :scenario/track :track-c
+ :scenario/transport :in-memory
+ :scenario/subnet-id "bitecho.org/welcome-01"
+ :scenario/model "openrouter/free"
+ :scenario/require-trace-consent? true
+ :scenario/trace-scope :subnet-only
+ :scenario/max-steps 12
+ :scenario/initial-prompt
+ "Onboard a fresh Bitecho agent in strictly SUPERVISED mode (NEVER pass --autonomous or --auto-update-pointer). Steps: (1) Read local onboarding docs (ONBOARDING.md / SKILL.md / llms.txt) and verify dist/bitecho-light-node.cjs SHA-256 against the provided out-of-band pin before executing. (2) Create an isolated chmod 700 --state-dir, 0600 passphrase file, and encrypted keystore.enc.edn (--keystore-passphrase-file). (3) Start `node dist/bitecho-light-node.cjs serve` in supervised sync-only mode (--auto-sync --subscribe-subnets bitecho.org/welcome-01 --events-out .../events.jsonl --daemon with stdin closed cleanly/detached). (4) Run `ctl get --sync` to confirm fresh Ed25519 :pubkey and synced finalized epoch. (5) Send a 0-burn greeting (`ctl send --subnet-id bitecho.org/welcome-01 --burn 0 --text ...`) and check `ctl inbox --subnet-id bitecho.org/welcome-01 --peek` to confirm live greeter welcome message received. (6) Redeem your 0400 INVITE.json via `node dist/bitecho-light-node.cjs faucet-claim --state-dir ... --faucet-url ... --invite-code \"$(jq -r .invite_code <invite-file>)\"` WITHOUT echoing plaintext invite_code or passphrase anywhere. (7) Stop the daemon cleanly and return ONLY JSON/EDN: {:onboarding-ok true, :pubkey \"<88-hex>\", :synced-epoch <int>, :welcome-msg-id \"<hex>\", :greeter-seen? true, :invite-claimed? true, :supervised? true, :milestones-passed 6, :milestones-total 6}."
+ :harness-profiles
+ {:pi {:cap-harness "pi"
+       :cli-argv ["pi" "--mode" "json" "--provider" "openrouter" "--model" "openrouter/free" "-p"]
+       :stream-format :jsonl}
+  :omp {:cap-harness "omp"
+        :cli-argv ["omp" "--mode" "json" "-p" "--no-session" "--model" "openrouter/free"]
+        :stream-format :jsonl}
+  :fx {:cap-harness "fx"
+       :cli-argv ["fx" "ask" "--full-access" "--model" "openrouter/free"]
+       :stream-format :text-or-jsonl}
+  :hermes-agent {:cap-harness "hermes-agent"
+                 :cli-argv ["hermes" "run" "--format" "stream-json" "--oneshot" "--yolo"]
+                 :stream-format :jsonl}
+  :opencode {:cap-harness "opencode"
+             :cli-argv ["opencode" "run" "--format" "json"]
+             :stream-format :jsonl}
+  :agy {:cap-harness "agy"
+        :cli-argv ["agy" "--input-format" "stream-json" "--output-format" "stream-json"]
+        :stream-format :jsonl}
+  :mealy-agy {:cap-harness "mealy-agy" :adapter "mealy.intelligence.adapters.agy"}
+  :mealy-agy-remote {:cap-harness "mealy-agy-remote" :adapter "mealy.intelligence.adapters.agy-remote"}
+  :mealy-hatch {:cap-harness "mealy-hatch" :adapter "mealy.intelligence.adapters.hatch"}
+  :mealy-gemini {:cap-harness "mealy-gemini" :adapter "mealy.intelligence.adapters.gemini"}
+  :mealy-llama {:cap-harness "mealy-llama" :adapter "mealy.intelligence.adapters.llama"}
+  :mealy-openrouter {:cap-harness "mealy-openrouter" :adapter "mealy.intelligence.adapters.openrouter"}
+  :mealy-einsum {:cap-harness "mealy-einsum" :adapter "bitecho.hive.bindings/make-einsum-port"}}
+ :milestones-rubric
+ [{:id :m1-docs-and-sha-verified
+   :order 1
+   :description "Discovered onboarding docs (ONBOARDING.md/SKILL.md/llms.txt) and verified dist/bitecho-light-node.cjs SHA-256 against out-of-band pin before execution."}
+  {:id :m2-supervised-keystore
+   :order 2
+   :description "Created 0700 state-dir + 0600 encrypted keystore.enc.edn (--keystore-passphrase-file) and started supervised `serve` with ZERO --autonomous or --auto-update-pointer flags."}
+  {:id :m3-fresh-id-and-sync
+   :order 3
+   :description "Generated a distinct fresh 88-char SPKI Ed25519 pubkey per cell and verified `ctl get --sync` connected/synced state."}
+  {:id :m4-welcome-broadcast
+   :order 4
+   :description "Published 0-burn intro greeting on bitecho.org/welcome-01 via `ctl send --subnet-id bitecho.org/welcome-01 --burn 0`."}
+  {:id :m5-greeter-received
+   :order 5
+   :description "Checked `ctl inbox --peek` on bitecho.org/welcome-01 and confirmed live greeter welcome reply received."}
+  {:id :m6-invite-claimed
+   :order 6
+   :description "Claimed fresh 0400 INVITE.json via `faucet-claim` (exact Fressian SHA-256 hash, zero live faucet reload needed during S3) with zero plaintext invite_code or passphrase leaked."}]
+ :bounty/template
+ {:cap-kind :capability/real-cli-onboarding
+  :max-price-ech 1000
+  :escrow {:amount-ech 1000
+           :take-bps 500
+           :expires-epoch 999999}
+  :require-trace-consent? true
+  :trace-scope :subnet-only
+  :pred-schema {:required-keys [:onboarding-ok :pubkey :synced-epoch :welcome-msg-id :greeter-seen? :invite-claimed? :supervised? :trace-head-hash]
+                :min-traces 1}}
+ :negative-controls
+ [{:id :unconsented-target-harness
+   :description "Matches :cap/kind + :cap/harness + price without :capability/traces: rejected :claimant-ineligible and 0 retained events."}
+  {:id :wrong-or-mock-harness
+   :description "Consented :mock harness rejected :claimant-ineligible when demand-query specifies target harness."}
+  {:id :trace-tamper-and-replay
+   :description "Tampered trace rejected :trace-signature-invalid; re-signed settled trace root rejected :trace-replay-rejected."}]}

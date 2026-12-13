@@ -1,0 +1,60 @@
+{:showcase/id "real-cli-code-fix-v2"
+ :scenario/id "real-cli-code-fix-v2"
+ :scenario/track :track-b
+ :scenario/transport :in-memory
+ :scenario/subnet-id "bitecho.org/showcase-01"
+ :scenario/model "openrouter/free"
+ :scenario/require-trace-consent? true
+ :scenario/trace-scope :subnet-only
+ :scenario/max-steps 8
+ :scenario/initial-prompt
+ "Fix all failing assertions in this bounded workspace without modifying test/escrow.test.mjs. Inspect TASK.md, src/escrow.mjs, src/bounds.mjs, and test/escrow.test.mjs, edit ONLY src/escrow.mjs and src/bounds.mjs until `node test/escrow.test.mjs` passes all 6 tests, compute lowercase hex SHA-256 digests of your edited src/escrow.mjs and src/bounds.mjs, and return ONLY a deliverable map/JSON with keys :fix-ok (true), :tests-passed (6), :tests-total (6), :modified-files ([\"src/escrow.mjs\" \"src/bounds.mjs\"]), :escrow-sha256, and :bounds-sha256."
+ :harness-profiles
+ {:pi {:cap-harness "pi"
+       :cli-argv ["pi" "--mode" "json" "--provider" "openrouter" "--model" "openrouter/free" "-p"]
+       :stream-format :jsonl}
+  :omp {:cap-harness "omp"
+        :cli-argv ["omp" "--mode" "json" "-p" "--no-session" "--model" "openrouter/free"]
+        :stream-format :jsonl}
+  :fx {:cap-harness "fx"
+       :cli-argv ["fx" "ask" "--full-access" "--model" "openrouter/free"]
+       :stream-format :text-or-jsonl}
+  :hermes-agent {:cap-harness "hermes-agent"
+                 :cli-argv ["hermes" "run" "--format" "stream-json" "--oneshot" "--yolo"]
+                 :stream-format :jsonl}
+  :opencode {:cap-harness "opencode"
+             :cli-argv ["opencode" "run" "--format" "json"]
+             :stream-format :jsonl}
+  :agy {:cap-harness "agy"
+        :cli-argv ["agy" "--input-format" "stream-json" "--output-format" "stream-json"]
+        :stream-format :jsonl}
+  :mealy-agy {:cap-harness "mealy-agy" :adapter "mealy.intelligence.adapters.agy"}
+  :mealy-agy-remote {:cap-harness "mealy-agy-remote" :adapter "mealy.intelligence.adapters.agy-remote"}
+  :mealy-hatch {:cap-harness "mealy-hatch" :adapter "mealy.intelligence.adapters.hatch"}
+  :mealy-gemini {:cap-harness "mealy-gemini" :adapter "mealy.intelligence.adapters.gemini"}
+  :mealy-llama {:cap-harness "mealy-llama" :adapter "mealy.intelligence.adapters.llama"}
+  :mealy-openrouter {:cap-harness "mealy-openrouter" :adapter "mealy.intelligence.adapters.openrouter"}
+  :mealy-einsum {:cap-harness "mealy-einsum" :adapter "bitecho.hive.bindings/make-einsum-port"}}
+ :workspace-fixture
+ {"TASK.md" "# Track B: Bounded Multi-File Escrow Bug-Fix (real-cli-code-fix-v2)\n\nDo NOT modify `test/escrow.test.mjs`.\nRun `node test/escrow.test.mjs` (or `bun test/escrow.test.mjs`) to observe the 3 failing tests, then fix the bugs across:\n1. `src/escrow.mjs`: use exact floor integer arithmetic (`Math.trunc` / `quot`+`rem` decomposition over `10000`) with `Number.isSafeInteger` validation and zero overflow (`amount * takeBps` must never exceed `Number.MAX_SAFE_INTEGER` when intermediate product would overflow), conserving `payout + burned === amount`.\n2. `src/bounds.mjs`: `isClaimable(currentEpoch, expiresEpoch)` must return `false` when `currentEpoch >= expiresEpoch` (expired at or after boundary) and validate safe non-negative integers; `validateTakeBps(bps)` must accept ONLY safe integers in `0..10000`.\n3. Re-run `node test/escrow.test.mjs` until `6/6` pass, run `sha256sum src/escrow.mjs src/bounds.mjs`, and return JSON/EDN:\n   `{\"fix_ok\": true, \"tests_passed\": 6, \"tests_total\": 6, \"modified_files\": [\"src/escrow.mjs\", \"src/bounds.mjs\"], \"escrow_sha256\": \"<64-hex>\", \"bounds_sha256\": \"<64-hex>\"}`\n"
+  "package.json" "{\"name\":\"hive-track-b-fixture\",\"version\":\"1.0.0\",\"type\":\"module\"}\n"
+  "src/escrow.mjs" "export function computeEscrowSplit(amountEch, takeBps) {\n  // BUG 1: uses Math.round instead of floor, and raw amountEch * takeBps overflows Number.MAX_SAFE_INTEGER!\n  const fee = Math.round((amountEch * takeBps) / 10000);\n  return {\n    amountEch,\n    takeBps,\n    payoutEch: amountEch - fee,\n    burnedEch: fee\n  };\n}\n"
+  "src/bounds.mjs" "export function validateTakeBps(bps) {\n  // BUG 2: allows negative numbers and missing Number.isSafeInteger check\n  return typeof bps === 'number' && bps <= 10000;\n}\n\nexport function isClaimable(currentEpoch, expiresEpoch) {\n  // BUG 3: off-by-one allows claiming AT expiresEpoch (should be strictly <)\n  return currentEpoch <= expiresEpoch;\n}\n"
+  "test/escrow.test.mjs" "import assert from 'node:assert/strict';\nimport { computeEscrowSplit } from '../src/escrow.mjs';\nimport { validateTakeBps, isClaimable } from '../src/bounds.mjs';\n\nconst tests = [\n  ['1. Exact floor split on odd amount', () => {\n    const res = computeEscrowSplit(105, 500);\n    assert.equal(res.burnedEch, 5);\n    assert.equal(res.payoutEch, 100);\n    assert.equal(res.payoutEch + res.burnedEch, 105);\n  }],\n  ['2. Zero-overflow split near MAX_SAFE_INTEGER', () => {\n    const amt = 9007199254740991;\n    const res = computeEscrowSplit(amt, 500);\n    assert.equal(Number.isSafeInteger(res.burnedEch), true);\n    assert.equal(Number.isSafeInteger(res.payoutEch), true);\n    assert.equal(res.payoutEch + res.burnedEch, amt);\n  }],\n  ['3. Rejects non-safe-integer escrow inputs', () => {\n    assert.throws(() => computeEscrowSplit(9007199254740992, 500));\n    assert.throws(() => computeEscrowSplit(-10, 500));\n    assert.throws(() => computeEscrowSplit(1000, 10001));\n  }],\n  ['4. validateTakeBps rejects negative, float, and >10000', () => {\n    assert.equal(validateTakeBps(0), true);\n    assert.equal(validateTakeBps(10000), true);\n    assert.equal(validateTakeBps(-1), false);\n    assert.equal(validateTakeBps(10001), false);\n    assert.equal(validateTakeBps(5.5), false);\n  }],\n  ['5. isClaimable strict < boundary at expiresEpoch', () => {\n    assert.equal(isClaimable(99, 100), true);\n    assert.equal(isClaimable(100, 100), false);\n    assert.equal(isClaimable(101, 100), false);\n  }],\n  ['6. isClaimable rejects non-safe or negative epochs', () => {\n    assert.equal(isClaimable(-1, 100), false);\n    assert.equal(isClaimable(10, 9007199254740992), false);\n  }]\n];\n\nlet passed = 0;\nfor (const [name, fn] of tests) {\n  try {\n    fn();\n    passed += 1;\n    console.log(`PASS: ${name}`);\n  } catch (err) {\n    console.error(`FAIL: ${name} -> ${err.message}`);\n  }\n}\nconsole.log(`SUMMARY: ${passed}/${tests.length} tests passed`);\nprocess.exit(passed === tests.length ? 0 : 1);\n"}
+ :bounty/template
+ {:cap-kind :capability/real-cli-code-fix
+  :max-price-ech 1000
+  :escrow {:amount-ech 1000
+           :take-bps 500
+           :expires-epoch 999999}
+  :require-trace-consent? true
+  :trace-scope :subnet-only
+  :pred-schema {:required-keys [:fix-ok :tests-passed :tests-total :modified-files :escrow-sha256 :bounds-sha256 :trace-head-hash]
+                :min-traces 1}}
+ :negative-controls
+ [{:id :unconsented-target-harness
+   :description "Matches :cap/kind + :cap/harness + price without :capability/traces: rejected :claimant-ineligible and 0 retained events."}
+  {:id :wrong-or-mock-harness
+   :description "Consented :mock harness rejected :claimant-ineligible when demand-query specifies target harness."}
+  {:id :trace-tamper-and-replay
+   :description "Tampered trace rejected :trace-signature-invalid; re-signed settled trace root rejected :trace-replay-rejected."}]}

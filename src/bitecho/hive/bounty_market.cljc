@@ -211,6 +211,8 @@
         res-subnet (:capability/subnet cap-rec)
         res-scope (normalize-trace-scope (:cap/scope res-md))
         res-agent-id (:agent/id res-md)
+        res-harness (:cap/harness res-md)
+        res-model (:cap/model res-md)
         exp-scope (when (some? (:cap/scope expected))
                     (normalize-trace-scope (:cap/scope expected)))
         exp-provider (when (some? (:agent/pubkey expected))
@@ -258,7 +260,9 @@
                (and (contains? expected :cap/subnet-id) (not= res-subnet (:cap/subnet-id expected)))
                (and (contains? expected :cap/price-ech) (not= (long res-price) (long (:cap/price-ech expected))))
                (and (contains? expected :cap/burn-floor) (not= (long res-burn) (long (:cap/burn-floor expected))))
-               (and (contains? expected :agent/id) (not= res-agent-id (:agent/id expected)))))
+               (and (contains? expected :agent/id) (not= res-agent-id (:agent/id expected)))
+               (and (contains? expected :cap/harness) (not= res-harness (:cap/harness expected)))
+               (and (contains? expected :cap/model) (not= res-model (:cap/model expected)))))
       {:ok? false :error :wire-capability-mismatch
        :diagnose {:effect :diagnose :reason :wire-capability-mismatch :cap-id res-cap-id :cid res-cid}}
 
@@ -273,7 +277,9 @@
                                                   :cap/burn-floor (long res-burn)
                                                   :cap/subnet-id res-subnet
                                                   :cap/epoch (long ep)}
-                                           (some? timestamp-ms) (assoc :cap/timestamp-ms (long timestamp-ms))))]
+                                           (some? timestamp-ms) (assoc :cap/timestamp-ms (long timestamp-ms))
+                                           (string? res-harness) (assoc :cap/harness res-harness)
+                                           (string? res-model) (assoc :cap/model res-model)))]
         (if-not (:ok? proj)
           proj
           (assoc proj :cap-cid res-cid :capability cap-rec))))))

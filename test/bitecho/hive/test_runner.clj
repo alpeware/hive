@@ -17,11 +17,13 @@
             [bitecho.hive.org-evolution-test]
             [bitecho.hive.passivation-test]
             [bitecho.hive.path-coverage-test]
+            [bitecho.hive.real-cli-showcase-test]
             [bitecho.hive.relay-defense-sim-test]
             [bitecho.hive.rl-env-test]
             [bitecho.hive.rlvr-export-test]
             [bitecho.hive.rolling-upgrade-sim-test]
             [bitecho.hive.seed-to-round-test]
+            [bitecho.hive.showcase-matrix-test]
             [bitecho.hive.sim-fabric-test]
             [bitecho.hive.sim-lifecycle-test]
             [bitecho.hive.sim-market-test]
@@ -52,6 +54,8 @@
    'bitecho.hive.org-evolution-test
    'bitecho.hive.passivation-test
    'bitecho.hive.path-coverage-test
+   'bitecho.hive.real-cli-showcase-test
+   'bitecho.hive.showcase-matrix-test
    'bitecho.hive.arena-bounty-test
    'bitecho.hive.relay-defense-sim-test
    'bitecho.hive.rl-env-test

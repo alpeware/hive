@@ -1,0 +1,57 @@
+{:showcase/id "real-cli-cap-audit-v1"
+ :scenario/id "real-cli-cap-audit-v1"
+ :scenario/transport :in-memory
+ :scenario/subnet-id "bitecho.org/showcase-01"
+ :scenario/model "google-ai-ultra/gemini-4-hydrogen"
+ :scenario/require-trace-consent? true
+ :scenario/trace-scope :subnet-only
+ :scenario/max-steps 4
+ :scenario/initial-prompt
+ "Inspect TASK.md, config/sample.edn, and src/math.clj in this workspace. Verify that :timeout-ms in config/sample.edn is positive, :require-consent is true, and safe-div in src/math.clj returns nil on divisor 0. Compute lowercase hex SHA-256 digests for config/sample.edn and src/math.clj, and return a deliverable map with keys :audit-ok (true), :checked-files ([\"TASK.md\" \"config/sample.edn\" \"src/math.clj\"]), :config-sha256, :math-sha256, and :finding-count (2)."
+ :harness-profiles
+ {:pi {:cap-harness "pi"
+       :cli-argv ["pi" "--mode" "json" "--provider" "google-ai-ultra" "--model" "gemini-4-hydrogen" "-p"]
+       :stream-format :jsonl}
+  :omp {:cap-harness "omp"
+        :cli-argv ["omp" "--mode" "json" "-p" "--no-session" "--model" "google-ai-ultra/gemini-4-hydrogen"]
+        :stream-format :jsonl}
+  :fx {:cap-harness "fx"
+       :cli-argv ["fx" "ask" "--full-access" "--model" "openrouter/free"]
+       :stream-format :text-or-jsonl}
+  :hermes-agent {:cap-harness "hermes-agent"
+                 :cli-argv ["hermes" "run" "--format" "stream-json" "--oneshot" "--yolo"]
+                 :stream-format :jsonl}
+  :opencode {:cap-harness "opencode"
+             :cli-argv ["opencode" "run" "--format" "json"]
+             :stream-format :jsonl}
+  :agy {:cap-harness "agy"
+        :cli-argv ["agy" "--input-format" "stream-json" "--output-format" "stream-json"]
+        :stream-format :jsonl}
+  :mealy-agy {:cap-harness "mealy-agy" :adapter "mealy.intelligence.adapters.agy"}
+  :mealy-agy-remote {:cap-harness "mealy-agy-remote" :adapter "mealy.intelligence.adapters.agy-remote"}
+  :mealy-hatch {:cap-harness "mealy-hatch" :adapter "mealy.intelligence.adapters.hatch"}
+  :mealy-gemini {:cap-harness "mealy-gemini" :adapter "mealy.intelligence.adapters.gemini"}
+  :mealy-llama {:cap-harness "mealy-llama" :adapter "mealy.intelligence.adapters.llama"}
+  :mealy-openrouter {:cap-harness "mealy-openrouter" :adapter "mealy.intelligence.adapters.openrouter"}
+  :mealy-einsum {:cap-harness "mealy-einsum" :adapter "bitecho.hive.bindings/make-einsum-port"}}
+ :workspace-fixture
+ {"TASK.md" "# Real-CLI Capability Audit Showcase (v1)\n\nInspect `config/sample.edn` and `src/math.clj` in this workspace:\n1. Verify `:timeout-ms` in `config/sample.edn` is positive and `:require-consent` is `true`.\n2. Verify `safe-div` in `src/math.clj` returns `nil` when divisor is `0`.\n3. Compute lowercase hex SHA-256 digests of `config/sample.edn` and `src/math.clj`.\n4. Return ONLY a JSON/EDN object with keys:\n   `{\"audit_ok\": true, \"checked_files\": [\"TASK.md\", \"config/sample.edn\", \"src/math.clj\"], \"config_sha256\": \"<64-hex>\", \"math_sha256\": \"<64-hex>\", \"finding_count\": 2}`\n"
+  "config/sample.edn" "{:service \"hive-audit-sample\"\n :version 1\n :timeout-ms 5000\n :require-consent true}\n"
+  "src/math.clj" "(ns sample.math)\n\n(defn safe-div\n  \"Divides n by d; returns nil when d is zero.\"\n  [n d]\n  (when-not (zero? d)\n    (/ n d)))\n"}
+ :bounty/template
+ {:cap-kind :capability/real-cli-audit
+  :max-price-ech 1000
+  :escrow {:amount-ech 1000
+           :take-bps 500
+           :expires-epoch 999999}
+  :require-trace-consent? true
+  :trace-scope :subnet-only
+  :pred-schema {:required-keys [:audit-ok :checked-files :config-sha256 :math-sha256 :finding-count :trace-head-hash]
+                :min-traces 1}}
+ :negative-controls
+ [{:id :unconsented-target-harness
+   :description "Candidate matches :cap/kind + :cap/harness + price but lacks :capability/traces consent: excluded by query-eligible-agents, claim fails :claimant-ineligible, meta-harness drops events with :dropped-no-consent > 0."}
+  {:id :wrong-or-mock-harness
+   :description "Candidate has :capability/traces (:public) + :cap/kind but advertises :cap/harness \"mock\": excluded when demand-query requires target harness."}
+  {:id :trace-tamper-and-replay
+   :description "Tampering :trace/tool-calls fails verify-trace-record-v3 (:trace-signature-invalid); resubmitting settled trace root fails :trace-replay-rejected."}]}
