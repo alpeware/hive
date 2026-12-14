@@ -535,7 +535,7 @@
                              :exit-code (long (get-in ev [:payload :exit-code] 0))
                              :duration-ms (long (get-in ev [:payload :duration-ms] 10))
                              :output-sha256 (cas/sha256-str (pr-str ev))})
-                          (filter #(#{:tool-call :tool-result} (:kind %)) trace-events)))
+                          (filter #(= :tool-call (:kind %)) trace-events)))
          trace-v3-res (bm/build-trace-record-v3
                        db
                        {:scenario-id (:scenario/id spec)
