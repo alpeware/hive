@@ -14,6 +14,7 @@
    6. Pure vs side-effecting function ratio (AST impurity + transitive call-graph closure)"
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hive.cli :as cli]
             [bitecho.light-node.core :as ln]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -722,22 +723,23 @@
 ;; 5. CLI Entrypoint
 ;; =============================================================================
 
+(def cli-spec
+  "Declarative CLI spec for `bitecho.hive.unification-metrics`."
+  {:title "Bitecho Unification Sweep Metrics Tool (BIP-037)"
+   :usage "clojure -M:metrics [options]"
+   :unknown-mode :ignore
+   :defaults {:repos-root ".."
+              :feat-threshold default-feat-threshold}
+   :flags [{:flag "--repos-root" :arg "<dir>" :key :repos-root :kind :raw-str :doc "Parent directory of tracked repos"}
+           {:flag "--baseline" :arg "<file>" :key :baseline-path :kind :raw-str :doc "Baseline ledger EDN path"}
+           {:flag "--out-edn" :arg "<file>" :key :out-edn :kind :raw-str :doc "Output EDN ledger path"}
+           {:flag "--out-md" :arg "<file>" :key :out-md :kind :raw-str :doc "Output markdown summary path"}
+           {:flag "--feat-threshold" :arg "<n>" :key :feat-threshold :kind :opt-long-or-default :default-val default-feat-threshold :doc "Feature-commit sweep threshold"}]})
+
 (defn parse-cli-args
   "Parses CLI arguments (`--repos-root`, `--baseline`, `--out-edn`, `--out-md`, `--feat-threshold`)."
   [args]
-  (loop [xs (seq args)
-         opts {:repos-root ".."
-               :feat-threshold default-feat-threshold}]
-    (if-not xs
-      opts
-      (let [[k v & more] xs]
-        (case k
-          "--repos-root" (recur more (assoc opts :repos-root v))
-          "--baseline" (recur more (assoc opts :baseline-path v))
-          "--out-edn" (recur more (assoc opts :out-edn v))
-          "--out-md" (recur more (assoc opts :out-md v))
-          "--feat-threshold" (recur more (assoc opts :feat-threshold (or (parse-long v) default-feat-threshold)))
-          (recur (next xs) opts))))))
+  (cli/parse-args cli-spec args))
 
 (defn -main
   "CLI entrypoint for collecting and printing/writing the 7-repo Unification Sweep ledger."

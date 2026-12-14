@@ -3,7 +3,8 @@
    Loads Hive Trace v2 JSONL files into `clj-datalog`, evaluates an EDN Datalog
    query with pure injected `:now-ms-fn` and hard budgets, and prints EDN results + `:basis`."
   (:gen-class)
-  (:require [bitecho.hive.devnet-storage :as devnet]
+  (:require [bitecho.hive.cli :as cli]
+            [bitecho.hive.devnet-storage :as devnet]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -14,73 +15,60 @@
             [datalog.trace-loader :as loader])
   (:import (java.nio.charset StandardCharsets)))
 
+(def cli-spec
+  "Declarative CLI spec for `bitecho.hive.query-cli` (AGENTS.md Rule 6)."
+  {:title "Bitecho Hive Datalog Query CLI (HIVE-BIP-002)"
+   :usage "clojure -M:query [options]"
+   :defaults {:trace-files []
+              :trace-dir nil
+              :devnet-pointers []
+              :devnet-cids []
+              :state-dir nil
+              :query-edn nil
+              :max-steps q/DEFAULT-MAX-STEPS
+              :max-datoms-scanned q/DEFAULT-MAX-SCANNED
+              :timeout-ms q/DEFAULT-TIMEOUT-MS
+              :allow-partial? false
+              :allow-full-scan? false
+              :help? false}
+   :flags [{:flag "--trace-file" :arg "<path>" :key :trace-files :kind :conj-str
+            :doc "Trace v2 JSONL file to load (repeatable)"}
+           {:flag "--trace-dir" :arg "<dir>" :key :trace-dir :kind :str
+            :doc "Directory containing *-trace.jsonl files"}
+           {:flag "--devnet-pointer" :arg "<sub:path>" :key :devnet-pointers :kind :conj-str
+            :doc "Live Bitecho devnet pointer to fetch & verify (repeatable)"}
+           {:flag "--devnet-cid" :arg "<cid>" :key :devnet-cids :kind :conj-str
+            :doc "Live Bitecho devnet Trace v2 blob CID to fetch & verify (repeatable)"}
+           {:flag "--state-dir" :arg "<path>" :key :state-dir :kind :str
+            :doc "Bitecho light-node state directory (default: ~/.bitecho/light-node)"}
+           {:flag "--edn" :arg "<query-edn>" :key :query-edn :kind :str
+            :doc "Datalog query in EDN vector or map syntax"}
+           {:flag "--max-steps" :arg "<n>" :key :max-steps :kind :long
+            :doc "Hard deterministic step budget (default: 250000)"}
+           {:flag "--max-datoms-scanned" :arg "<n>" :key :max-datoms-scanned :kind :long
+            :doc "Hard datom scan budget (default: 100000)"}
+           {:flag "--timeout-ms" :arg "<ms>" :key :timeout-ms :kind :long
+            :doc "Cooperative timeout budget via injected clock (default: 5000)"}
+           {:flag "--allow-partial" :key :allow-partial? :kind :flag :value true
+            :doc "Permit closed-world ops on incomplete logs (stamps :partial-result? true)"}
+           {:flag "--allow-full-scan" :key :allow-full-scan? :kind :flag :value true
+            :doc "Permit unbound [?e ?a ?v] full scans"}
+           {:flag "--help" :key :help? :kind :flag :value true
+            :doc "Print this help message"}]})
+
 (def cli-flag-inventory
   "Authoritative CLI flag inventory verified by `bitecho.hive.query-cli-test` (AGENTS.md Rule 6)."
-  ["--trace-file"
-   "--trace-dir"
-   "--devnet-pointer"
-   "--devnet-cid"
-   "--state-dir"
-   "--edn"
-   "--max-steps"
-   "--max-datoms-scanned"
-   "--timeout-ms"
-   "--allow-partial"
-   "--allow-full-scan"
-   "--help"])
+  (cli/flag-inventory cli-spec))
 
 (defn help-text
   "Returns CLI usage documentation listing every flag in `cli-flag-inventory`."
   []
-  (str "Bitecho Hive Datalog Query CLI (HIVE-BIP-002)\n"
-       "Usage: clojure -M:query [options]\n\n"
-       "Options:\n"
-       "  --trace-file <path>          Trace v2 JSONL file to load (repeatable)\n"
-       "  --trace-dir <dir>            Directory containing *-trace.jsonl files\n"
-       "  --devnet-pointer <sub:path>  Live Bitecho devnet pointer to fetch & verify (repeatable)\n"
-       "  --devnet-cid <cid>           Live Bitecho devnet Trace v2 blob CID to fetch & verify (repeatable)\n"
-       "  --state-dir <path>           Bitecho light-node state directory (default: ~/.bitecho/light-node)\n"
-       "  --edn <query-edn>            Datalog query in EDN vector or map syntax\n"
-       "  --max-steps <n>              Hard deterministic step budget (default: 250000)\n"
-       "  --max-datoms-scanned <n>     Hard datom scan budget (default: 100000)\n"
-       "  --timeout-ms <ms>            Cooperative timeout budget via injected clock (default: 5000)\n"
-       "  --allow-partial              Permit closed-world ops on incomplete logs (stamps :partial-result? true)\n"
-       "  --allow-full-scan            Permit unbound [?e ?a ?v] full scans\n"
-       "  --help                       Print this help message\n"))
+  (cli/render-help cli-spec))
 
 (defn parse-cli-args
   "Parses CLI arguments strictly against `cli-flag-inventory`. Unknown flags throw loudly."
   [args]
-  (loop [opts {:trace-files []
-               :trace-dir nil
-               :devnet-pointers []
-               :devnet-cids []
-               :state-dir nil
-               :query-edn nil
-               :max-steps q/DEFAULT-MAX-STEPS
-               :max-datoms-scanned q/DEFAULT-MAX-SCANNED
-               :timeout-ms q/DEFAULT-TIMEOUT-MS
-               :allow-partial? false
-               :allow-full-scan? false
-               :help? false}
-         rem args]
-    (if (empty? rem)
-      opts
-      (let [[k v & more] rem]
-        (case k
-          "--trace-file" (recur (update opts :trace-files conj (str v)) more)
-          "--trace-dir" (recur (assoc opts :trace-dir (str v)) more)
-          "--devnet-pointer" (recur (update opts :devnet-pointers conj (str v)) more)
-          "--devnet-cid" (recur (update opts :devnet-cids conj (str v)) more)
-          "--state-dir" (recur (assoc opts :state-dir (str v)) more)
-          "--edn" (recur (assoc opts :query-edn (str v)) more)
-          "--max-steps" (recur (assoc opts :max-steps (Long/parseLong (str v))) more)
-          "--max-datoms-scanned" (recur (assoc opts :max-datoms-scanned (Long/parseLong (str v))) more)
-          "--timeout-ms" (recur (assoc opts :timeout-ms (Long/parseLong (str v))) more)
-          "--allow-partial" (recur (assoc opts :allow-partial? true) (rest rem))
-          "--allow-full-scan" (recur (assoc opts :allow-full-scan? true) (rest rem))
-          "--help" (recur (assoc opts :help? true) (rest rem))
-          (throw (ex-info (str "Unknown flag: " k) {:flag k :inventory cli-flag-inventory})))))))
+  (cli/parse-args cli-spec args))
 
 (defn- collect-trace-files
   [{:keys [trace-files trace-dir]}]

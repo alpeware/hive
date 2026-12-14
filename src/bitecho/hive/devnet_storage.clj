@@ -19,23 +19,29 @@
     (let [t (str/trim (str s))]
       (when-not (str/blank? t) t))))
 
-(defn- resolve-node-bin
-  [override]
-  (or (non-blank override)
-      (non-blank (System/getenv "BITECHO_NODE_BIN"))
-      "node"))
+(defn resolve-node-bin
+  "Resolves Node.js binary path from explicit override, `BITECHO_NODE_BIN` env,
+   or `node` on PATH."
+  ([] (resolve-node-bin nil))
+  ([override]
+   (or (non-blank override)
+       (non-blank (System/getenv "BITECHO_NODE_BIN"))
+       "node")))
 
-(defn- resolve-light-node-js
-  [override]
-  (or (non-blank override)
-      (non-blank (System/getenv "BITECHO_LIGHT_NODE_JS"))
-      (let [sibling "../bitecho/dist/bitecho-light-node.cjs"
-            installed (str (System/getProperty "user.home") "/.local/share/bitecho/bitecho-light-node.cjs")]
-        (if (.isFile (io/file sibling))
-          sibling
-          (if (.isFile (io/file installed))
-            installed
-            sibling)))))
+(defn resolve-light-node-js
+  "Resolves `bitecho-light-node.cjs` path from explicit override, `BITECHO_LIGHT_NODE_JS`
+   env, sibling `../bitecho/dist/bitecho-light-node.cjs`, or installed user share path."
+  ([] (resolve-light-node-js nil))
+  ([override]
+   (or (non-blank override)
+       (non-blank (System/getenv "BITECHO_LIGHT_NODE_JS"))
+       (let [sibling "../bitecho/dist/bitecho-light-node.cjs"
+             installed (str (System/getProperty "user.home") "/.local/share/bitecho/bitecho-light-node.cjs")]
+         (if (.isFile (io/file sibling))
+           sibling
+           (if (.isFile (io/file installed))
+             installed
+             sibling))))))
 
 (defn sha256-bytes
   "Returns lowercase 64-hex SHA-256 digest of byte array `bs`."
@@ -60,11 +66,13 @@
       (aset-byte bs i (unchecked-byte (Integer/parseInt (.substring hex (* 2 i) (+ (* 2 i) 2)) 16))))
     bs))
 
-(defn- default-exec-fn
+(defn default-exec-fn
+  "Executes a command vector via `clojure.java.shell/sh`."
   [cmd-vec]
   (apply sh/sh (map str cmd-vec)))
 
-(defn- run-ctl-json
+(defn run-ctl-json
+  "Invokes `bitecho-light-node.cjs ctl --state-dir <dir> ...` and parses JSON output."
   [{:keys [node-bin light-node-js state-dir exec-fn]} & args]
   (let [cmd (into [(resolve-node-bin node-bin)
                    (resolve-light-node-js light-node-js)

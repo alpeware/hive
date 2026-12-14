@@ -9,7 +9,8 @@
    Pure core functions handle petname-voice registry, JSONL trace parsing, and
    TTS text sanitization; the thin JVM `HttpServer` shell serves the UI and
    SHA-256-verified traces (local `/tmp` cache or `ns1.bitecho.org` fallback)."
-  (:require [bitecho.hive.env :as env]
+  (:require [bitecho.hive.devnet-storage :as devnet]
+            [bitecho.hive.env :as env]
             [bitecho.hive.twin-runner :as runner]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -33,12 +34,9 @@
   "Pinned SHA-384 SRI for `bitecho-browser.js` BIP-021 Stage 3 (CID 46a1dcc5...)."
   "sha384-b628CTGod+fDMdf75Y0k3UCPxpoYdQ+w1wCvJPuQUvDWxikmtT3VSDilZOgcOCK5")
 
-(defn sha256-bytes
+(def sha256-bytes
   "Pure SHA-256 hex digest of a byte array."
-  ^String [^bytes bs]
-  (let [md (MessageDigest/getInstance "SHA-256")
-        digest (.digest md bs)]
-    (apply str (map #(format "%02x" (bit-and % 0xff)) digest))))
+  devnet/sha256-bytes)
 
 (defn sha384-sri
   "Pure Subresource Integrity (`sha384-<base64>`) digest of a byte array."

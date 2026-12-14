@@ -216,10 +216,20 @@
           (.delete tmp-cur)))))
 
   (testing "F4: resolver helpers avoid hardcoded /home/simonpure paths"
-    (is (not (str/includes? (bindings/resolve-node-bin nil) "/home/simonpure")))
-    (is (not (str/includes? (bindings/resolve-light-node-js nil) "/home/simonpure")))
-    (is (not (str/includes? (bindings/resolve-einsum-model nil) "/home/simonpure")))
-    (is (= "/custom/node" (bindings/resolve-node-bin "/custom/node"))))
+    (is (not (str/includes? (slurp "src/bitecho/hive/bindings.clj") "/home/simonpure")))
+    (is (not (str/includes? (slurp "src/bitecho/hive/devnet_storage.clj") "/home/simonpure")))
+    (let [orig-home (System/getProperty "user.home")]
+      (try
+        (System/setProperty "user.home" "/tmp/hive-f4-non-simon-home")
+        (is (not (str/includes? (bindings/resolve-node-bin nil) "/home/simonpure")))
+        (is (not (str/includes? (bindings/resolve-light-node-js nil) "/home/simonpure")))
+        (is (not (str/includes? (bindings/resolve-einsum-model nil) "/home/simonpure")))
+        (finally
+          (if orig-home
+            (System/setProperty "user.home" orig-home)
+            (System/clearProperty "user.home")))))
+    (is (= "/custom/node" (bindings/resolve-node-bin "/custom/node")))
+    (is (= "/custom/ln.cjs" (bindings/resolve-light-node-js "/custom/ln.cjs"))))
 
   (testing "F6+F8: wait-event non-zero exit surfaces loud :diagnose and is collected in runner :diagnostics-log"
     (let [src (ingress/make-bitecho-ingress

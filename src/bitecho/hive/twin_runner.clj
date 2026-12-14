@@ -16,6 +16,7 @@
      drive the unified Sans-IO core and append Phase 2 disposable-copy verification,
      R-2 SCI scoring, R-3 Trace v2 export, and `top-loop` fail-closed gate check."
   (:require [bitecho.hive.bindings :as bindings]
+            [bitecho.hive.cli :as cli]
             [bitecho.hive.env :as env]
             [bitecho.hive.ingress :as ingress]
             [bitecho.hive.scorer :as scorer]
@@ -41,69 +42,55 @@
   "Anchored multi-repo base hash (bitecho@73ada39 + mealy@13d4e93 + hive@9248d4f)."
   "661d926aeada3b6ed2f4f82dfff2adb1c4e422df37f8454d99ff9f824da9e13")
 
+(def cli-spec
+  "Declarative CLI spec for `bitecho.hive.twin-runner` (AGENTS.md Rule 6)."
+  {:title "Bitecho Hive Digital Twin Runner (Sans-IO Core + In-Memory / Devnet Shells)"
+   :usage "clojure -M -m bitecho.hive.twin-runner [options]"
+   :defaults {:run "3"
+              :transport :in-memory
+              :state-dir nil
+              :out-dir nil
+              :seat-endpoints-edn nil
+              :proposal-file nil
+              :candidate-patch-cid nil
+              :candidate-telemetry-cid nil
+              :blind-round1? false
+              :help? false}
+   :flags [{:flag "--run" :arg "<2|3>" :key :run :kind :str
+            :doc "Preset run profile (default: 3)"}
+           {:flag "--transport" :arg "<in-memory|live>" :key :transport :kind :enum
+            :values {"sim" :in-memory "in-memory" :in-memory "live" :live}
+            :doc "Shell transport: in-memory Mealy fabric or live Bitecho devnet"}
+           {:flag "--state-dir" :arg "<path>" :key :state-dir :kind :str
+            :doc "Coordinator light-node state directory (for --transport live)"}
+           {:flag "--out-dir" :arg "<path>" :key :out-dir :kind :str
+            :doc "Output directory for trace artifacts"}
+           {:flag "--seat-endpoints-edn" :arg "<file>" :key :seat-endpoints-edn :kind :str
+            :doc "EDN map of {:simon {:pubkey ...} ...} for --transport live"}
+           {:flag "--proposal-file" :arg "<path>" :key :proposal-file :kind :str
+            :doc "Optional markdown/text file supplying the proposal text"}
+           {:flag "--candidate-patch-cid" :arg "<cid>" :key :candidate-patch-cid :kind :str
+            :doc "Optional SHA-256 CID of real candidate patch (advisory rehearsal)"}
+           {:flag "--candidate-telemetry-cid" :arg "<cid>" :key :candidate-telemetry-cid :kind :str
+            :doc "Optional SHA-256 CID of real soak telemetry artifact (advisory rehearsal)"}
+           {:flag "--blind-round1" :key :blind-round1? :kind :flag :value true
+            :doc "Enforce strict blind Round-1 isolation"}
+           {:flag "--help" :key :help? :kind :flag :value true
+            :doc "Print this help message"}]})
+
 (def cli-flag-inventory
   "Authoritative CLI flag inventory for `bitecho.hive.twin-runner` (AGENTS.md Rule 6)."
-  ["--run"
-   "--transport"
-   "--state-dir"
-   "--out-dir"
-   "--seat-endpoints-edn"
-   "--proposal-file"
-   "--candidate-patch-cid"
-   "--candidate-telemetry-cid"
-   "--blind-round1"
-   "--help"])
+  (cli/flag-inventory cli-spec))
 
 (defn help-text
   "Returns CLI usage documentation listing every flag in `cli-flag-inventory`."
   []
-  (str "Bitecho Hive Digital Twin Runner (Sans-IO Core + In-Memory / Devnet Shells)\n"
-       "Usage: clojure -M -m bitecho.hive.twin-runner [options]\n\n"
-       "Options:\n"
-       "  --run <2|3>                      Preset run profile (default: 3)\n"
-       "  --transport <in-memory|live>     Shell transport: in-memory Mealy fabric or live Bitecho devnet\n"
-       "  --state-dir <path>               Coordinator light-node state directory (for --transport live)\n"
-       "  --out-dir <path>                 Output directory for trace artifacts\n"
-       "  --seat-endpoints-edn <file>      EDN map of {:simon {:pubkey ...} ...} for --transport live\n"
-       "  --proposal-file <path>           Optional markdown/text file supplying the proposal text\n"
-       "  --candidate-patch-cid <cid>      Optional SHA-256 CID of real candidate patch (advisory rehearsal)\n"
-       "  --candidate-telemetry-cid <cid>  Optional SHA-256 CID of real soak telemetry artifact (advisory rehearsal)\n"
-       "  --blind-round1                   Enforce strict blind Round-1 isolation\n"
-       "  --help                           Print this help message\n"))
+  (cli/render-help cli-spec))
 
 (defn parse-cli-args
   "Parses CLI arguments strictly against `cli-flag-inventory`. Unknown flags throw loudly."
   [args]
-  (loop [opts {:run "3"
-               :transport :in-memory
-               :state-dir nil
-               :out-dir nil
-               :seat-endpoints-edn nil
-               :proposal-file nil
-               :candidate-patch-cid nil
-               :candidate-telemetry-cid nil
-               :blind-round1? false
-               :help? false}
-         rem args]
-    (if (empty? rem)
-      opts
-      (let [[k v & more] rem]
-        (case k
-          "--run" (recur (assoc opts :run (str v)) more)
-          "--transport" (recur (assoc opts :transport (case (str/lower-case (str v))
-                                                        ("sim" "in-memory") :in-memory
-                                                        "live" :live
-                                                        (throw (ex-info (str "Invalid --transport: " v) {:value v}))))
-                               more)
-          "--state-dir" (recur (assoc opts :state-dir (str v)) more)
-          "--out-dir" (recur (assoc opts :out-dir (str v)) more)
-          "--seat-endpoints-edn" (recur (assoc opts :seat-endpoints-edn (str v)) more)
-          "--proposal-file" (recur (assoc opts :proposal-file (str v)) more)
-          "--candidate-patch-cid" (recur (assoc opts :candidate-patch-cid (str v)) more)
-          "--candidate-telemetry-cid" (recur (assoc opts :candidate-telemetry-cid (str v)) more)
-          "--blind-round1" (recur (assoc opts :blind-round1? true) (rest rem))
-          "--help" (recur (assoc opts :help? true) (rest rem))
-          (throw (ex-info (str "Unknown flag: " k) {:flag k :inventory cli-flag-inventory})))))))
+  (cli/parse-args cli-spec args))
 
 ;; Backwards-compatible alias to pure protocol parser
 (def parse-consent-verdict

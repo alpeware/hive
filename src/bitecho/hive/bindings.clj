@@ -6,33 +6,23 @@
    All concrete Bitecho and clj-einsum glue lives here in Hive so Mealy remains
    a 0-dependency pure harness."
   (:require [bitecho.hive.caretaker :as caretaker]
+            [bitecho.hive.devnet-storage :as devnet]
             [bitecho.light-node.cli :as cli]
             [clojure.data.json :as json]
-            [clojure.java.shell :as sh]
             [clojure.string :as str]
             [mealy.intelligence.adapters.agy :as agy]
             [mealy.intelligence.port :as intel-port]
             [mealy.runtime.jvm.process :as agy-proc]))
 
-(defn resolve-node-bin
+(def resolve-node-bin
   "Resolves Node.js binary path from explicit override, `BITECHO_NODE_BIN` env,
    or `node` on PATH."
-  ([] (resolve-node-bin nil))
-  ([override]
-   (or (when (and override (not (str/blank? (str override)))) (str override))
-       (when-let [env-v (System/getenv "BITECHO_NODE_BIN")]
-         (when-not (str/blank? env-v) env-v))
-       "node")))
+  devnet/resolve-node-bin)
 
-(defn resolve-light-node-js
+(def resolve-light-node-js
   "Resolves `bitecho-light-node.cjs` path from explicit override, `BITECHO_LIGHT_NODE_JS`
-   env, or relative `../bitecho/dist/bitecho-light-node.cjs`."
-  ([] (resolve-light-node-js nil))
-  ([override]
-   (or (when (and override (not (str/blank? (str override)))) (str override))
-       (when-let [env-v (System/getenv "BITECHO_LIGHT_NODE_JS")]
-         (when-not (str/blank? env-v) env-v))
-       "../bitecho/dist/bitecho-light-node.cjs")))
+   env, sibling `../bitecho/dist/bitecho-light-node.cjs`, or installed user share path."
+  devnet/resolve-light-node-js)
 
 (defn resolve-einsum-model
   "Resolves default `clj-einsum` model directory from explicit override,
@@ -52,10 +42,9 @@
 ;; 1. Live :net/bitecho CLI Bridge
 ;; =============================================================================
 
-(defn default-exec-fn
+(def default-exec-fn
   "Executes a command vector via `clojure.java.shell/sh`."
-  [cmd-vec]
-  (apply sh/sh (map str cmd-vec)))
+  devnet/default-exec-fn)
 
 (defn run-bitecho-ctl!
   "Invokes `bitecho-light-node.cjs ctl --state-dir <dir> ...` and parses JSON output.

@@ -4,6 +4,7 @@
             [bitecho.hive.arena-bounty-test]
             [bitecho.hive.bounty-market-test]
             [bitecho.hive.caretaker-test]
+            [bitecho.hive.cli-test]
             [bitecho.hive.core-test]
             [bitecho.hive.devnet-scenarios-test]
             [bitecho.hive.executor-test]
@@ -43,6 +44,7 @@
   ['bitecho.hive.agent-runner-test
    'bitecho.hive.bounty-market-test
    'bitecho.hive.caretaker-test
+   'bitecho.hive.cli-test
    'bitecho.hive.core-test
    'bitecho.hive.devnet-scenarios-test
    'bitecho.hive.executor-test

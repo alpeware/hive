@@ -7,71 +7,59 @@
    Only effect execution (invoking `IIntelligencePort` reviewers, author revision
    callbacks, and writing audit artifacts + prompt traces) lives here."
   (:gen-class)
-  (:require [bitecho.hive.env :as env]
+  (:require [bitecho.hive.cli :as cli]
+            [bitecho.hive.env :as env]
             [bitecho.hive.twin-adversarial-review :as adv]
             [bitecho.hive.twin-runner :as twin-runner]
             [clojure.java.io :as io]
-            [clojure.string :as str]
             [mealy.intelligence.port :as intel-port]))
+
+(def cli-spec
+  "Declarative CLI spec for `bitecho.hive.twin-adversarial-shell` (AGENTS.md Rule 6)."
+  {:title "Bitecho Hive Phase 2b Adversarial Twin Review Loop"
+   :usage "clojure -M -m bitecho.hive.twin-adversarial-shell [options]"
+   :defaults {:spec-file nil
+              :patch-file nil
+              :base-repo-hash "unknown"
+              :max-rounds 3
+              :severity-floor :medium
+              :security-model "gemini-4-neon-high"
+              :parity-model "claude-opus-5-5-high"
+              :out-dir nil
+              :help? false}
+   :flags [{:flag "--spec-file" :arg "<path>" :key :spec-file :kind :str
+            :doc "Path to BIP / specification markdown file"}
+           {:flag "--patch-file" :arg "<path>" :key :patch-file :kind :str
+            :doc "Path to initial candidate .patch file"}
+           {:flag "--base-repo-hash" :arg "<sha>" :key :base-repo-hash :kind :str
+            :doc "Base repository commit SHA (default: unknown)"}
+           {:flag "--max-rounds" :arg "<n>" :key :max-rounds :kind :long
+            :doc "Fail-closed max review rounds (default: 3)"}
+           {:flag "--severity-floor" :arg "<level>" :key :severity-floor :kind :enum
+            :values (zipmap (map name (keys adv/severity-rank)) (keys adv/severity-rank))
+            :doc "Blocking severity floor: critical|high|medium|low (default: medium)"}
+           {:flag "--security-model" :arg "<model>" :key :security-model :kind :str
+            :doc "Model selector for Reviewer A (default: gemini-4-neon-high)"}
+           {:flag "--parity-model" :arg "<model>" :key :parity-model :kind :str
+            :doc "Model selector for Reviewer B (default: claude-opus-5-5-high)"}
+           {:flag "--out-dir" :arg "<path>" :key :out-dir :kind :str
+            :doc "Directory to write audit markdown + EDN receipt"}
+           {:flag "--help" :key :help? :kind :flag :value true
+            :doc "Print this help message"}]})
 
 (def cli-flag-inventory
   "Authoritative CLI flag inventory for `bitecho.hive.twin-adversarial-shell` (AGENTS.md Rule 6)."
-  ["--spec-file"
-   "--patch-file"
-   "--base-repo-hash"
-   "--max-rounds"
-   "--severity-floor"
-   "--security-model"
-   "--parity-model"
-   "--out-dir"
-   "--help"])
+  (cli/flag-inventory cli-spec))
 
 (defn help-text
   "Returns CLI usage documentation listing every flag in `cli-flag-inventory`."
   []
-  (str "Bitecho Hive Phase 2b Adversarial Twin Review Loop\n"
-       "Usage: clojure -M -m bitecho.hive.twin-adversarial-shell [options]\n\n"
-       "Options:\n"
-       "  --spec-file <path>           Path to BIP / specification markdown file\n"
-       "  --patch-file <path>          Path to initial candidate .patch file\n"
-       "  --base-repo-hash <sha>       Base repository commit SHA (default: unknown)\n"
-       "  --max-rounds <n>             Fail-closed max review rounds (default: 3)\n"
-       "  --severity-floor <level>     Blocking severity floor: critical|high|medium|low (default: medium)\n"
-       "  --security-model <model>     Model selector for Reviewer A (default: gemini-4-neon-high)\n"
-       "  --parity-model <model>       Model selector for Reviewer B (default: claude-opus-5-5-high)\n"
-       "  --out-dir <path>             Directory to write audit markdown + EDN receipt\n"
-       "  --help                       Print this help message\n"))
+  (cli/render-help cli-spec))
 
 (defn parse-cli-args
   "Parses CLI arguments strictly against `cli-flag-inventory`. Unknown flags throw loudly."
   [args]
-  (loop [opts {:spec-file nil
-               :patch-file nil
-               :base-repo-hash "unknown"
-               :max-rounds 3
-               :severity-floor :medium
-               :security-model "gemini-4-neon-high"
-               :parity-model "claude-opus-5-5-high"
-               :out-dir nil
-               :help? false}
-         rem args]
-    (if (empty? rem)
-      opts
-      (let [[k v & more] rem]
-        (case k
-          "--spec-file" (recur (assoc opts :spec-file (str v)) more)
-          "--patch-file" (recur (assoc opts :patch-file (str v)) more)
-          "--base-repo-hash" (recur (assoc opts :base-repo-hash (str v)) more)
-          "--max-rounds" (recur (assoc opts :max-rounds (Long/parseLong (str v))) more)
-          "--severity-floor" (let [kw (keyword (str/lower-case (str v)))]
-                               (when-not (contains? adv/severity-rank kw)
-                                 (throw (ex-info (str "Invalid --severity-floor: " v) {:value v})))
-                               (recur (assoc opts :severity-floor kw) more))
-          "--security-model" (recur (assoc opts :security-model (str v)) more)
-          "--parity-model" (recur (assoc opts :parity-model (str v)) more)
-          "--out-dir" (recur (assoc opts :out-dir (str v)) more)
-          "--help" (recur (assoc opts :help? true) (rest rem))
-          (throw (ex-info (str "Unknown flag: " k) {:flag k :inventory cli-flag-inventory})))))))
+  (cli/parse-args cli-spec args))
 
 (defn run-adversarial-review-loop!
   "Executes the Phase 2b adversarial review -> revise -> re-review loop using the

@@ -7,7 +7,8 @@
       (`--machine-id <id> --machines <N> --agents-per-machine <M> --machine-agents <id=count,...> --peers <id=host:port,...>`).
    3. Gate 0 Heterogeneous 10-Agent Hive Arena Bounty Demo (`--scenario arena-bounty`) with VOPR fault injection,
       adversarial trifecta neutralization, 3-party quorum escrow conservation, and 0-capability replay + MUT-01 tamper proof."
-  (:require [bitecho.hive.kv :as kv]
+  (:require [bitecho.hive.cli :as cli]
+            [bitecho.hive.kv :as kv]
             [bitecho.hive.scenarios.arena-bounty :as arena]
             [bitecho.hive.scenarios.cluster :as cluster]
             [bitecho.hive.scenarios.hello :as hello]
@@ -39,48 +40,48 @@
                           :port (Long/parseLong (str/trim (or port-str "5610")))}])))))
           (str/split s #","))))
 
-(defn parse-cli-args
-  "Parses command-line arguments for `bitecho.hive.main` into an options map."
-  [args]
-  (loop [rem-args (seq args)
-         acc {:scenario :hello
+(def cli-spec
+  "Declarative CLI spec for `bitecho.hive.main`."
+  {:title "Bitecho Hive Main CLI"
+   :usage "clojure -M:run [options]"
+   :unknown-mode :ignore
+   :defaults {:scenario :hello
               :mode :live-gemma4
               :precision :bf16
               :max-new-tokens 24
               :max-seq-len 256
               :temperature 0.0
               :seed 20261118
-              :quiet false}]
-    (if-not rem-args
-      acc
-      (let [flag (first rem-args)
-            val-str (second rem-args)]
-        (case flag
-          "--scenario" (recur (nnext rem-args) (assoc acc :scenario (keyword val-str)))
-          "--mode" (recur (nnext rem-args) (assoc acc :mode (keyword val-str)))
-          "--backend" (recur (nnext rem-args) (assoc acc :backend (keyword val-str)))
-          "--model-dir" (recur (nnext rem-args) (assoc acc :model-dir val-str))
-          "--precision" (recur (nnext rem-args) (assoc acc :precision (keyword val-str)))
-          "--fault-profile" (recur (nnext rem-args) (assoc acc :fault-profile (keyword val-str)))
-          "--local-workers" (recur (nnext rem-args) (assoc acc :local-workers (Long/parseLong val-str)))
-          "--requester-model" (recur (nnext rem-args) (assoc acc :requester-model val-str))
-          "--auditor-model" (recur (nnext rem-args) (assoc acc :auditor-model val-str))
-          "--machine-id" (recur (nnext rem-args) (assoc acc :machine-id (keyword val-str)))
-          "--machines" (recur (nnext rem-args) (assoc acc :machines (Long/parseLong val-str)))
-          "--agents-per-machine" (recur (nnext rem-args) (assoc acc :agents-per-machine (Long/parseLong val-str)))
-          "--machine-agents" (recur (nnext rem-args) (assoc acc :machine-agents (parse-machine-agents-flag val-str)))
-          "--turns" (recur (nnext rem-args) (assoc acc :turns (Long/parseLong val-str)))
-          "--subnet-id" (recur (nnext rem-args) (assoc acc :subnet-id val-str))
-          "--bind-host" (recur (nnext rem-args) (assoc acc :bind-host val-str))
-          "--bind-port" (recur (nnext rem-args) (assoc acc :bind-port (Long/parseLong val-str)))
-          "--peers" (recur (nnext rem-args) (assoc acc :peers (parse-peers-flag val-str)))
-          "--max-new-tokens" (recur (nnext rem-args) (assoc acc :max-new-tokens (Long/parseLong val-str)))
-          "--max-seq-len" (recur (nnext rem-args) (assoc acc :max-seq-len (Long/parseLong val-str)))
-          "--temperature" (recur (nnext rem-args) (assoc acc :temperature (Double/parseDouble val-str)))
-          "--seed" (recur (nnext rem-args) (assoc acc :seed (Long/parseLong val-str)))
-          "--timeout-ms" (recur (nnext rem-args) (assoc acc :timeout-ms (Long/parseLong val-str)))
-          "--quiet" (recur (next rem-args) (assoc acc :quiet true))
-          (recur (next rem-args) acc))))))
+              :quiet false}
+   :flags [{:flag "--scenario" :arg "<name>" :key :scenario :kind :keyword :doc "Scenario selector"}
+           {:flag "--mode" :arg "<mode>" :key :mode :kind :keyword :doc "Execution mode"}
+           {:flag "--backend" :arg "<backend>" :key :backend :kind :keyword :doc "Compute backend"}
+           {:flag "--model-dir" :arg "<path>" :key :model-dir :kind :raw-str :doc "Model directory"}
+           {:flag "--precision" :arg "<prec>" :key :precision :kind :keyword :doc "Precision"}
+           {:flag "--fault-profile" :arg "<profile>" :key :fault-profile :kind :keyword :doc "Fault profile"}
+           {:flag "--local-workers" :arg "<n>" :key :local-workers :kind :long :doc "Local workers"}
+           {:flag "--requester-model" :arg "<model>" :key :requester-model :kind :raw-str :doc "Requester model"}
+           {:flag "--auditor-model" :arg "<model>" :key :auditor-model :kind :raw-str :doc "Auditor model"}
+           {:flag "--machine-id" :arg "<id>" :key :machine-id :kind :keyword :doc "Machine ID"}
+           {:flag "--machines" :arg "<n>" :key :machines :kind :long :doc "Machine count"}
+           {:flag "--agents-per-machine" :arg "<n>" :key :agents-per-machine :kind :long :doc "Agents per machine"}
+           {:flag "--machine-agents" :arg "<spec>" :key :machine-agents :kind :parse-fn :parse-fn parse-machine-agents-flag :doc "Per-machine agent counts"}
+           {:flag "--turns" :arg "<n>" :key :turns :kind :long :doc "Turn count"}
+           {:flag "--subnet-id" :arg "<subnet>" :key :subnet-id :kind :raw-str :doc "Subnet ID"}
+           {:flag "--bind-host" :arg "<host>" :key :bind-host :kind :raw-str :doc "Bind host"}
+           {:flag "--bind-port" :arg "<port>" :key :bind-port :kind :long :doc "Bind port"}
+           {:flag "--peers" :arg "<spec>" :key :peers :kind :parse-fn :parse-fn parse-peers-flag :doc "Peer endpoints"}
+           {:flag "--max-new-tokens" :arg "<n>" :key :max-new-tokens :kind :long :doc "Max new tokens"}
+           {:flag "--max-seq-len" :arg "<n>" :key :max-seq-len :kind :long :doc "Max sequence length"}
+           {:flag "--temperature" :arg "<f>" :key :temperature :kind :double :doc "Sampling temperature"}
+           {:flag "--seed" :arg "<n>" :key :seed :kind :long :doc "Random seed"}
+           {:flag "--timeout-ms" :arg "<ms>" :key :timeout-ms :kind :long :doc "Timeout in ms"}
+           {:flag "--quiet" :key :quiet :kind :flag :value true :doc "Suppress verbose summary output"}]})
+
+(defn parse-cli-args
+  "Parses command-line arguments for `bitecho.hive.main` into an options map."
+  [args]
+  (cli/parse-args cli-spec args))
 
 (defn- print-phase1-hello-summary
   [res elapsed-ms]

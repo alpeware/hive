@@ -7,6 +7,7 @@
    and Hive H6 (`:transport :in-memory | :live` parameter) into one runnable CLI."
   (:gen-class)
   (:require [bitecho.hive.bindings :as bindings]
+            [bitecho.hive.cli :as cli]
             [bitecho.hive.ingress :as ingress]
             [bitecho.hive.transport :as transport]
             [bitecho.hive.twin-coordinator :as twin-coord]
@@ -21,111 +22,82 @@
 ;; 1. CLI Flag Inventory & Parsing (AGENTS.md Rule 6)
 ;; =============================================================================
 
+(def cli-spec
+  "Declarative CLI spec for `bitecho.hive.agent-runner` (AGENTS.md Rule 6)."
+  {:title "Bitecho Hive Agent Runner (HIVE-BIP-001 H1)"
+   :usage "clojure -M:agent [options]"
+   :defaults {:agent-name "hive-agent"
+              :mode :default
+              :seat nil
+              :coordinator-pubkey nil
+              :max-dm-per-peer-window 8
+              :transport :live
+              :backend :agy
+              :model "claude-sonnet-5-5-medium"
+              :einsum-backend :uop-intel
+              :node-bin nil
+              :light-node-js nil
+              :offer-policy :roster-only
+              :state-dir nil
+              :subnet-id "hive/poc"
+              :min-balance bindings/DEFAULT-MIN-BALANCE
+              :max-turns nil
+              :intro? true
+              :help? false}
+   :flags [{:flag "--name" :arg "<name>" :key :agent-name :kind :raw-str
+            :doc "Agent petname / identifier (default: hive-agent)"}
+           {:flag "--mode" :arg "<default|twin-seat>" :key :mode :kind :enum
+            :values {"default" :default "twin-seat" :twin-seat}
+            :doc "Agent graph mode: default or twin-seat (D41 Sans-IO responder)"}
+           {:flag "--seat" :arg "<seat-id>" :key :seat :kind :lower-keyword
+            :doc "Digital twin seat ID when --mode twin-seat (simon|axiom|nexus|vector|lumen)"}
+           {:flag "--coordinator-pubkey" :arg "<hex>" :key :coordinator-pubkey :kind :str
+            :doc "Optional coordinator pubkey allowlist for --mode twin-seat"}
+           {:flag "--max-dm-per-peer" :arg "<n>" :key :max-dm-per-peer-window :kind :parse-fn
+            :parse-fn (fn [v] (let [n (Long/parseLong (str v))] (when (pos? n) n)))
+            :doc "M4 DM loop-guard cap per peer per window (default: 8; 0 disables)"}
+           {:flag "--transport" :arg "<sim|live>" :key :transport :kind :enum
+            :values {"sim" :in-memory "in-memory" :in-memory "live" :live}
+            :doc "Transport mode: sim (in-memory) or live (Bitecho daemon)"}
+           {:flag "--backend" :arg "<agy|einsum|mock>" :key :backend :kind :keyword
+            :doc "Intelligence backend"}
+           {:flag "--model" :arg "<model-id-or-path>" :key :model :kind :raw-str
+            :doc "Model identifier or local weights path"}
+           {:flag "--einsum-backend" :arg "<backend>" :key :einsum-backend :kind :keyword
+            :doc "clj-einsum UOp backend (default: uop-intel)"}
+           {:flag "--node-bin" :arg "<path>" :key :node-bin :kind :raw-str
+            :doc "Node.js binary override (env: BITECHO_NODE_BIN)"}
+           {:flag "--light-node-js" :arg "<path>" :key :light-node-js :kind :raw-str
+            :doc "bitecho-light-node.cjs path (env: BITECHO_LIGHT_NODE_JS)"}
+           {:flag "--offer-policy" :arg "<roster-only|all|none>" :key :offer-policy :kind :enum
+            :values {"roster-only" :roster-only "all" :all "none" :none}
+            :doc "Inbound P2P offer policy (default: roster-only)"}
+           {:flag "--state-dir" :arg "<path>" :key :state-dir :kind :raw-str
+            :doc "Isolated light-node state directory (required for live)"}
+           {:flag "--subnet-id" :arg "<subnet>" :key :subnet-id :kind :raw-str
+            :doc "Target subnet (default: hive/poc)"}
+           {:flag "--min-balance" :arg "<ech>" :key :min-balance :kind :long
+            :doc "Minimum ECH balance floor guard (default: 2000)"}
+           {:flag "--max-turns" :arg "<n>" :key :max-turns :kind :long
+            :doc "Optional cap on turns before exiting"}
+           {:flag "--no-intro" :key :intro? :kind :flag :value false
+            :doc "Skip initial subnet introduction turn"}
+           {:flag "--help" :key :help? :kind :flag :value true
+            :doc "Print this help message"}]})
+
 (def cli-flag-inventory
   "Authoritative CLI flag inventory verified by automated flag-inventory tests."
-  ["--name"
-   "--mode"
-   "--seat"
-   "--coordinator-pubkey"
-   "--max-dm-per-peer"
-   "--transport"
-   "--backend"
-   "--model"
-   "--einsum-backend"
-   "--node-bin"
-   "--light-node-js"
-   "--offer-policy"
-   "--state-dir"
-   "--subnet-id"
-   "--min-balance"
-   "--max-turns"
-   "--no-intro"
-   "--help"])
+  (cli/flag-inventory cli-spec))
 
 (defn help-text
   "Returns CLI usage documentation listing every flag in `cli-flag-inventory`."
   []
-  (str "Bitecho Hive Agent Runner (HIVE-BIP-001 H1)\n"
-       "Usage: clojure -M:agent [options]\n\n"
-       "Options:\n"
-       "  --name <name>                    Agent petname / identifier (default: hive-agent)\n"
-       "  --mode <default|twin-seat>       Agent graph mode: default or twin-seat (D41 Sans-IO responder)\n"
-       "  --seat <seat-id>                 Digital twin seat ID when --mode twin-seat (simon|axiom|nexus|vector|lumen)\n"
-       "  --coordinator-pubkey <hex>       Optional coordinator pubkey allowlist for --mode twin-seat\n"
-       "  --max-dm-per-peer <n>            M4 DM loop-guard cap per peer per window (default: 8; 0 disables)\n"
-       "  --transport <sim|live>           Transport mode: sim (in-memory) or live (Bitecho daemon)\n"
-       "  --backend <agy|einsum|mock>      Intelligence backend\n"
-       "  --model <model-id-or-path>       Model identifier or local weights path\n"
-       "  --einsum-backend <backend>       clj-einsum UOp backend (default: uop-intel)\n"
-       "  --node-bin <path>                Node.js binary override (env: BITECHO_NODE_BIN)\n"
-       "  --light-node-js <path>           bitecho-light-node.cjs path (env: BITECHO_LIGHT_NODE_JS)\n"
-       "  --offer-policy <roster-only|all|none> Inbound P2P offer policy (default: roster-only)\n"
-       "  --state-dir <path>               Isolated light-node state directory (required for live)\n"
-       "  --subnet-id <subnet>             Target subnet (default: hive/poc)\n"
-       "  --min-balance <ech>              Minimum ECH balance floor guard (default: 2000)\n"
-       "  --max-turns <n>                  Optional cap on turns before exiting\n"
-       "  --no-intro                       Skip initial subnet introduction turn\n"
-       "  --help                           Print this help message\n"))
+  (cli/render-help cli-spec))
 
 (defn parse-cli-args
   "Parses CLI arguments strictly against `cli-flag-inventory`. Unknown flags throw loudly."
   [args]
-  (loop [opts {:agent-name "hive-agent"
-               :mode :default
-               :seat nil
-               :coordinator-pubkey nil
-               :max-dm-per-peer-window 8
-               :transport :live
-               :backend :agy
-               :model "claude-sonnet-5-5-medium"
-               :einsum-backend :uop-intel
-               :node-bin nil
-               :light-node-js nil
-               :offer-policy :roster-only
-               :state-dir nil
-               :subnet-id "hive/poc"
-               :min-balance bindings/DEFAULT-MIN-BALANCE
-               :max-turns nil
-               :intro? true
-               :help? false}
-         rem args]
-    (if (empty? rem)
-      opts
-      (let [[k v & more] rem]
-        (case k
-          "--name" (recur (assoc opts :agent-name v) more)
-          "--mode" (recur (assoc opts :mode (case (str/lower-case (str v))
-                                              "default" :default
-                                              "twin-seat" :twin-seat
-                                              (throw (ex-info (str "Invalid --mode: " v) {:value v}))))
-                          more)
-          "--seat" (recur (assoc opts :seat (keyword (str/lower-case (str v)))) more)
-          "--coordinator-pubkey" (recur (assoc opts :coordinator-pubkey (str v)) more)
-          "--max-dm-per-peer" (let [n (Long/parseLong (str v))]
-                                (recur (assoc opts :max-dm-per-peer-window (when (pos? n) n)) more))
-          "--transport" (recur (assoc opts :transport (case (str/lower-case (str v))
-                                                        ("sim" "in-memory") :in-memory
-                                                        "live" :live
-                                                        (throw (ex-info (str "Invalid --transport: " v) {:value v}))))
-                               more)
-          "--backend" (recur (assoc opts :backend (keyword v)) more)
-          "--model" (recur (assoc opts :model v) more)
-          "--einsum-backend" (recur (assoc opts :einsum-backend (keyword v)) more)
-          "--node-bin" (recur (assoc opts :node-bin v) more)
-          "--light-node-js" (recur (assoc opts :light-node-js v) more)
-          "--offer-policy" (recur (assoc opts :offer-policy (case (str/lower-case (str v))
-                                                              "roster-only" :roster-only
-                                                              "all" :all
-                                                              "none" :none
-                                                              (throw (ex-info (str "Invalid --offer-policy: " v) {:value v}))))
-                                  more)
-          "--state-dir" (recur (assoc opts :state-dir v) more)
-          "--subnet-id" (recur (assoc opts :subnet-id v) more)
-          "--min-balance" (recur (assoc opts :min-balance (Long/parseLong (str v))) more)
-          "--max-turns" (recur (assoc opts :max-turns (Long/parseLong (str v))) more)
-          "--no-intro" (recur (assoc opts :intro? false) (rest rem))
-          "--help" (recur (assoc opts :help? true) (rest rem))
-          (throw (ex-info (str "Unknown flag: " k) {:flag k :inventory cli-flag-inventory})))))))
+  (cli/parse-args cli-spec args))
 
 ;; =============================================================================
 ;; 2. Parameterized Mealy Agent Graph (Transport-Agnostic!)

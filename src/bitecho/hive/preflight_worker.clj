@@ -5,93 +5,74 @@
    - Invokes `bitecho.hive.twin-runner/run-live-run-1!` (`:transport :in-memory`, bounded rounds <= 3)
    - Publishes Trace v2 & Summary EDN via `ctl artifact-put` and returns canonical `:advisory-only? true` receipt."
   (:gen-class)
-  (:require [bitecho.hive.devnet-storage :as devnet]
+  (:require [bitecho.hive.cli :as cli]
+            [bitecho.hive.devnet-storage :as devnet]
             [bitecho.hive.preflight-capability :as cap]
             [bitecho.hive.twin-runner :as tr]
-            [clojure.data.json :as json]
             [clojure.java.io :as io]
-            [clojure.java.shell :as sh]
-            [clojure.string :as str]
             [datalog.storage :as storage])
   (:import (java.io RandomAccessFile)
            (java.nio.charset StandardCharsets)))
 
+(def cli-spec
+  "Declarative CLI spec for `bitecho.hive.preflight-worker` (Rule 6)."
+  {:title (str "Bitecho Hive Twin Pre-Flight Capability (`" cap/CAPABILITY-ID "`)")
+   :usage "clojure -M:preflight-cap [options]"
+   :defaults {:proposal-cid nil
+              :run-id nil
+              :blind-round1? true
+              :max-review-rounds cap/MAX-REVIEW-ROUNDS-CAP
+              :seed 20261130
+              :state-dir nil
+              :out-dir nil
+              :describe? false
+              :help? false}
+   :flags [{:flag "--proposal-cid" :arg "<sha256>" :key :proposal-cid :kind :str
+            :doc "SHA-256 CID of proposal blob on Bitecho (required)"}
+           {:flag "--run-id" :arg "<slug>" :key :run-id :kind :str
+            :doc "Run identifier slug (required)"}
+           {:flag "--blind-round1" :key :blind-round1? :kind :flag :value true
+            :doc "Enable blind Round 1 isolation (default: true)"}
+           {:flag "--no-blind-round1" :key :blind-round1? :kind :flag :value false
+            :doc "Disable blind Round 1 isolation"}
+           {:flag "--max-review-rounds" :arg "<1-3>" :key :max-review-rounds :kind :long
+            :doc "Max review rounds (hard cap: 3)"}
+           {:flag "--seed" :arg "<int>" :key :seed :kind :long
+            :doc "Deterministic seed (default: 20261130)"}
+           {:flag "--state-dir" :arg "<path>" :key :state-dir :kind :str
+            :doc "Bitecho light-node state directory"}
+           {:flag "--out-dir" :arg "<path>" :key :out-dir :kind :str
+            :doc "Output directory for Trace v2 & Summary EDN"}
+           {:flag "--describe" :key :describe? :kind :flag :value true
+            :doc "Print machine-readable capability descriptor EDN"}
+           {:flag "--help" :key :help? :kind :flag :value true
+            :doc "Print this help message"}]})
+
 (def cli-flag-inventory
   "Authoritative CLI flag inventory verified by `bitecho.hive.preflight-capability-test` (Rule 6)."
-  ["--proposal-cid"
-   "--run-id"
-   "--blind-round1"
-   "--no-blind-round1"
-   "--max-review-rounds"
-   "--seed"
-   "--state-dir"
-   "--out-dir"
-   "--describe"
-   "--help"])
+  (cli/flag-inventory cli-spec))
 
 (defn help-text
   "Returns CLI usage documentation listing every flag in `cli-flag-inventory`."
   []
-  (str "Bitecho Hive Twin Pre-Flight Capability (`" cap/CAPABILITY-ID "`)\n"
-       "Usage: clojure -M:preflight-cap [options]\n\n"
-       "Options:\n"
-       "  --proposal-cid <sha256>    SHA-256 CID of proposal blob on Bitecho (required)\n"
-       "  --run-id <slug>            Run identifier slug (required)\n"
-       "  --blind-round1             Enable blind Round 1 isolation (default: true)\n"
-       "  --no-blind-round1          Disable blind Round 1 isolation\n"
-       "  --max-review-rounds <1-3>  Max review rounds (hard cap: 3)\n"
-       "  --seed <int>               Deterministic seed (default: 20261130)\n"
-       "  --state-dir <path>         Bitecho light-node state directory\n"
-       "  --out-dir <path>           Output directory for Trace v2 & Summary EDN\n"
-       "  --describe                 Print machine-readable capability descriptor EDN\n"
-       "  --help                     Print this help message\n"))
+  (cli/render-help cli-spec))
 
 (defn parse-cli-args
   "Parses CLI arguments strictly against `cli-flag-inventory`. Unknown flags throw loudly."
   [args]
-  (loop [opts {:proposal-cid nil
-               :run-id nil
-               :blind-round1? true
-               :max-review-rounds cap/MAX-REVIEW-ROUNDS-CAP
-               :seed 20261130
-               :state-dir nil
-               :out-dir nil
-               :describe? false
-               :help? false}
-         rem args]
-    (if (empty? rem)
-      opts
-      (let [[k v & more] rem]
-        (case k
-          "--proposal-cid" (recur (assoc opts :proposal-cid (str v)) more)
-          "--run-id" (recur (assoc opts :run-id (str v)) more)
-          "--blind-round1" (recur (assoc opts :blind-round1? true) (rest rem))
-          "--no-blind-round1" (recur (assoc opts :blind-round1? false) (rest rem))
-          "--max-review-rounds" (recur (assoc opts :max-review-rounds (Long/parseLong (str v))) more)
-          "--seed" (recur (assoc opts :seed (Long/parseLong (str v))) more)
-          "--state-dir" (recur (assoc opts :state-dir (str v)) more)
-          "--out-dir" (recur (assoc opts :out-dir (str v)) more)
-          "--describe" (recur (assoc opts :describe? true) (rest rem))
-          "--help" (recur (assoc opts :help? true) (rest rem))
-          (throw (ex-info (str "Unknown flag: " k) {:flag k :inventory cli-flag-inventory})))))))
+  (cli/parse-args cli-spec args))
 
 (defn- default-publish-artifact!
   [{:keys [state-dir node-bin light-node-js]} subnet path file-path]
-  (let [nbin (or node-bin (System/getenv "BITECHO_NODE_BIN") "node")
-        lnjs (or light-node-js
-                 (System/getenv "BITECHO_LIGHT_NODE_JS")
-                 (let [sib "../bitecho/dist/bitecho-light-node.cjs"
-                       inst (str (System/getProperty "user.home") "/.local/share/bitecho/bitecho-light-node.cjs")]
-                   (if (.isFile (io/file sib)) sib inst)))
-        {:keys [exit out err]} (sh/sh nbin lnjs "ctl" "--state-dir" (str state-dir)
-                                      "artifact-put" "--subnet" (str subnet)
-                                      "--path" (str path) "--file" (str file-path))]
-    (if (zero? (long (or exit -1)))
-      (let [d (json/read-str (str/trim (str out)) :key-fn keyword)]
+  (let [res (devnet/run-ctl-json {:state-dir state-dir :node-bin node-bin :light-node-js light-node-js}
+                                 "artifact-put" "--subnet" (str subnet)
+                                 "--path" (str path) "--file" (str file-path))]
+    (if (:ok? res)
+      (let [d (:data res)]
         (if (:ok d)
           {:ok? true :cid (:cid d)}
           {:ok? false :error :artifact-put-failed :detail d}))
-      {:ok? false :error :artifact-put-failed :stderr (str/trim (str err))})))
+      {:ok? false :error :artifact-put-failed :stderr (:stderr res)})))
 
 (defn- try-acquire-process-lock!
   "Attempts a non-blocking OS file lock (`FileChannel/tryLock`) on `lock-path` to enforce
