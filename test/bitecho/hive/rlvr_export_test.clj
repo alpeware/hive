@@ -180,3 +180,47 @@
       (is (= :hard-negative (get-in r [:record :split])))
       (is (= 0.0 (get-in r [:record :reward :components :compliance])))
       (is (= 0.0 (get-in r [:record :reward :scalar-reward]))))))
+
+(deftest test-rlvr-export-matrix-cell-v1-compat
+  (testing "export-cell->rlvr-record consumes native matrix-cell-v1 keys (:cell/id, :pass?, [:ech-economics :total-ech], :supervised-compliant?)"
+    (let [base (make-signed-cell {:seed "mx-compat"
+                                  :pass? true
+                                  :prompt "Session handshake"
+                                  :tool-args "ctl connect --burn 100"
+                                  :total-ech 25.0
+                                  :ms-passed 5
+                                  :ms-total 5
+                                  :fail-cat :ok})
+          tr (:trace-v3 base)
+          mx-cell {:cell/version 1
+                   :cell/id "omp@test-model::real-cli-session-handshake-v1"
+                   :track :track-d
+                   :harness "omp"
+                   :model "test-model"
+                   :tier :baseline
+                   :pass? true
+                   :failure-category :ok
+                   :supervised-compliant? true
+                   :milestones-passed 5
+                   :milestones-total 5
+                   :ech-economics {:total-ech 25.0 :compute-ech 24.5 :storage-ech 0.5 :network-ech 0.0}
+                   :wall-ms 4200
+                   :trace-v3 tr}
+          r-pos (rlvr/export-cell->rlvr-record mx-cell {})
+          mx-fail (assoc mx-cell :pass? false :failure-category :wrong-answer)
+          r-fail (rlvr/export-cell->rlvr-record (assoc mx-fail :bundle {:ok? true :trace-v3 tr}) {})
+          mx-sup-fail (assoc mx-cell :pass? false :supervised-compliant? false :failure-category :unknown-error)
+          r-sup (rlvr/export-cell->rlvr-record mx-sup-fail {})]
+      (is (true? (:ok? r-pos)))
+      (is (= "omp@test-model::real-cli-session-handshake-v1" (get-in r-pos [:record :cell-id])))
+      (is (true? (get-in r-pos [:record :pass?])))
+      (is (= :positive (get-in r-pos [:record :split])))
+      (is (< (Math/abs (- (/ 1.0 (+ 1.0 (/ 25.0 100.0)))
+                          (get-in r-pos [:record :reward :components :ech-efficiency])))
+             1e-9))
+      (is (true? (:ok? r-fail)))
+      (is (false? (get-in r-fail [:record :pass?])))
+      (is (= :hard-negative (get-in r-fail [:record :split])))
+      (is (true? (:ok? r-sup)))
+      (is (= 0.0 (get-in r-sup [:record :reward :components :compliance])))
+      (is (= 0.0 (get-in r-sup [:record :reward :scalar-reward]))))))

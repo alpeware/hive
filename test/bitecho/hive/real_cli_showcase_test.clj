@@ -211,7 +211,7 @@ export function isClaimable(currentEpoch, expiresEpoch) {
                                 (let [deliv {:session-ok true
                                              :session-id "sess-d-001"
                                              :peer-pubkey peer-pub
-                                             :sent-msg-id "msg-d-001"
+                                             :sent-msg-id "seq:1"
                                              :ack-received? true
                                              :supervised? true}]
                                   {:ok? true
@@ -220,7 +220,7 @@ export function isClaimable(currentEpoch, expiresEpoch) {
                                    :trace-events [{:kind :thinking :payload {:reasoning-tokens 140} :ts-ms 3001}
                                                   {:kind :tool-call
                                                    :payload {:tool "bash"
-                                                             :cmd (str "node dist/bitecho-light-node.cjs ctl get --sync && node dist/bitecho-light-node.cjs ctl connect --to " peer-pub " --price 10 --burn 0")
+                                                             :cmd (str "node dist/bitecho-light-node.cjs ctl get --sync && node dist/bitecho-light-node.cjs ctl connect --to " peer-pub " --price 10 --burn 100")
                                                              :exit-code 0 :duration-ms 25}
                                                    :ts-ms 3002}
                                                   {:kind :tool-call
@@ -232,6 +232,8 @@ export function isClaimable(currentEpoch, expiresEpoch) {
       (is (= "real-cli-session-handshake-v1" (:scenario/id spec-d)))
       (is (= :track-d (:scenario/track spec-d)))
       (is (= 5 (count (:milestones-rubric spec-d))))
+      (is (.contains (:scenario/initial-prompt spec-d) "--burn 100"))
+      (is (.contains (:scenario/initial-prompt spec-d) "seq:<N>"))
       (is (true? (:ok? res-d)))
       (is (= :track-d (:track res-d)))
       (is (= 5 (:milestones-passed res-d)))

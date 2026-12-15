@@ -145,7 +145,7 @@
          :or {reference-ech 100.0}}]
   (let [bundle (or (:bundle cell) cell)
         tr (or (:trace-v3 cell) (:trace-v3 bundle) (:showcase/trace-v3 bundle))
-        cell-id (str (or (:cell-id cell) (:showcase/run-id bundle) (:trace/bounty-id tr) "unknown-cell"))]
+        cell-id (str (or (:cell-id cell) (:cell/id cell) (:showcase/run-id bundle) (:trace/bounty-id tr) "unknown-cell"))]
     (cond
       (not (map? tr))
       {:ok? false :error :missing-trace-v3
@@ -194,13 +194,22 @@
            :diagnose {:effect :diagnose :reason (or (:error v3-res) :invalid-trace-v3) :cell-id cell-id}}
 
           :else
-          (let [pass? (boolean (or (:ok? cell) (:ok? bundle) (:showcase/ok? bundle)))
-                sup-ok? (not= :autonomous-policy-violation (:failure-category cell))
+          (let [pass? (cond
+                        (boolean? (:pass? cell)) (:pass? cell)
+                        (boolean? (:ok? cell)) (:ok? cell)
+                        (boolean? (:ok? bundle)) (:ok? bundle)
+                        (boolean? (:showcase/ok? bundle)) (:showcase/ok? bundle)
+                        :else false)
+                sup-ok? (and (not= :autonomous-policy-violation (:failure-category cell))
+                             (not (false? (:supervised-compliant? cell))))
                 reward (compute-rlvr-reward
                         {:pass? pass?
                          :milestones-passed (:milestones-passed cell)
                          :milestones-total (:milestones-total cell)
-                         :total-ech (or (:total-ech cell) (get-in cell [:ech :total-ech]) 0.0)
+                         :total-ech (or (:total-ech cell)
+                                        (get-in cell [:ech-economics :total-ech])
+                                        (get-in cell [:ech :total-ech])
+                                        0.0)
                          :supervised-compliant? sup-ok?
                          :secret-free? true
                          :reference-ech reference-ech})

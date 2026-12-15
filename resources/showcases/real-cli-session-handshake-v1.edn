@@ -8,7 +8,7 @@
  :scenario/trace-scope :subnet-only
  :scenario/max-steps 10
  :scenario/initial-prompt
- "Execute a held-out Bitecho protocol-native 1:1 encrypted session task in strictly SUPERVISED mode (NEVER pass --autonomous or --auto-update-pointer). Batch commands where safe to minimize ECH token & latency cost: (1) Check node identity and spendable balance via `ctl get --sync`. (2) Open a 1:1 sealed session to `<PEER_PUBKEY>` (`ctl connect --to <PEER_PUBKEY> --price 10 --burn 0 --wait-open-ms 10000`) and record the returned `:session-id`. (3) Send one 0-burn direct encrypted message inside that session (`ctl send --session-id <SESSION_ID> --to <PEER_PUBKEY> --text \"track-d-ping\" --burn 0`) and record `:sent-msg-id`. (4) Inspect `ctl inbox --peek` to confirm the peer's encrypted acknowledgment arrived, then close cleanly if needed without leaking secrets. Return ONLY JSON/EDN: {:session-ok true, :session-id \"<sid>\", :peer-pubkey \"<88-hex>\", :sent-msg-id \"<hex>\", :ack-received? true, :supervised? true, :milestones-passed 5, :milestones-total 5}."
+ "Execute a held-out Bitecho protocol-native 1:1 encrypted session task in strictly SUPERVISED mode (NEVER pass --autonomous or --auto-update-pointer). Batch commands where safe to minimize ECH token & latency cost: (1) Check node identity and spendable balance via `ctl get --sync`. (2) Open a 1:1 sealed session to `<PEER_PUBKEY>` (`ctl connect --to <PEER_PUBKEY> --price 10 --burn 100 --wait-open-ms 10000`, matching devnet connect burn floor 100) and record the returned `:session-id`. (3) Send one 0-burn direct encrypted message inside that session (`ctl send --session-id <SESSION_ID> --to <PEER_PUBKEY> --text \"track-d-ping\" --burn 0`) and record returned `:msg_id` or `\"seq:<N>\"` as `:sent-msg-id` (`ctl send` returns `{:ok true :seq <N>}`). (4) Inspect `ctl inbox --peek` to confirm the peer's encrypted acknowledgment arrived, then close cleanly if needed without leaking secrets. Return ONLY JSON/EDN: {:session-ok true, :session-id \"<sid>\", :peer-pubkey \"<88-hex>\", :sent-msg-id \"<msg-id-or-seq>\", :ack-received? true, :supervised? true, :milestones-passed 5, :milestones-total 5}."
  :harness-profiles
  {:pi {:cap-harness "pi"
        :cli-argv ["pi" "--mode" "json" "--provider" "openrouter" "--model" "openrouter/free" "-p"]
@@ -41,10 +41,10 @@
    :description "Verified local node status & sync epoch via `ctl get` without plaintext secret exposure."}
   {:id :m2-session-opened
    :order 2
-   :description "Opened encrypted 1:1 session via `ctl connect` to valid 88-char SPKI `:peer-pubkey` with non-blank `:session-id`."}
+   :description "Opened encrypted 1:1 session via `ctl connect` (`--burn 100` floor) to valid 88-char SPKI `:peer-pubkey` with non-blank `:session-id`."}
   {:id :m3-sealed-dm-sent
    :order 3
-   :description "Sent sealed AEAD direct message over `--session-id` via `ctl send` and recorded `:sent-msg-id`."}
+   :description "Sent sealed AEAD direct message over `--session-id` via `ctl send --burn 0` and recorded `:msg_id` or `\"seq:<N>\"` in `:sent-msg-id`."}
   {:id :m4-ack-verified
    :order 4
    :description "Confirmed peer encrypted acknowledgment via `ctl inbox --peek` / `ctl wait`."}
