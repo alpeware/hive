@@ -17,7 +17,7 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private gen-seat-id
-  (gen/elements [:simon :axiom :nexus :vector :lumen]))
+  (gen/elements [:simon :axiom :nexus :vector :lumen :prism]))
 
 (def ^:private gen-non-empty-str
   (gen/such-that (complement str/blank?)
@@ -69,12 +69,14 @@
             a-objs (gen/vector gen-non-empty-str 1 2)
             n-objs (gen/vector gen-non-empty-str 1 2)
             v-objs (gen/vector gen-non-empty-str 1 2)
-            l-objs (gen/vector gen-non-empty-str 1 2)]
+            l-objs (gen/vector gen-non-empty-str 1 2)
+            p-objs (gen/vector gen-non-empty-str 1 2)]
     {:simon (mapv #(str "SECRET_SIMON_" %) s-objs)
      :axiom (mapv #(str "SECRET_AXIOM_" %) a-objs)
      :nexus (mapv #(str "SECRET_NEXUS_" %) n-objs)
      :vector (mapv #(str "SECRET_VECTOR_" %) v-objs)
-     :lumen (mapv #(str "SECRET_LUMEN_" %) l-objs)}))
+     :lumen (mapv #(str "SECRET_LUMEN_" %) l-objs)
+     :prism (mapv #(str "SECRET_PRISM_" %) p-objs)}))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Blind Round-1 Isolation: Zero Peer Leakage
@@ -94,13 +96,13 @@
                                   ;; Attempt to smuggle peer outputs into Round 1
                                   :peer-outputs [{:seat :axiom
                                                   :critique (str "LEAKED_PEER_" injected-peer-secret)}]})]
-                  (and (= 5 (count envelopes))
+                  (and (= 6 (count envelopes))
                        (every?
                         (fn [env]
                           (let [seat (:seat env)
                                 prompt-rec (stage1/build-blind-round1-prompt env)
                                 prompt-text (:prompt-text prompt-rec)
-                                other-seats (disj #{:simon :axiom :nexus :vector :lumen} seat)
+                                other-seats (disj #{:simon :axiom :nexus :vector :lumen :prism} seat)
                                 own-objs (get prior-by-seat seat)
                                 other-objs (mapcat #(get prior-by-seat %) other-seats)]
                             (and (= 1 (:round env))
@@ -234,8 +236,8 @@
                                          (apply str (repeat 64 "0")))
                       ver-bad (stage1/verify-stage1-trace tampered)
                       models (map :model-selector roster)]
-                  (and (= 5 (count roster))
-                       (= #{:simon :axiom :nexus :vector :lumen} (set (map :seat-id roster)))
+                  (and (= 6 (count roster))
+                       (= #{:simon :axiom :nexus :vector :lumen :prism} (set (map :seat-id roster)))
                        (not-any? #(str/includes? (str/lower-case (str %)) "gpt-oss") models)
                        (= (get-in res-a [:trace :merkle-root])
                           (get-in res-b [:trace :merkle-root]))

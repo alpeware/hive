@@ -292,7 +292,7 @@
                                  {:text (str "Seat " (name seat-id) " notes clean Sans-IO framing.")})))
                            (stop-session! [_] nil)))
           seat-prompts {:simon "Simon prompt" :axiom "Axiom prompt" :nexus "Nexus prompt"
-                        :vector "Vector prompt" :lumen "Lumen prompt"}
+                        :vector "Vector prompt" :lumen "Lumen prompt" :prism "Prism prompt"}
           res (twin-runner/run-in-memory-mealy-episode!
                {:spec spec
                 :seed 20261126
@@ -300,7 +300,7 @@
                 :values-text "Shared Values v1"
                 :seat-prompts seat-prompts
                 :seat-ports (into {} (map (fn [s] [s (seat-port-fn s)])
-                                          [:simon :axiom :nexus :vector :lumen]))
+                                          [:simon :axiom :nexus :vector :lumen :prism]))
                 :inject-stray-pleasantry? true})]
       ;; Reached Fixed Point 1 in Round 2 (Round 1 had Axiom's paramount objection -> amendment -> Round 2 consent)
       (is (= :complete (:phase (:coordinator-state res))))
@@ -470,7 +470,7 @@
                       (start-session! [this _] this)
                       (generate! [_ _] {:text "CONSENT\nAdvisory twin agrees." :model "mock" :model-ms 1.0})
                       (stop-session! [_] nil))
-          seat-ports (into {} (map (fn [s] [s mock-port]) [:simon :axiom :nexus :vector :lumen]))
+          seat-ports (into {} (map (fn [s] [s mock-port]) [:simon :axiom :nexus :vector :lumen :prism]))
           fake-fetch (fn [{:keys [cid]}]
                        (cond
                          (= cid patch-cid) {:cid patch-cid :text patch-text :bytes (count patch-text)}

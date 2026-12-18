@@ -17,7 +17,7 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private gen-seat-id
-  (gen/elements [:simon :axiom :nexus :vector :lumen]))
+  (gen/elements [:simon :axiom :nexus :vector :lumen :prism]))
 
 (def ^:private gen-review-action
   (gen/one-of
@@ -68,7 +68,7 @@
                       final-st
                       (loop [st init-st
                              idx 0]
-                        (if (or (env/phase-1-done? st) (> idx 80))
+                        (if (or (env/phase-1-done? st) (> idx 120))
                           st
                           (let [actor (env/next-actor st)
                                 raw-act (nth action-pool (mod idx (count action-pool)))
@@ -220,7 +220,8 @@
       (is (= :fixed-point-2 (get-in (env/outcome env-state) [:status])))
       (is (true? (get-in env-state [:sim-consent-receipt :simulation?])))
       (is (true? (get-in env-state [:sim-consent-receipt :advisory-only])))
-      (is (= 5 (count (get-in env-state [:sim-consent-receipt :verdicts]))))
+      (is (= 6 (count (get-in env-state [:sim-consent-receipt :verdicts]))))
+      (is (contains? (get-in env-state [:sim-consent-receipt :verdicts]) :prism))
       (is (string? (:patch-cid (env/outcome env-state))))
       (is (= 64 (count (:patch-cid (env/outcome env-state)))))
       (is (true? (:ok? verification)))
@@ -230,10 +231,19 @@
 
 (deftest test-carbon-seat-effort-and-turn-timeout-headroom
   (testing "Carbon seat defaults to medium effort and twin turn timeout gives >= 300s headroom"
-    (let [seats (env/canonical-five-seats)
+    (let [seats (env/canonical-six-seats)
           vector-seat (first (filter #(= :vector (:seat-id %)) seats))
+          prism-seat (first (filter #(= :prism (:seat-id %)) seats))
           spec (env/run-1-scenario-spec 20261120)]
+      (is (= 5 (count (env/canonical-five-seats))))
+      (is (= 6 (count seats)))
       (is (= "gemini-4-carbon-medium" (:model-selector vector-seat)))
+      (is (= :sandbox-onboarding-and-boundary-parity (:role prism-seat)))
+      (is (= :agy (:harness prism-seat)))
+      (is (= "claude-sonnet-5-5-medium" (:model-selector prism-seat)))
+      (is (= "patches/twin-prompt-prism.md" (:prompt-path prism-seat)))
+      (is (= "bbe38228f31e84a858b6393b0bfc68a1a140342083cb3ac586b337c43a17c71a" (:prompt-cid prism-seat)))
       (is (some #{"gemini-4-carbon-medium"} env/default-model-pool))
+      (is (some #{"claude-sonnet-5-5-medium"} env/default-model-pool))
       (is (not (some #{"gemini-4-carbon-high"} env/default-model-pool)))
       (is (>= (get-in spec [:scenario/limits :turn-timeout-ms]) 300000)))))

@@ -8,7 +8,7 @@
    - Mandatory schema-checked `:falsifier` slot (`:failure-mode`, `:prod-trigger`,
      `:observable-signal` — \"what breaks in prod\") via `validate-round1-seat-output`
      and fail-closed `assemble-round1` emitting counted `:diagnose` effects.
-   - All-frontier 5-seat roster (`:simon`, `:axiom`, `:nexus`, `:vector`, `:lumen`)
+   - All-frontier 6-seat roster (`:simon`, `:axiom`, `:nexus`, `:vector`, `:lumen`, `:prism`)
      with zero retired `gpt-oss-120b` models.
    - Round-2+ synthesis, fixed-point convergence, and `:unresolved` exit on
      round-limit (never silent consent) via `run-stage1-pre-shaping`.
@@ -62,12 +62,12 @@
       :twin-config-cid (env/twin-config-cid seat v-cid)})))
 
 (defn canonical-stage1-roster
-  "Returns the verified 5-seat all-frontier digital twin roster enriched with `:twin-identity`."
+  "Returns the verified 6-seat all-frontier digital twin roster enriched with `:twin-identity`."
   ([] (canonical-stage1-roster VALUES-CID))
   ([values-cid]
    (mapv (fn [seat]
            (assoc seat :twin-identity (seat->twin-identity seat values-cid)))
-         (env/canonical-five-seats))))
+         (env/canonical-six-seats))))
 
 (defn validate-roster
   "Validates a Stage 1 roster, returning a vector of diagnostic maps (empty when valid)."

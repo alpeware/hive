@@ -49,6 +49,7 @@
   "Verified all-frontier `supported-agy-models` pool (GPT-OSS 120B retired per Simon directive 2026-11-22)."
   ["claude-opus-5-5-high"
    "claude-sonnet-5-5-high"
+   "claude-sonnet-5-5-medium"
    "gemini-4-neon-high"
    "gemini-4-carbon-medium"
    "gemini-4-hydrogen-high"])
@@ -118,6 +119,20 @@
     :prompt-cid "a954c14bd786e668b86ed83637d796a25c52e1fd67de29b748f45f7e3af15d0d"
     :prompt-status :final}])
 
+(defn canonical-six-seats
+  "Returns the verified 6-seat digital twin roster (Design Note `seq: 9` + Seat #6 `:prism`)."
+  []
+  (conj (canonical-five-seats)
+        {:seat-id :prism
+         :twin-of :prism
+         :role :sandbox-onboarding-and-boundary-parity
+         :harness :agy
+         :model-selector "claude-sonnet-5-5-medium"
+         :selection-status :confirmed
+         :prompt-path "patches/twin-prompt-prism.md"
+         :prompt-cid "bbe38228f31e84a858b6393b0bfc68a1a140342083cb3ac586b337c43a17c71a"
+         :prompt-status :final}))
+
 (defn run-1-scenario-spec
   "Constructs the declarative EDN scenario spec for Simon's Run-1 acceptance fixture."
   ([] (run-1-scenario-spec 20261120))
@@ -137,9 +152,9 @@
                             :mealy-commit "024a9d8"
                             :hive-commit "5809339"
                             :clj-einsum-commit "3cc278c"}
-    :scenario/seats (canonical-five-seats)
+    :scenario/seats (canonical-six-seats)
     :scenario/topology {:type :circle-broadcast
-                        :turn-order [:simon :axiom :nexus :vector :lumen]}
+                        :turn-order [:simon :axiom :nexus :vector :lumen :prism]}
     :scenario/limits {:max-review-rounds 3
                       :max-impl-rounds 3
                       :max-tool-calls-per-turn 8
