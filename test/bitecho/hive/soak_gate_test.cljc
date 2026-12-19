@@ -1,0 +1,162 @@
+(ns bitecho.hive.soak-gate-test
+  "Strict TDD generative tests (`AGENTS.md` Rules 1, 2, 5) for `bitecho.hive.soak-gate`
+   (Scenario-Driven Soak Gate, Diff-Mapped Coverage Floor, §7.2 Telemetry Ceilings,
+    and Hillclimb Velocity @ Six-Nines SLA Scorecard)."
+  (:require [bitecho.hive.soak-gate :as sg]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(def ^:private healthy-telemetry
+  {:state-save-p95-ms 12
+   :event-loop-lag-p95-ms 8
+   :heap-used-mib 48.0
+   :sc4-errors 0
+   :halt-errors 0
+   :unhandled-restarts 0
+   :stalled? false})
+
+(def ^:private all-passing-results
+  (into {} (map (fn [sid] [sid {:status :pass :duration-ms 120}])
+                (keys sg/scenario-registry))))
+
+#?(:clj
+   (deftest sc1-soak-gate-purity-test
+     (testing "SC-1: src/bitecho/hive/soak_gate.cljc has 0 atoms, 0 wall-clock calls, 0 unseeded rand calls"
+       (let [src (slurp "src/bitecho/hive/soak_gate.cljc")]
+         (is (not (re-find #"\(\s*atom\b|\(\s*swap!\b|\(\s*reset!\b" src)))
+         (is (not (re-find #"System/currentTimeMillis|js/Date\.now|\.now\s+js/Date" src)))
+         (is (not (re-find #"\(\s*rand\b|\(\s*rand-int\b|\(\s*rand-nth\b" src)))))))
+
+(deftest prop-soak-floor-never-below-real-min-test
+  (testing "Coverage-weighted soak floor is always bounded in [T_min_real, T_base] across devnet & prod"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [mode (gen/elements [:devnet :prod])
+                              paths (gen/vector
+                                     (gen/elements ["src/bitecho/light_node/args.cljc"
+                                                    "src/bitecho/full_node_main.cljs"
+                                                    "src/bitecho/node_main.cljs"
+                                                    "src/bitecho/shell/browser_shell.cljs"
+                                                    "src/bitecho/unknown_uncovered.cljc"])
+                                     1 5)
+                              pass-all? gen/boolean]
+                             (let [results (if pass-all? all-passing-results {})
+                                   dec (sg/evaluate-soak-gate
+                                        {:mode mode
+                                         :touched-paths paths
+                                         :scenario-results results
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry healthy-telemetry
+                                         :elapsed-min 60
+                                         :elapsed-epochs 300})
+                                   {:keys [t-min-real t-base]} (get sg/mode-floors mode)]
+                               (and (>= (:soak-floor-min dec) t-min-real)
+                                    (<= (:soak-floor-min dec) t-base)
+                                    (<= 0.0 (:diff-coverage dec) 1.0))))
+               :seed 20261219)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-failed-required-scenario-blocks-promotion-test
+  (testing "Non-vacuity: mutating any diff-mapped required scenario to :fail blocks promotion"
+    (let [res (tc/quick-check
+               40
+               (prop/for-all [path (gen/elements ["src/bitecho/light_node/args.cljc"
+                                                  "src/bitecho/full_node_main.cljs"
+                                                  "src/bitecho/node_main.cljs"
+                                                  "src/bitecho/shell/browser_shell.cljs"
+                                                  "resources/public/chat.js"])]
+                             (let [req-ids (sg/required-scenarios-for-paths [path])
+                                   target-id (first req-ids)
+                                   pass-dec (sg/evaluate-soak-gate
+                                             {:mode :devnet
+                                              :touched-paths [path]
+                                              :scenario-results all-passing-results
+                                              :twin-review {:status :pass :personas 3}
+                                              :telemetry healthy-telemetry
+                                              :elapsed-min 20
+                                              :elapsed-epochs 120})
+                                   fail-dec (sg/evaluate-soak-gate
+                                             {:mode :devnet
+                                              :touched-paths [path]
+                                              :scenario-results (assoc all-passing-results target-id {:status :fail :error :injected})
+                                              :twin-review {:status :pass :personas 3}
+                                              :telemetry healthy-telemetry
+                                              :elapsed-min 120
+                                              :elapsed-epochs 600})]
+                               (and (seq req-ids)
+                                    (true? (:promote? pass-dec))
+                                    (= 15 (:soak-floor-min pass-dec))
+                                    (false? (:promote? fail-dec))
+                                    (some #{target-id} (:failed-scenarios fail-dec)))))
+               :seed 20261219)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-telemetry-ceiling-breach-blocks-promotion-and-recommends-rollback-test
+  (testing "Any BIP-048 §7.2 telemetry ceiling breach blocks promotion and triggers rollback recommendation"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [breach (gen/elements [{:state-save-p95-ms 251}
+                                                    {:event-loop-lag-p95-ms 101}
+                                                    {:heap-used-mib 385.0}
+                                                    {:sc4-errors 1}
+                                                    {:halt-errors 1}
+                                                    {:unhandled-restarts 1}
+                                                    {:stalled? true}])]
+                             (let [dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths ["src/bitecho/light_node/args.cljc"]
+                                         :scenario-results all-passing-results
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry (merge healthy-telemetry breach)
+                                         :elapsed-min 120
+                                         :elapsed-epochs 600})]
+                               (and (false? (:promote? dec))
+                                    (true? (:rollback-recommended? dec))
+                                    (seq (:ceiling-breaches dec)))))
+               :seed 20261219)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-uncovered-path-holds-longer-floor-and-twin-review-required-test
+  (testing "Uncovered touched path prevents floor reduction to 15m; failed twin review blocks promotion"
+    (let [uncovered-dec (sg/evaluate-soak-gate
+                         {:mode :devnet
+                          :touched-paths ["src/bitecho/brand_new_unmapped_ns.cljc"]
+                          :scenario-results all-passing-results
+                          :twin-review {:status :pass :personas 3}
+                          :telemetry healthy-telemetry
+                          :elapsed-min 20
+                          :elapsed-epochs 120})
+          twin-fail-dec (sg/evaluate-soak-gate
+                         {:mode :devnet
+                          :touched-paths ["src/bitecho/light_node/args.cljc"]
+                          :scenario-results all-passing-results
+                          :twin-review {:status :fail :findings ["regression"]}
+                          :telemetry healthy-telemetry
+                          :elapsed-min 60
+                          :elapsed-epochs 300})]
+      (is (= 0.0 (:diff-coverage uncovered-dec)))
+      (is (= 60 (:soak-floor-min uncovered-dec)))
+      (is (false? (:promote? uncovered-dec)))
+      (is (false? (:promote? twin-fail-dec)))
+      (is (some #{:twin-review-not-passed} (:block-reasons twin-fail-dec))))))
+
+(deftest prop-velocity-and-six-nines-sla-scorecard-test
+  (testing "Velocity & six-nines SLA scorecard computes exact latencies and error-budget accounting"
+    (let [res (tc/quick-check
+               30
+               (prop/for-all [cycle-ms (gen/choose 60000 3600000)
+                              total-probes (gen/choose 100 10000)
+                              failed-probes (gen/choose 0 5)]
+                             (let [sc (sg/compute-velocity-sla-scorecard
+                                       [{:item-id "lumen-0196" :open-ms 1000 :active-ms (+ 1000 cycle-ms)}]
+                                       {:total-probes total-probes
+                                        :failed-probes failed-probes})
+                                   expected-avail (/ (double (- total-probes failed-probes))
+                                                     (double total-probes))]
+                               (and (= cycle-ms (:median-cycle-ms sc))
+                                    (< (Math/abs (- expected-avail (:availability sc))) 1e-9)
+                                    (= (zero? failed-probes) (:meets-six-nines? sc)))))
+               :seed 20261219)]
+      (is (:pass? res) (pr-str res)))))

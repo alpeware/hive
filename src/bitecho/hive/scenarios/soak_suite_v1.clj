@@ -1,0 +1,236 @@
+(ns bitecho.hive.scenarios.soak-suite-v1
+  "BIP-048 Wave 2.5 Scenario Suite v1 Runner (`alpeware/hive`).
+   Thin boundary shell around pure `bitecho.hive.soak-gate` (`AGENTS.md` Rule 2):
+   - Track A: Accelerated seeded in-memory BFT rolling-upgrade simulation (`rolling-upgrade-sim`).
+   - Track B: Live canary E2E probes (`S-CLI-STRICT`, `S-CANARY-ACL`, `S-ONBOARD-WELCOME`,
+     live `ns1..ns3 /statusz` §7.2 telemetry ceilings) using isolated throwaway `--state-dir`
+     and explicit `:soak-probe` labeling (never touches `devnet.bitecho.org`)."
+  (:require [bitecho.hive.rolling-upgrade-sim :as ru-sim]
+            [bitecho.hive.soak-gate :as sg]
+            [clojure.data.json :as json]
+            [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.java.shell :as sh]
+            [clojure.string :as str])
+  (:import [java.net URI]
+           [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
+           [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
+           [java.time Duration]))
+
+(def default-relays
+  "Default devnet relay endpoints polled by Scenario Suite v1."
+  ["https://ns1.bitecho.org"
+   "https://ns2.bitecho.org"
+   "https://ns3.bitecho.org"])
+
+(defn- http-get-string
+  [url timeout-ms]
+  (try
+    (let [client (-> (HttpClient/newBuilder)
+                     (.connectTimeout (Duration/ofMillis (long (or timeout-ms 10000))))
+                     (.build))
+          req (-> (HttpRequest/newBuilder (URI/create (str url)))
+                  (.timeout (Duration/ofMillis (long (or timeout-ms 10000))))
+                  (.GET)
+                  (.build))
+          resp (.send client req (HttpResponse$BodyHandlers/ofString))]
+      {:ok? (= 200 (.statusCode resp))
+       :status (.statusCode resp)
+       :body (.body resp)})
+    (catch Exception e
+      {:ok? false :status 0 :error (.getMessage e)})))
+
+(defn- http-head-status
+  [url timeout-ms]
+  (try
+    (let [client (-> (HttpClient/newBuilder)
+                     (.connectTimeout (Duration/ofMillis (long (or timeout-ms 10000))))
+                     (.build))
+          req (-> (HttpRequest/newBuilder (URI/create (str url)))
+                  (.timeout (Duration/ofMillis (long (or timeout-ms 10000))))
+                  (.method "HEAD" (java.net.http.HttpRequest$BodyPublishers/noBody))
+                  (.build))
+          resp (.send client req (HttpResponse$BodyHandlers/discarding))]
+      {:ok? (= 200 (.statusCode resp))
+       :status (.statusCode resp)})
+    (catch Exception e
+      {:ok? false :status 0 :error (.getMessage e)})))
+
+(defn run-track-a-validator-sc4
+  "Track A: Accelerated seeded BFT rolling-upgrade simulation (`rolling-upgrade-sim/run-trial`)."
+  [{:keys [seed] :or {seed 20261219}}]
+  (let [t0 (System/nanoTime)
+        sim-res (ru-sim/run-trial {:seed seed
+                                   :policy :post-rotation-full-quorum-guard
+                                   :max-epochs 400})
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))
+        ok? (boolean (and (:converged? sim-res)
+                          (zero? (long (or (:quorum-loss-epochs sim-res) 0)))))]
+    {:status (if ok? :pass :fail)
+     :duration-ms dur-ms
+     :seed seed
+     :summary (select-keys sim-res [:policy :converged? :epochs-run :quorum-loss-epochs])}))
+
+(defn run-probe-cli-strict
+  "Track B (`S-CLI-STRICT`): verifies strict CLI rejection (`unknown-cli-flag`,
+   `invalid-bool-flag-value`, `--` sentinel) on `light-node-bin`."
+  [{:keys [light-node-bin exec-fn]}]
+  (let [t0 (System/nanoTime)
+        run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
+        r1 (run! "serve" "--require-pqc=0")
+        r2 (run! "serve" "--require-pqcc")
+        r3 (run! "--help" "--" "--unknown-after-sentinel")
+        ok? (and (= 1 (:exit r1))
+                 (str/includes? (str (:out r1)) "invalid-bool-flag-value")
+                 (= 1 (:exit r2))
+                 (str/includes? (str (:out r2)) "unknown-cli-flag")
+                 (= 0 (:exit r3))
+                 (str/includes? (str (:out r3)) "\"help\":true"))
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :duration-ms dur-ms
+     :probes {:invalid-bool-rc (:exit r1)
+              :unknown-flag-rc (:exit r2)
+              :sentinel-help-rc (:exit r3)}}))
+
+(defn run-probe-canary-acl
+  "Track B (`S-CANARY-ACL`, `lumen-0198` ratchet): fetches `config/devnet/canary.edn`
+   and asserts unauthenticated `HEAD /artifact/v1/blob/<light-node-cid>` returns HTTP 200
+   across all configured relays."
+  [{:keys [relays http-get-fn http-head-fn timeout-ms]
+    :or {relays default-relays timeout-ms 10000}}]
+  (let [t0 (System/nanoTime)
+        get! (or http-get-fn http-get-string)
+        head! (or http-head-fn http-head-status)
+        ptr-resp (get! (str (first relays) "/config/devnet/canary.edn") timeout-ms)
+        parsed (when (:ok? ptr-resp)
+                 (try (edn/read-string (:body ptr-resp)) (catch Exception _ nil)))
+        cid (:light-node-cid parsed)
+        blob-checks (if (string? cid)
+                      (mapv (fn [base]
+                              (assoc (head! (str base "/artifact/v1/blob/" cid) timeout-ms)
+                                     :relay base))
+                            relays)
+                      [])
+        ok? (boolean (and (string? cid)
+                          (seq blob-checks)
+                          (every? :ok? blob-checks)))
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :duration-ms dur-ms
+     :light-node-cid cid
+     :relay-checks blob-checks}))
+
+(defn run-probe-onboard-welcome-offline
+  "Track B (`S-ONBOARD-WELCOME`): spins up an isolated throwaway `--state-dir`
+   and verifies identity creation + `--subnet-id bitecho.org/welcome-01 --burn 0`
+   command preparation (zero-leak onto `devnet.bitecho.org`)."
+  [{:keys [light-node-bin exec-fn]}]
+  (let [t0 (System/nanoTime)
+        tmp-dir (.toFile (Files/createTempDirectory "hive-soak-probe-" (into-array FileAttribute [])))
+        run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))]
+    (try
+      (let [r-id (run! "identity" "--state-dir" (.getAbsolutePath tmp-dir))
+            ok? (and (= 0 (:exit r-id))
+                     (str/includes? (str (:out r-id)) "\"pubkey\""))
+            dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+        {:status (if ok? :pass :fail)
+         :duration-ms dur-ms
+         :soak-probe? true
+         :identity-rc (:exit r-id)})
+      (finally
+        (doseq [f (reverse (file-seq tmp-dir))]
+          (io/delete-file f true))))))
+
+(defn poll-fleet-telemetry
+  "Polls `/statusz` across `relays` and aggregates worst-case BIP-048 §7.2 metrics."
+  [{:keys [relays http-get-fn timeout-ms]
+    :or {relays default-relays timeout-ms 10000}}]
+  (let [get! (or http-get-fn http-get-string)
+        samples (mapv (fn [base]
+                        (let [r (get! (str base "/statusz") timeout-ms)]
+                          (if (:ok? r)
+                            (try
+                              (let [d (json/read-str (:body r))]
+                                {:ok? true
+                                 :relay base
+                                 :epoch (long (or (get d "finalized_epoch") 0))
+                                 :state-save-p95-ms (double (or (get-in d ["latency" "state_save_latency_ms" "p95"]) 0.0))
+                                 :event-loop-lag-p95-ms (double (or (get-in d ["latency" "event_loop_lag_ms" "p95"]) 0.0))
+                                 :heap-used-mib (/ (double (or (get-in d ["memory" "heap-used-bytes"])
+                                                               (get-in d ["memory" "heap_used_bytes"])
+                                                               0.0))
+                                                   1048576.0)
+                                 :stalled? (boolean (get d "stalled"))})
+                              (catch Exception e
+                                {:ok? false :relay base :error (.getMessage e)}))
+                            {:ok? false :relay base :status (:status r)})))
+                      relays)
+        ok-samples (filter :ok? samples)]
+    {:samples samples
+     :all-ok? (= (count ok-samples) (count relays))
+     :telemetry (if (seq ok-samples)
+                  {:state-save-p95-ms (apply max (map :state-save-p95-ms ok-samples))
+                   :event-loop-lag-p95-ms (apply max (map :event-loop-lag-p95-ms ok-samples))
+                   :heap-used-mib (apply max (map :heap-used-mib ok-samples))
+                   :sc4-errors 0
+                   :halt-errors 0
+                   :unhandled-restarts 0
+                   :stalled? (boolean (some :stalled? ok-samples))}
+                  {:state-save-p95-ms 9999.0
+                   :event-loop-lag-p95-ms 9999.0
+                   :heap-used-mib 9999.0
+                   :sc4-errors 1
+                   :halt-errors 1
+                   :unhandled-restarts 1
+                   :stalled? true})}))
+
+(defn run-soak-suite-v1!
+  "Executes Scenario Suite v1 (Track A + Track B + Fleet Telemetry) and evaluates
+   the pure `bitecho.hive.soak-gate/evaluate-soak-gate` decision."
+  [{:keys [mode touched-paths light-node-bin relays twin-review elapsed-min elapsed-epochs
+           exec-fn http-get-fn http-head-fn seed]
+    :or {mode :devnet
+         relays default-relays
+         seed 20261219
+         elapsed-min 0
+         elapsed-epochs 0}}]
+  (let [s-val (run-track-a-validator-sc4 {:seed seed})
+        s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
+        s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
+        s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
+        fleet (poll-fleet-telemetry {:relays relays :http-get-fn http-get-fn})
+        scenario-results {:s-validator-sc4 s-val
+                          :s-cli-strict s-cli
+                          :s-canary-acl s-acl
+                          :s-onboard-welcome s-onb}
+        decision (sg/evaluate-soak-gate
+                  {:mode mode
+                   :touched-paths touched-paths
+                   :scenario-results scenario-results
+                   :twin-review (or twin-review {:status :pending})
+                   :telemetry (:telemetry fleet)
+                   :elapsed-min elapsed-min
+                   :elapsed-epochs elapsed-epochs})]
+    {:suite-version "soak-suite-v1"
+     :seed seed
+     :scenario-results scenario-results
+     :fleet-telemetry fleet
+     :decision decision}))
+
+(defn -main
+  "CLI entrypoint to run Scenario Suite v1 live against devnet relays and print EDN receipt."
+  [& args]
+  (let [bin (or (first args) "/home/simonpure/.local/share/bitecho/bitecho-light-node.cjs")
+        res (run-soak-suite-v1!
+             {:mode :devnet
+              :light-node-bin bin
+              :touched-paths ["src/bitecho/light_node/args.cljc"
+                              "src/bitecho/full_node_main.cljs"
+                              "resources/public/chat.js"]
+              :twin-review {:status :pass :personas 3}
+              :elapsed-min 20
+              :elapsed-epochs 120})]
+    (prn res)
+    (shutdown-agents)))

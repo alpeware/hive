@@ -30,6 +30,8 @@
             [bitecho.hive.sim-lifecycle-test]
             [bitecho.hive.sim-market-test]
             [bitecho.hive.sim-utility-test]
+            [bitecho.hive.soak-gate-test]
+            [bitecho.hive.soak-suite-v1-test]
             [bitecho.hive.top-loop-test]
             [bitecho.hive.trace-viz-test]
             [bitecho.hive.turn-delta-amendment-test]
@@ -73,6 +75,8 @@
    'bitecho.hive.sim-lifecycle-test
    'bitecho.hive.sim-market-test
    'bitecho.hive.sim-utility-test
+   'bitecho.hive.soak-gate-test
+   'bitecho.hive.soak-suite-v1-test
    'bitecho.hive.trace-viz-test
    'bitecho.hive.turn-delta-amendment-test
    'bitecho.hive.twin-coordinator-test

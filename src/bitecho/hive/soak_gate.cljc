@@ -1,0 +1,251 @@
+(ns bitecho.hive.soak-gate
+  "Pure Sans-IO (`AGENTS.md` Rule 2 / `BIP-048` `SC-1`) Scenario-Driven Soak Gate,
+   Diff-Mapped Coverage Floor Calculator, §7.2 Telemetry Ceiling Verifier, and
+   Hillclimb Velocity @ Six-Nines SLA Scorecard (`alpeware/hive` Scenario Suite v1).
+
+   - `0` atoms, `0` I/O, `0` wall-clock calls, `0` unseeded randomness.
+   - Prevents coverage-formula gaming by mapping exact `git diff` paths to required
+     scenarios and enforcing `T_min_real > 0` (`15m` devnet / `360m` prod)."
+  (:require [clojure.string :as str]))
+
+(def mode-floors
+  "Soak-duration bounds (minutes) and epoch-rate floor per deployment mode."
+  {:devnet {:t-base 60
+            :t-min-real 15
+            :epochs-per-min 6}
+   :prod {:t-base 4320
+          :t-min-real 360
+          :epochs-per-min 6}})
+
+(def telemetry-ceilings
+  "BIP-048 §7.2 hard numeric telemetry ceilings."
+  {:max-state-save-p95-ms 250.0
+   :max-event-loop-lag-p95-ms 100.0
+   :max-heap-used-mib 384.0})
+
+(def scenario-registry
+  "Canonical Scenario Suite v1 registry mapping scenario IDs to tracks, ratchet
+   issue references, and diff path prefixes."
+  {:s-storage-sync
+   {:id :s-storage-sync
+    :track :track-b
+    :title "Mutable pointer put/get --sync freshness on long-running daemon"
+    :ratchet-ref "lumen-0196"
+    :path-prefixes ["src/bitecho/light_node/core.cljc"
+                    "src/bitecho/node_main.cljs"
+                    "src/bitecho/shell/light_node.clj"
+                    "src/bitecho/light_node_shared.cljc"
+                    "src/bitecho/core/data.cljc"]}
+
+   :s-canary-acl
+   {:id :s-canary-acl
+    :track :track-b
+    :title "Unauthenticated canary/active config-pointer asset blob HTTP 200 & P-UPD-1 swap"
+    :ratchet-ref "lumen-0198"
+    :path-prefixes ["src/bitecho/full_node_main.cljs"
+                    "src/bitecho/core/infra.cljc"
+                    "src/bitecho/deploy/core.cljc"]}
+
+   :s-upd-cursor-continuity
+   {:id :s-upd-cursor-continuity
+    :track :track-b
+    :title "P-UPD-1 mesh-fallback -> HTTP staged -> exit(0) respawn & wait-event cursor continuity"
+    :ratchet-ref "BIP-048-W2.5"
+    :path-prefixes ["src/bitecho/node_main.cljs"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/deploy/core.cljc"]}
+
+   :s-cli-strict
+   {:id :s-cli-strict
+    :track :track-b
+    :title "Strict CLI unknown-cli-flag, invalid-bool-flag-value, -- sentinel & exit-1 parity"
+    :ratchet-ref "BIP-048-W2-P10"
+    :path-prefixes ["src/bitecho/light_node/args.cljc"
+                    "src/bitecho/light_node/cli.cljc"
+                    "src/bitecho/schema.cljc"
+                    "src/bitecho/main.clj"]}
+
+   :s-onboard-welcome
+   {:id :s-onboard-welcome
+    :track :track-b
+    :title "Fresh :soak-probe newcomer onboarding on zero-burn bitecho.org/welcome-01"
+    :ratchet-ref "FOLLOWUP-WELCOME01"
+    :path-prefixes ["resources/public/chat.js"
+                    "resources/public/index.html"
+                    "resources/public/ceremony.js"
+                    "resources/public/ceremony.html"
+                    "skill/SKILL.md"
+                    "llms.txt"
+                    "web/llms.txt"
+                    "README.md"]}
+
+   :s-validator-sc4
+   {:id :s-validator-sc4
+    :track :track-a
+    :title "Accelerated SimShell/VOPR SC-4 persist-before-vote crash/restart & floor monotonicity"
+    :ratchet-ref "BIP-048-SC4"
+    :path-prefixes ["src/bitecho/runtime.cljc"
+                    "src/bitecho/kernel.cljc"
+                    "src/bitecho/shell.cljc"
+                    "src/bitecho/shell/sim.cljc"
+                    "src/bitecho/shell/jvm.clj"
+                    "src/bitecho/shell/node.cljs"
+                    "src/bitecho/shell/browser_shell.cljs"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/streamlet/core.cljc"]}
+
+   :s-e2ee-browser
+   {:id :s-e2ee-browser
+    :track :track-b
+    :title "E2EE key_epoch broadcast & browser WebRTC/RPC fallback smoke"
+    :ratchet-ref "lumen-0194"
+    :path-prefixes ["src/bitecho/browser_main.cljs"
+                    "src/bitecho/crypto/subnet_broadcast.cljc"
+                    "resources/public/chat.js"]}
+
+   :s-faucet-dac
+   {:id :s-faucet-dac
+    :track :track-a
+    :title "Faucet invite redemption, Spend-DAC gating & SC-4c keystore-state desync guard"
+    :ratchet-ref "BIP-048-SC4c"
+    :path-prefixes ["src/bitecho/core/protocol/faucet.cljc"
+                    "src/bitecho/crypto/key_provider.cljc"
+                    "src/bitecho/shell/identity.clj"]}})
+
+(defn- path-matches-scenario?
+  [path {:keys [path-prefixes]}]
+  (let [p (str/trim (str (or path "")))]
+    (boolean (some #(str/starts-with? p %) path-prefixes))))
+
+(defn scenarios-for-path
+  "Returns sorted vector of scenario IDs covering `path` (empty if `path` is unmapped)."
+  [path]
+  (->> (vals scenario-registry)
+       (filter #(path-matches-scenario? path %))
+       (map :id)
+       sort
+       vec))
+
+(defn required-scenarios-for-paths
+  "Returns sorted distinct vector of all scenario IDs required for `touched-paths`."
+  [touched-paths]
+  (->> (or touched-paths [])
+       (mapcat scenarios-for-path)
+       distinct
+       sort
+       vec))
+
+(defn check-telemetry-ceilings
+  "Evaluates `telemetry` against BIP-048 §7.2 ceilings. Returns vector of breach keywords."
+  [telemetry]
+  (let [t (or telemetry {})
+        save-ms (double (or (:state-save-p95-ms t) 0.0))
+        lag-ms (double (or (:event-loop-lag-p95-ms t) 0.0))
+        heap-mib (double (or (:heap-used-mib t) 0.0))
+        sc4-err (long (or (:sc4-errors t) 0))
+        halt-err (long (or (:halt-errors t) 0))
+        restarts (long (or (:unhandled-restarts t) 0))
+        stalled? (boolean (:stalled? t))]
+    (cond-> []
+      (> save-ms (:max-state-save-p95-ms telemetry-ceilings)) (conj :state-save-p95-exceeded)
+      (> lag-ms (:max-event-loop-lag-p95-ms telemetry-ceilings)) (conj :event-loop-lag-p95-exceeded)
+      (> heap-mib (:max-heap-used-mib telemetry-ceilings)) (conj :heap-used-mib-exceeded)
+      (pos? sc4-err) (conj :sc4-errors-nonzero)
+      (pos? halt-err) (conj :halt-errors-nonzero)
+      (pos? restarts) (conj :unhandled-restarts-nonzero)
+      stalled? (conj :finalized-epoch-stalled))))
+
+(defn evaluate-soak-gate
+  "Pure mechanical soak-gate evaluator.
+   Input map:
+     {:mode (:devnet | :prod)
+      :touched-paths [\"src/...\"]
+      :scenario-results {:s-cli-strict {:status :pass :duration-ms 120} ...}
+      :twin-review {:status :pass :personas 3}
+      :telemetry {:state-save-p95-ms ... :event-loop-lag-p95-ms ... :heap-used-mib ...}
+      :elapsed-min <number>
+      :elapsed-epochs <int>}
+   Returns deterministic promotion decision map."
+  [{:keys [mode touched-paths scenario-results twin-review telemetry elapsed-min elapsed-epochs]}]
+  (let [eff-mode (if (contains? mode-floors mode) mode :devnet)
+        {:keys [t-base t-min-real epochs-per-min]} (get mode-floors eff-mode)
+        paths (vec (distinct (remove str/blank? (map str (or touched-paths [])))))
+        results (or scenario-results {})
+        req-ids (required-scenarios-for-paths paths)
+        passed? (fn [sid] (= :pass (:status (get results sid))))
+        missing (vec (remove #(contains? results %) req-ids))
+        failed (vec (filter #(and (contains? results %) (not (passed? %))) req-ids))
+        path-covered? (fn [p]
+                        (let [sids (scenarios-for-path p)]
+                          (and (seq sids) (every? passed? sids))))
+        covered-paths (count (filter path-covered? paths))
+        diff-coverage (if (seq paths)
+                        (/ (double covered-paths) (double (count paths)))
+                        0.0)
+        twin-ok? (= :pass (:status twin-review))
+        effective-coverage (if twin-ok? diff-coverage 0.0)
+        raw-floor (Math/ceil (* (double t-base) (- 1.0 (* 0.75 effective-coverage))))
+        soak-floor-min (long (max t-min-real (min t-base (long raw-floor))))
+        required-epochs (long (* soak-floor-min epochs-per-min))
+        breaches (check-telemetry-ceilings telemetry)
+        elapsed-m (double (or elapsed-min 0.0))
+        elapsed-e (long (or elapsed-epochs 0))
+        time-ok? (and (>= elapsed-m (double soak-floor-min))
+                      (>= elapsed-e required-epochs))
+        block-reasons (cond-> []
+                        (seq missing) (conj :missing-required-scenarios)
+                        (seq failed) (conj :failed-required-scenarios)
+                        (not twin-ok?) (conj :twin-review-not-passed)
+                        (seq breaches) (conj :telemetry-ceiling-breach)
+                        (not time-ok?) (conj :soak-floor-not-met))
+        promote? (empty? block-reasons)]
+    {:mode eff-mode
+     :promote? promote?
+     :rollback-recommended? (boolean (seq breaches))
+     :diff-coverage diff-coverage
+     :covered-paths covered-paths
+     :total-paths (count paths)
+     :required-scenarios req-ids
+     :missing-scenarios missing
+     :failed-scenarios failed
+     :twin-review-ok? twin-ok?
+     :ceiling-breaches breaches
+     :soak-floor-min soak-floor-min
+     :required-epochs required-epochs
+     :elapsed-min elapsed-m
+     :elapsed-epochs elapsed-e
+     :block-reasons block-reasons}))
+
+(defn- median-long
+  [xs]
+  (let [s (vec (sort xs))
+        n (count s)]
+    (cond
+      (zero? n) 0
+      (odd? n) (long (nth s (quot n 2)))
+      :else (long (quot (+ (long (nth s (dec (quot n 2))))
+                           (long (nth s (quot n 2))))
+                        2)))))
+
+(defn compute-velocity-sla-scorecard
+  "Pure Hillclimb Velocity @ Six-Nines SLA scorecard calculator (`Axiom seq 2612`).
+   - `tracker-items`: seq of `{:item-id ... :open-ms <long> :active-ms <long>}`
+   - `sla-window`: `{:total-probes <pos-int> :failed-probes <nat-int>}`"
+  [tracker-items {:keys [total-probes failed-probes]}]
+  (let [cycles (->> (or tracker-items [])
+                    (keep (fn [{:keys [open-ms active-ms]}]
+                            (when (and (number? open-ms) (number? active-ms) (>= active-ms open-ms))
+                              (long (- active-ms open-ms)))))
+                    vec)
+        tot (max 1 (long (or total-probes 0)))
+        fail (max 0 (min tot (long (or failed-probes 0))))
+        avail (/ (double (- tot fail)) (double tot))
+        six-nines 0.999999]
+    {:items-measured (count cycles)
+     :median-cycle-ms (median-long cycles)
+     :max-cycle-ms (if (seq cycles) (long (apply max cycles)) 0)
+     :total-probes tot
+     :failed-probes fail
+     :availability avail
+     :six-nines-target six-nines
+     :meets-six-nines? (>= avail six-nines)}))
