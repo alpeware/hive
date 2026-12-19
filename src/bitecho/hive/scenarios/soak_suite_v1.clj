@@ -143,8 +143,31 @@
         (doseq [f (reverse (file-seq tmp-dir))]
           (io/delete-file f true))))))
 
+(defn- extract-sc4-and-halt-counts
+  "Pure helper (`L1`) extracting real `sc4-*`, `fsync`, and `halt` diagnostic counts
+   from a `/statusz` JSON map (checking both top-level `diagnostics` and nested
+   `diagnostics.runtime.diagnostics-counts`)."
+  [statusz-map]
+  (let [d1 (or (get statusz-map "diagnostics") {})
+        d2 (or (get-in statusz-map ["diagnostics" "runtime" "diagnostics-counts"])
+               (get-in statusz-map ["diagnostics" "runtime" "diagnostics_counts"])
+               {})
+        all-diags (merge d1 d2)
+        sum-matching (fn [pred]
+                       (reduce (fn [acc [k v]]
+                                 (if (and (number? v) (pred (str/lower-case (str k))))
+                                   (+ acc (long v))
+                                   acc))
+                               0
+                               all-diags))]
+    {:sc4-errors (sum-matching #(or (str/includes? % "sc4")
+                                    (str/includes? % "fsync-failed")
+                                    (str/includes? % "double-vote")))
+     :halt-errors (sum-matching #(str/includes? % "halt"))}))
+
 (defn poll-fleet-telemetry
-  "Polls `/statusz` across `relays` and aggregates worst-case BIP-048 §7.2 metrics."
+  "Polls `/statusz` across `relays` and aggregates worst-case BIP-048 §7.2 metrics
+   including real `SC-4`, `fsync`, and `halt` diagnostic counts."
   [{:keys [relays http-get-fn timeout-ms]
     :or {relays default-relays timeout-ms 10000}}]
   (let [get! (or http-get-fn http-get-string)
@@ -152,7 +175,8 @@
                         (let [r (get! (str base "/statusz") timeout-ms)]
                           (if (:ok? r)
                             (try
-                              (let [d (json/read-str (:body r))]
+                              (let [d (json/read-str (:body r))
+                                    {:keys [sc4-errors halt-errors]} (extract-sc4-and-halt-counts d)]
                                 {:ok? true
                                  :relay base
                                  :epoch (long (or (get d "finalized_epoch") 0))
@@ -162,6 +186,8 @@
                                                                (get-in d ["memory" "heap_used_bytes"])
                                                                0.0))
                                                    1048576.0)
+                                 :sc4-errors sc4-errors
+                                 :halt-errors halt-errors
                                  :stalled? (boolean (get d "stalled"))})
                               (catch Exception e
                                 {:ok? false :relay base :error (.getMessage e)}))
@@ -174,8 +200,8 @@
                   {:state-save-p95-ms (apply max (map :state-save-p95-ms ok-samples))
                    :event-loop-lag-p95-ms (apply max (map :event-loop-lag-p95-ms ok-samples))
                    :heap-used-mib (apply max (map :heap-used-mib ok-samples))
-                   :sc4-errors 0
-                   :halt-errors 0
+                   :sc4-errors (apply + (map :sc4-errors ok-samples))
+                   :halt-errors (apply + (map :halt-errors ok-samples))
                    :unhandled-restarts 0
                    :stalled? (boolean (some :stalled? ok-samples))}
                   {:state-save-p95-ms 9999.0
@@ -185,6 +211,41 @@
                    :halt-errors 1
                    :unhandled-restarts 1
                    :stalled? true})}))
+
+(defn run-track-c-twin-personas
+  "Track C: Runs 3 deterministic digital-twin persona probes (`:newcomer`, `:adversarial-prober`,
+   `:ops-steward`) against `light-node-bin` & `relays` in an isolated throwaway `--state-dir`
+   and returns a structured `:twin-review` map."
+  [{:keys [light-node-bin relays exec-fn http-get-fn timeout-ms]
+    :or {relays default-relays timeout-ms 10000}}]
+  (let [run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
+        get! (or http-get-fn http-get-string)
+        tmp-dir (.toFile (Files/createTempDirectory "hive-twin-probe-" (into-array FileAttribute [])))]
+    (try
+      (let [newcomer-id (run! "identity" "--state-dir" (.getAbsolutePath tmp-dir))
+            newcomer-help (run! "help" "send")
+            newcomer-ok? (and (= 0 (:exit newcomer-id))
+                              (= 0 (:exit newcomer-help))
+                              (str/includes? (str (:out newcomer-help)) "bitecho.org/welcome-01"))
+            adv-bool (run! "serve" "--require-pqc=garbage")
+            adv-case (run! "ctl" "status" "--Autonomous=0")
+            adv-ok? (and (= 1 (:exit adv-bool))
+                         (= 1 (:exit adv-case)))
+            steward-st (get! (str (first relays) "/statusz") timeout-ms)
+            steward-ok? (boolean (:ok? steward-st))
+            findings (cond-> []
+                       (not newcomer-ok?) (conj :newcomer-onboarding-check-failed)
+                       (not adv-ok?) (conj :adversarial-cli-boundary-failed)
+                       (not steward-ok?) (conj :ops-steward-statusz-failed))]
+        {:status (if (empty? findings) :pass :fail)
+         :personas 3
+         :persona-results {:newcomer {:ok? newcomer-ok?}
+                           :adversarial-prober {:ok? adv-ok?}
+                           :ops-steward {:ok? steward-ok?}}
+         :findings findings})
+      (finally
+        (doseq [f (reverse (file-seq tmp-dir))]
+          (io/delete-file f true))))))
 
 (defn run-soak-suite-v1!
   "Executes Scenario Suite v1 (Track A + Track B + Fleet Telemetry) and evaluates
@@ -219,18 +280,25 @@
      :fleet-telemetry fleet
      :decision decision}))
 
+(defn default-light-node-bin
+  "Portable default light-node bundle path via `BITECHO_LIGHT_NODE_BIN` or `user.home` (`L2`)."
+  []
+  (or (System/getenv "BITECHO_LIGHT_NODE_BIN")
+      (str (System/getProperty "user.home") "/.local/share/bitecho/bitecho-light-node.cjs")))
+
 (defn -main
-  "CLI entrypoint to run Scenario Suite v1 live against devnet relays and print EDN receipt."
+  "CLI entrypoint to run Scenario Suite v1.1 live against devnet relays and print EDN receipt."
   [& args]
-  (let [bin (or (first args) "/home/simonpure/.local/share/bitecho/bitecho-light-node.cjs")
+  (let [bin (or (first args) (default-light-node-bin))
+        twin-rev (run-track-c-twin-personas {:light-node-bin bin :relays default-relays})
         res (run-soak-suite-v1!
              {:mode :devnet
               :light-node-bin bin
               :touched-paths ["src/bitecho/light_node/args.cljc"
                               "src/bitecho/full_node_main.cljs"
                               "resources/public/chat.js"]
-              :twin-review {:status :pass :personas 3}
+              :twin-review twin-rev
               :elapsed-min 20
               :elapsed-epochs 120})]
-    (prn res)
+    (prn (assoc res :twin-review twin-rev))
     (shutdown-agents)))

@@ -32,9 +32,10 @@
     :title "Mutable pointer put/get --sync freshness on long-running daemon"
     :ratchet-ref "lumen-0196"
     :path-prefixes ["src/bitecho/light_node/core.cljc"
+                    "src/bitecho/light_node/cli.cljc"
                     "src/bitecho/node_main.cljs"
                     "src/bitecho/shell/light_node.clj"
-                    "src/bitecho/light_node_shared.cljc"
+                    "src/bitecho/shell/light_node_shared.cljc"
                     "src/bitecho/core/data.cljc"]}
 
    :s-canary-acl
