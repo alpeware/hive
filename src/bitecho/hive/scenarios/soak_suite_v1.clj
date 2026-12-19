@@ -143,10 +143,64 @@
         (doseq [f (reverse (file-seq tmp-dir))]
           (io/delete-file f true))))))
 
+(defn run-probe-storage-sync
+  "Track B (`S-STORAGE-SYNC`, `lumen-0196` ratchet): verifies `--sync` and `--local-only`
+   are exposed in `--help` and invalid `--local-only=0` fails closed with `invalid-bool-flag-value`."
+  [{:keys [light-node-bin exec-fn]}]
+  (let [t0 (System/nanoTime)
+        run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
+        r-help (run! "--help")
+        r-bad (run! "ctl" "get" "--local-only=0")
+        ok? (and (= 0 (:exit r-help))
+                 (str/includes? (str (:out r-help)) "\"--sync\"")
+                 (str/includes? (str (:out r-help)) "\"--local-only\"")
+                 (= 1 (:exit r-bad))
+                 (str/includes? (str (:out r-bad)) "invalid-bool-flag-value"))
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :duration-ms dur-ms
+     :probes {:help-rc (:exit r-help)
+              :invalid-local-only-rc (:exit r-bad)}}))
+
+(defn run-probe-e2ee-browser
+  "Track B (`S-E2EE-BROWSER`, `lumen-0194` ratchet): fetches `/app/` from the primary relay
+   and verifies HTTP 200 with a subresource-integrity (`integrity=\"sha384-...\"`) `chat.js` tag."
+  [{:keys [relays http-get-fn timeout-ms]
+    :or {relays default-relays timeout-ms 10000}}]
+  (let [t0 (System/nanoTime)
+        get! (or http-get-fn http-get-string)
+        resp (get! (str (first relays) "/app/") timeout-ms)
+        body (str (:body resp))
+        ok? (boolean (and (:ok? resp)
+                          (str/includes? body "chat.js")
+                          (str/includes? body "integrity=\"sha384-")))
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :duration-ms dur-ms
+     :http-status (:status resp)}))
+
+(defn run-probe-upd-cursor-continuity
+  "Track B (`S-UPD-CURSOR-CONTINUITY`, `BIP-048-W2.5` ratchet): verifies `--cursor` is in
+   `--help` and legacy `--after-cursor` fails closed with `unknown-cli-flag`."
+  [{:keys [light-node-bin exec-fn]}]
+  (let [t0 (System/nanoTime)
+        run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
+        r-help (run! "--help")
+        r-legacy (run! "ctl" "wait-event" "--after-cursor" "0")
+        ok? (and (= 0 (:exit r-help))
+                 (str/includes? (str (:out r-help)) "\"--cursor\"")
+                 (= 1 (:exit r-legacy))
+                 (str/includes? (str (:out r-legacy)) "unknown-cli-flag"))
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :duration-ms dur-ms
+     :probes {:help-rc (:exit r-help)
+              :legacy-after-cursor-rc (:exit r-legacy)}}))
+
 (defn- extract-sc4-and-halt-counts
   "Pure helper (`L1`) extracting real `sc4-*`, `fsync`, and `halt` diagnostic counts
-   from a `/statusz` JSON map (checking both top-level `diagnostics` and nested
-   `diagnostics.runtime.diagnostics-counts`)."
+   from a `/statusz` JSON map (matching both kebab-case and snake_case keys across
+   top-level `diagnostics` and nested `diagnostics.runtime.diagnostics-counts`)."
   [statusz-map]
   (let [d1 (or (get statusz-map "diagnostics") {})
         d2 (or (get-in statusz-map ["diagnostics" "runtime" "diagnostics-counts"])
@@ -162,7 +216,9 @@
                                all-diags))]
     {:sc4-errors (sum-matching #(or (str/includes? % "sc4")
                                     (str/includes? % "fsync-failed")
-                                    (str/includes? % "double-vote")))
+                                    (str/includes? % "fsync_failed")
+                                    (str/includes? % "double-vote")
+                                    (str/includes? % "double_vote")))
      :halt-errors (sum-matching #(str/includes? % "halt"))}))
 
 (defn poll-fleet-telemetry
@@ -228,11 +284,15 @@
                               (= 0 (:exit newcomer-help))
                               (str/includes? (str (:out newcomer-help)) "bitecho.org/welcome-01"))
             adv-bool (run! "serve" "--require-pqc=garbage")
-            adv-case (run! "ctl" "status" "--Autonomous=0")
+            adv-case (run! "ctl" "status" "--autonomous=0")
             adv-ok? (and (= 1 (:exit adv-bool))
-                         (= 1 (:exit adv-case)))
-            steward-st (get! (str (first relays) "/statusz") timeout-ms)
-            steward-ok? (boolean (:ok? steward-st))
+                         (= 1 (:exit adv-case))
+                         (str/includes? (str (:out adv-case)) "invalid-bool-flag-value"))
+            steward-checks (mapv (fn [base]
+                                   (let [st (get! (str base "/statusz") timeout-ms)]
+                                     {:relay base :ok? (boolean (:ok? st)) :status (:status st)}))
+                                 relays)
+            steward-ok? (boolean (and (seq steward-checks) (every? :ok? steward-checks)))
             findings (cond-> []
                        (not newcomer-ok?) (conj :newcomer-onboarding-check-failed)
                        (not adv-ok?) (conj :adversarial-cli-boundary-failed)
@@ -241,14 +301,14 @@
          :personas 3
          :persona-results {:newcomer {:ok? newcomer-ok?}
                            :adversarial-prober {:ok? adv-ok?}
-                           :ops-steward {:ok? steward-ok?}}
+                           :ops-steward {:ok? steward-ok? :relays-checked (count steward-checks)}}
          :findings findings})
       (finally
         (doseq [f (reverse (file-seq tmp-dir))]
           (io/delete-file f true))))))
 
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1 (Track A + Track B + Fleet Telemetry) and evaluates
+  "Executes Scenario Suite v1.2 (Track A + Track B + Fleet Telemetry) and evaluates
    the pure `bitecho.hive.soak-gate/evaluate-soak-gate` decision."
   [{:keys [mode touched-paths light-node-bin relays twin-review elapsed-min elapsed-epochs
            exec-fn http-get-fn http-head-fn seed]
@@ -261,11 +321,17 @@
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
+        s-sync (run-probe-storage-sync {:light-node-bin light-node-bin :exec-fn exec-fn})
+        s-e2ee (run-probe-e2ee-browser {:relays relays :http-get-fn http-get-fn})
+        s-upd (run-probe-upd-cursor-continuity {:light-node-bin light-node-bin :exec-fn exec-fn})
         fleet (poll-fleet-telemetry {:relays relays :http-get-fn http-get-fn})
         scenario-results {:s-validator-sc4 s-val
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
-                          :s-onboard-welcome s-onb}
+                          :s-onboard-welcome s-onb
+                          :s-storage-sync s-sync
+                          :s-e2ee-browser s-e2ee
+                          :s-upd-cursor-continuity s-upd}
         decision (sg/evaluate-soak-gate
                   {:mode mode
                    :touched-paths touched-paths
@@ -274,7 +340,7 @@
                    :telemetry (:telemetry fleet)
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1"
+    {:suite-version "soak-suite-v1.2"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

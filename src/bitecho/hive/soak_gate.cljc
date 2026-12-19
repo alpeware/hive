@@ -33,6 +33,7 @@
     :ratchet-ref "lumen-0196"
     :path-prefixes ["src/bitecho/light_node/core.cljc"
                     "src/bitecho/light_node/cli.cljc"
+                    "src/bitecho/light_node/args.cljc"
                     "src/bitecho/node_main.cljs"
                     "src/bitecho/shell/light_node.clj"
                     "src/bitecho/shell/light_node_shared.cljc"
