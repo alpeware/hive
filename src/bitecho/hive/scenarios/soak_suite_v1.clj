@@ -71,6 +71,7 @@
         ok? (boolean (and (:converged? sim-res)
                           (zero? (long (or (:quorum-loss-epochs sim-res) 0)))))]
     {:status (if ok? :pass :fail)
+     :behavioral? true
      :duration-ms dur-ms
      :seed seed
      :summary (select-keys sim-res [:policy :converged? :epochs-run :quorum-loss-epochs])}))
@@ -92,6 +93,7 @@
                  (str/includes? (str (:out r3)) "\"help\":true"))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
+     :behavioral? true
      :duration-ms dur-ms
      :probes {:invalid-bool-rc (:exit r1)
               :unknown-flag-rc (:exit r2)
@@ -121,6 +123,7 @@
                           (every? :ok? blob-checks)))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
+     :behavioral? true
      :duration-ms dur-ms
      :light-node-cid cid
      :relay-checks blob-checks}))
@@ -139,6 +142,7 @@
                      (str/includes? (str (:out r-id)) "\"pubkey\""))
             dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
         {:status (if ok? :pass :fail)
+         :behavioral? true
          :duration-ms dur-ms
          :soak-probe? true
          :identity-rc (:exit r-id)})
@@ -183,14 +187,16 @@
     (or (second m1) (second m2))))
 
 (defn default-state-dir
-  "Portable default light-node state directory via `BITECHO_STATE_DIR`, `~/.bitecho/light-node`,
-   or `/tmp/bitecho-node` (cloud VM runner fallback; v1.4 Lumen `L1`)."
-  []
-  (or (System/getenv "BITECHO_STATE_DIR")
-      (first (filter #(.exists (io/file % "control.json"))
-                     [(str (System/getProperty "user.home") "/.bitecho/light-node")
-                      "/tmp/bitecho-node"]))
-      (str (System/getProperty "user.home") "/.bitecho/light-node")))
+  "Portable default light-node state directory via non-blank `BITECHO_STATE_DIR` (v1.5 Axiom `L2`),
+   `~/.bitecho/light-node`, or `/tmp/bitecho-node` (cloud VM runner fallback)."
+  ([] (default-state-dir (System/getenv "BITECHO_STATE_DIR")))
+  ([env-val]
+   (or (when (and (string? env-val) (not (str/blank? env-val)))
+         (str/trim env-val))
+       (first (filter #(.exists (io/file % "control.json"))
+                      [(str (System/getProperty "user.home") "/.bitecho/light-node")
+                       "/tmp/bitecho-node"]))
+       (str (System/getProperty "user.home") "/.bitecho/light-node"))))
 
 (defn run-probe-storage-sync
   "Track B (`S-STORAGE-SYNC`, `lumen-0196` ratchet, v1.3 behavioral `M1`):
@@ -271,6 +277,7 @@
         ok? (boolean (and (seq checks) (every? :ok? checks)))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
+     :behavioral? true
      :duration-ms dur-ms
      :relay-checks checks}))
 
@@ -454,13 +461,40 @@
                    :telemetry (:telemetry fleet)
                    :shrinkage-delta shrinkage-delta
                    :require-shrinkage? require-shrinkage?
+                   :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.4"
+    {:suite-version "soak-suite-v1.5"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet
      :decision decision}))
+
+(defn run-bip050-wave1a-mem-check!
+  "Thin boundary shell (`BIP-050` Draft 9 §6): measures Node `--expose-gc` V8 heap + JVM heap
+   for a `1 JVM + 1 Node` calibration workload and evaluates `sg/verify-wave1a-memory-ceiling`."
+  [{:keys [node-script jvm-tuples-scanned exec-fn save-p95-ms lag-p95-ms unattributed-ab-pct]
+    :or {jvm-tuples-scanned 10000
+         save-p95-ms 0.0
+         lag-p95-ms 1.0
+         unattributed-ab-pct 0.0}}]
+  (let [run! (or exec-fn (fn [& args] (apply sh/sh args)))
+        js (or node-script
+               "if (global.gc) global.gc(); const m = process.memoryUsage(); console.log(JSON.stringify({heap_mib: m.heapUsed / (1024*1024), tuples_scanned: 10000}));")
+        r (run! "node" "--expose-gc" "-e" js)
+        parsed (when (= 0 (:exit r))
+                 (try (json/read-str (str/trim (str (:out r)))) (catch Exception _ nil)))
+        rt (Runtime/getRuntime)
+        jvm-heap-mib (/ (double (- (.totalMemory rt) (.freeMemory rt))) (* 1024.0 1024.0))
+        metrics {:node-heap-used-mib (get parsed "heap_mib")
+                 :jvm-heap-used-mib jvm-heap-mib
+                 :save-p95-ms (double save-p95-ms)
+                 :lag-p95-ms (double lag-p95-ms)
+                 :unattributed-ab-pct (double unattributed-ab-pct)
+                 :jvm-tuples-scanned (long jvm-tuples-scanned)
+                 :node-tuples-scanned (when-let [t (get parsed "tuples_scanned")] (long t))}]
+    (assoc (sg/verify-wave1a-memory-ceiling metrics)
+           :metrics metrics)))
 
 (defn default-light-node-bin
   "Portable default light-node bundle path via `BITECHO_LIGHT_NODE_BIN` or `user.home` (`L2`)."

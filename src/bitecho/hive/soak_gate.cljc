@@ -191,21 +191,62 @@
                    (not no-regression?) :regression-detected
                    :else :zero-net-shrinkage)}))))
 
+(def wave1a-memory-ceilings
+  "Hard `BIP-050` Draft 9 §6 calibration ceilings for `1 JVM + 1 Node` `--expose-gc` verification."
+  {:max-node-heap-mib 384.0
+   :max-jvm-heap-mib 384.0
+   :max-save-p95-ms 25.0
+   :max-lag-p95-ms 50.0
+   :max-unattributed-ab-pct 5.0})
+
+(defn verify-wave1a-memory-ceiling
+  "Pure `BIP-050` Draft 9 §6 `1 JVM + 1 Node` `--expose-gc` memory/latency/fuel-parity gate.
+   Validates:
+   - non-negative finite metrics (fails closed `:invalid-calibration-metrics` if missing/negative)
+   - `node-heap-used-mib <= 384.0`, `jvm-heap-used-mib <= 384.0`
+   - `save-p95-ms <= 25.0`, `lag-p95-ms <= 50.0`, `unattributed-ab-pct <= 5.0`
+   - `jvm-tuples-scanned == node-tuples-scanned` (bit-identical deterministic fuel parity)."
+  [{:keys [node-heap-used-mib jvm-heap-used-mib save-p95-ms lag-p95-ms
+           unattributed-ab-pct jvm-tuples-scanned node-tuples-scanned]}]
+  (let [nums [node-heap-used-mib jvm-heap-used-mib save-p95-ms lag-p95-ms unattributed-ab-pct]
+        valid? (and (every? #(and (number? %) (not (neg? (double %)))) nums)
+                    (integer? jvm-tuples-scanned) (>= (long jvm-tuples-scanned) 0)
+                    (integer? node-tuples-scanned) (>= (long node-tuples-scanned) 0))]
+    (if-not valid?
+      {:ok? false :breaches [:invalid-calibration-metrics]}
+      (let [breaches (cond-> []
+                       (> (double node-heap-used-mib) (:max-node-heap-mib wave1a-memory-ceilings))
+                       (conj :node-heap-exceeded)
+                       (> (double jvm-heap-used-mib) (:max-jvm-heap-mib wave1a-memory-ceilings))
+                       (conj :jvm-heap-exceeded)
+                       (> (double save-p95-ms) (:max-save-p95-ms wave1a-memory-ceilings))
+                       (conj :save-p95-exceeded)
+                       (> (double lag-p95-ms) (:max-lag-p95-ms wave1a-memory-ceilings))
+                       (conj :lag-p95-exceeded)
+                       (> (double unattributed-ab-pct) (:max-unattributed-ab-pct wave1a-memory-ceilings))
+                       (conj :unattributed-ab-exceeded)
+                       (not= (long jvm-tuples-scanned) (long node-tuples-scanned))
+                       (conj :fuel-parity-mismatch))]
+        {:ok? (empty? breaches)
+         :breaches breaches
+         :ceilings wave1a-memory-ceilings}))))
+
 (defn evaluate-soak-gate
   "Pure mechanical soak-gate evaluator.
    Input map:
      {:mode (:devnet | :prod)
       :touched-paths [\"src/...\"]
-      :scenario-results {:s-cli-strict {:status :pass :duration-ms 120} ...}
+      :scenario-results {:s-cli-strict {:status :pass :behavioral? true :duration-ms 120} ...}
       :twin-review {:status :pass :personas 3}
       :telemetry {:state-save-p95-ms ... :event-loop-lag-p95-ms ... :heap-used-mib ...}
       :shrinkage-delta <optional result of verify-shrinkage-delta>
       :require-shrinkage? <optional bool; fails closed if true and shrinkage-delta is nil>
+      :require-explicit-behavioral? <optional bool; v1.5 Axiom L1: requires explicit :behavioral? true>
       :elapsed-min <number>
       :elapsed-epochs <int>}
    Returns deterministic promotion decision map."
   [{:keys [mode touched-paths scenario-results twin-review telemetry shrinkage-delta
-           require-shrinkage? elapsed-min elapsed-epochs]}]
+           require-shrinkage? require-explicit-behavioral? elapsed-min elapsed-epochs]}]
   (let [eff-mode (if (contains? mode-floors mode) mode :devnet)
         {:keys [t-base t-min-real epochs-per-min]} (get mode-floors eff-mode)
         paths (vec (distinct (remove str/blank? (map str (or touched-paths [])))))
@@ -213,7 +254,9 @@
         req-ids (required-scenarios-for-paths paths)
         behavioral-ok? (fn [sid]
                          (let [r (get results sid)]
-                           (not (false? (:behavioral? r)))))
+                           (if (true? require-explicit-behavioral?)
+                             (true? (:behavioral? r))
+                             (not (false? (:behavioral? r))))))
         passed? (fn [sid]
                   (and (= :pass (:status (get results sid)))
                        (behavioral-ok? sid)))

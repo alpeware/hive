@@ -223,3 +223,48 @@
         (is (false? (:promote? non-beh)))
         (is (= 60 (:soak-floor-min non-beh)))
         (is (some #{:s-storage-sync} (:non-behavioral-scenarios non-beh)))))))
+
+(deftest prop-v15-explicit-behavioral-and-wave1a-memory-ceiling
+  (testing "v1.5 Axiom L1: :require-explicit-behavioral? true rejects omitted :behavioral? as :non-behavioral-scenarios"
+    (let [dec-omitted (sg/evaluate-soak-gate
+                       {:mode :devnet
+                        :touched-paths ["src/bitecho/light_node/args.cljc"]
+                        :scenario-results {:s-cli-strict {:status :pass}}
+                        :twin-review {:status :pass}
+                        :telemetry {:state-save-p95-ms 0.0 :event-loop-lag-p95-ms 1.0 :heap-used-mib 40.0}
+                        :require-explicit-behavioral? true
+                        :elapsed-min 60
+                        :elapsed-epochs 360})]
+      (is (false? (:promote? dec-omitted)))
+      (is (some #{:non-behavioral-scenarios} (:block-reasons dec-omitted)))
+      (is (some #{:s-cli-strict} (:non-behavioral-scenarios dec-omitted)))))
+
+  (testing "v1.5 BIP-050 Wave 1a memory/latency/fuel-parity ceiling generative property"
+    (let [prop-fn
+          (prop/for-all
+           [node-mib (gen/choose 0 500)
+            jvm-mib (gen/choose 0 500)
+            save-ms (gen/choose 0 40)
+            lag-ms (gen/choose 0 80)
+            ab-pct (gen/choose 0 10)
+            jvm-t (gen/choose 0 20000)
+            node-t (gen/choose 0 20000)]
+           (let [r (sg/verify-wave1a-memory-ceiling
+                    {:node-heap-used-mib node-mib
+                     :jvm-heap-used-mib jvm-mib
+                     :save-p95-ms save-ms
+                     :lag-p95-ms lag-ms
+                     :unattributed-ab-pct ab-pct
+                     :jvm-tuples-scanned jvm-t
+                     :node-tuples-scanned node-t})
+                 expected-ok? (and (<= node-mib 384)
+                                   (<= jvm-mib 384)
+                                   (<= save-ms 25)
+                                   (<= lag-ms 50)
+                                   (<= ab-pct 5)
+                                   (= jvm-t node-t))]
+             (= expected-ok? (boolean (:ok? r)))))
+          res (tc/quick-check 60 prop-fn)]
+      (is (:pass? res) (pr-str res))
+      (is (= [:invalid-calibration-metrics]
+             (:breaches (sg/verify-wave1a-memory-ceiling {:node-heap-used-mib -1})))))))

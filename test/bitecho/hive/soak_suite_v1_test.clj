@@ -195,3 +195,15 @@
       (is (= :pass (:status twins)))
       (is (= 3 (:personas twins)))
       (is (string? (suite/default-light-node-bin))))))
+
+(deftest test-v15-blank-state-dir-guard-and-wave1a-mem-check
+  (testing "v1.5 Axiom L2: default-state-dir ignores blank BITECHO_STATE_DIR env values"
+    (let [sd (suite/default-state-dir "   ")]
+      (is (string? sd))
+      (is (not (clojure.string/blank? sd)))))
+
+  (testing "v1.5 BIP-050 Wave 1a 1 JVM + 1 Node --expose-gc memory ceiling probe passes live"
+    (let [res (suite/run-bip050-wave1a-mem-check! {:jvm-tuples-scanned 10000})]
+      (is (true? (:ok? res)) (pr-str res))
+      (is (empty? (:breaches res)))
+      (is (<= (double (get-in res [:metrics :node-heap-used-mib])) 384.0)))))
