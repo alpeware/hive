@@ -23,9 +23,9 @@
   (testing "Track A + Track B pass under healthy behavioral mocks, and injected HTTP 403 (lumen-0198) blocks promotion"
     (let [mock-exec (fn [& args]
                       (cond
-                        (some #{"--require-pqc=0" "--local-only=0" "--autonomous=0"} args)
+                        (some #{"--require-pqc=0" "--local-only=0" "--autonomous=0" "--Autonomous=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"invalid-bool-flag-value\"}"}
-                        (some #{"--require-pqcc" "--after-cursor" "--Autonomous=0"} args)
+                        (some #{"--require-pqcc" "--after-cursor"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
                         (and (= "ctl" (first args)) (= "get" (second args)) (some #{"--sync"} args))
                         {:exit 0 :out "{\"ok\":true,\"seq\":82,\"cid\":\"1729cc9a\"}"}
@@ -131,9 +131,9 @@
                                     {:ok? true :status 200 :body "{\"finalized_epoch\":306900}"}))
           mock-exec (fn [& args]
                       (cond
-                        (some #{"--require-pqc=0" "--require-pqc=garbage" "--autonomous=0" "--local-only=0"} args)
+                        (some #{"--require-pqc=0" "--require-pqc=garbage" "--autonomous=0" "--Autonomous=0" "--local-only=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"invalid-bool-flag-value\"}"}
-                        (some #{"--require-pqcc" "--after-cursor" "--Autonomous=0"} args)
+                        (some #{"--require-pqcc" "--after-cursor"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
                         (or (some #{"--help"} args) (= "help" (first args)))
                         {:exit 0 :out "{\"ok\":true,\"help\":true,\"flags\":[\"--sync\",\"--local-only\",\"--cursor\"],\"example\":\"bitecho.org/welcome-01\"}"}
@@ -167,9 +167,9 @@
                       {:ok? true :status 200 :body "{\"finalized_epoch\":306800,\"stalled\":false,\"diagnostics\":{\"sc4-vote-persist-failed\":1},\"latency\":{\"state_save_latency_ms\":{\"p95\":0},\"event_loop_lag_ms\":{\"p95\":5}},\"memory\":{\"heap-used-bytes\":44000000}}"}))
           mock-exec (fn [& args]
                       (cond
-                        (some #{"--require-pqc=0" "--require-pqc=garbage" "--autonomous=0" "--local-only=0"} args)
+                        (some #{"--require-pqc=0" "--require-pqc=garbage" "--autonomous=0" "--Autonomous=0" "--local-only=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"invalid-bool-flag-value\"}"}
-                        (some #{"--require-pqcc" "--after-cursor" "--Autonomous=0"} args)
+                        (some #{"--require-pqcc" "--after-cursor"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
                         (or (some #{"--help"} args) (= "help" (first args)))
                         {:exit 0 :out "{\"ok\":true,\"help\":true,\"flags\":[\"--sync\",\"--local-only\",\"--cursor\"],\"example\":\"bitecho.org/welcome-01\"}"}

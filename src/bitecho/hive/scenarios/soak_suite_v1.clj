@@ -146,25 +146,50 @@
         (doseq [f (reverse (file-seq tmp-dir))]
           (io/delete-file f true))))))
 
+(defn- http-get-bytes
+  [url timeout-ms]
+  (try
+    (let [client (-> (HttpClient/newBuilder)
+                     (.connectTimeout (Duration/ofMillis (long (or timeout-ms 10000))))
+                     (.build))
+          req (-> (HttpRequest/newBuilder (URI/create (str url)))
+                  (.timeout (Duration/ofMillis (long (or timeout-ms 10000))))
+                  (.GET)
+                  (.build))
+          resp (.send client req (HttpResponse$BodyHandlers/ofByteArray))]
+      {:ok? (= 200 (.statusCode resp))
+       :status (.statusCode resp)
+       :bytes (.body resp)})
+    (catch Exception e
+      {:ok? false :status 0 :error (.getMessage e)})))
+
 (defn- sha384-sri-digest
-  "Computes W3C Subresource Integrity `sha384-<base64>` digest for string `body`."
+  "Computes W3C Subresource Integrity `sha384-<base64>` digest over raw `byte[]` (or UTF-8 string fallback)."
   [body]
   (let [md (MessageDigest/getInstance "SHA-384")
-        digest (.digest md (.getBytes (str (or body "")) StandardCharsets/UTF_8))]
+        raw-bs (if (bytes? body)
+                 ^bytes body
+                 (.getBytes (str (or body "")) StandardCharsets/UTF_8))
+        digest (.digest md raw-bs)]
     (str "sha384-" (.encodeToString (Base64/getEncoder) digest))))
 
 (defn- extract-chat-js-sri
-  "Extracts the `sha384-...` integrity attribute anchored specifically to the `<script ... ./chat.js ...>` tag."
+  "Extracts the `sha384-...` integrity attribute anchored specifically to the `<script ... ./chat.js ...>` tag
+   (accepting single/double quotes and optional query strings; v1.4 Axiom/Lumen `L2`)."
   [html]
   (let [s (str (or html ""))
-        m1 (re-find #"<script\b[^>]*\bsrc=\"\./chat\.js\"[^>]*\bintegrity=\"(sha384-[A-Za-z0-9+/=]+)\"" s)
-        m2 (re-find #"<script\b[^>]*\bintegrity=\"(sha384-[A-Za-z0-9+/=]+)\"[^>]*\bsrc=\"\./chat\.js\"" s)]
+        m1 (re-find #"<script\b[^>]*\bsrc=[\"']\./chat\.js(?:\?[^\"']*)?[\"'][^>]*\bintegrity=[\"'](sha384-[A-Za-z0-9+/=]+)[\"']" s)
+        m2 (re-find #"<script\b[^>]*\bintegrity=[\"'](sha384-[A-Za-z0-9+/=]+)[\"'][^>]*\bsrc=[\"']\./chat\.js(?:\?[^\"']*)?[\"']" s)]
     (or (second m1) (second m2))))
 
 (defn default-state-dir
-  "Portable default light-node state directory via `BITECHO_STATE_DIR` or `user.home`."
+  "Portable default light-node state directory via `BITECHO_STATE_DIR`, `~/.bitecho/light-node`,
+   or `/tmp/bitecho-node` (cloud VM runner fallback; v1.4 Lumen `L1`)."
   []
   (or (System/getenv "BITECHO_STATE_DIR")
+      (first (filter #(.exists (io/file % "control.json"))
+                     [(str (System/getProperty "user.home") "/.bitecho/light-node")
+                      "/tmp/bitecho-node"]))
       (str (System/getProperty "user.home") "/.bitecho/light-node")))
 
 (defn run-probe-storage-sync
@@ -213,21 +238,29 @@
         (when tmp-out (io/delete-file tmp-out true))))))
 
 (defn run-probe-e2ee-browser
-  "Track B (`S-E2EE-BROWSER`, `lumen-0194` ratchet, v1.3 behavioral `M1/L2`):
+  "Track B (`S-E2EE-BROWSER`, `lumen-0194` ratchet, v1.4 raw-byte SRI):
    Polls ALL configured `relays` for `/app/`, extracts the `<script src=\"./chat.js\" integrity=\"sha384-...\">`
-   SRI hash, fetches `/app/chat.js`, and cryptographically verifies `SHA-384(chat.js) == SRI`."
-  [{:keys [relays http-get-fn timeout-ms]
+   SRI hash, fetches raw `/app/chat.js` bytes, and cryptographically verifies `SHA-384(raw-bytes) == SRI`."
+  [{:keys [relays http-get-fn http-get-bytes-fn timeout-ms]
     :or {relays default-relays timeout-ms 10000}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn http-get-string)
+        get-bytes! (or http-get-bytes-fn
+                       (when http-get-fn
+                         (fn [u tm]
+                           (let [r (http-get-fn u tm)]
+                             (cond-> r
+                               (and (:ok? r) (not (:bytes r)) (string? (:body r)))
+                               (assoc :bytes (.getBytes ^String (:body r) StandardCharsets/UTF_8))))))
+                       http-get-bytes)
         checks (mapv (fn [base]
                        (let [html-resp (get! (str base "/app/") timeout-ms)
                              expected-sri (when (:ok? html-resp)
                                             (extract-chat-js-sri (:body html-resp)))
                              js-resp (when expected-sri
-                                       (get! (str base "/app/chat.js") timeout-ms))
+                                       (get-bytes! (str base "/app/chat.js") timeout-ms))
                              actual-sri (when (:ok? js-resp)
-                                          (sha384-sri-digest (:body js-resp)))
+                                          (sha384-sri-digest (or (:bytes js-resp) (:body js-resp))))
                              sri-match? (boolean (and expected-sri actual-sri (= expected-sri actual-sri)))]
                          {:relay base
                           :ok? (boolean (and (:ok? html-resp) (:ok? js-resp) sri-match?))
@@ -366,7 +399,8 @@
             adv-ok? (and (= 1 (:exit adv-bool))
                          (= 1 (:exit adv-lower))
                          (str/includes? (str (:out adv-lower)) "invalid-bool-flag-value")
-                         (= 1 (:exit adv-upper)))
+                         (= 1 (:exit adv-upper))
+                         (str/includes? (str (:out adv-upper)) "invalid-bool-flag-value"))
             steward-checks (mapv (fn [base]
                                    (let [st (get! (str base "/statusz") timeout-ms)]
                                      {:relay base :ok? (boolean (:ok? st)) :status (:status st)}))
@@ -387,10 +421,11 @@
           (io/delete-file f true))))))
 
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1.3 (Track A + Behavioral Track B + Fleet Telemetry + optional
+  "Executes Scenario Suite v1.4 (Track A + Behavioral Track B + Fleet Telemetry + optional
    `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
   [{:keys [mode touched-paths light-node-bin state-dir relays twin-review shrinkage-delta
-           elapsed-min elapsed-epochs exec-fn http-get-fn http-head-fn seed]
+           require-shrinkage? elapsed-min elapsed-epochs exec-fn http-get-fn http-get-bytes-fn
+           http-head-fn seed]
     :or {mode :devnet
          relays default-relays
          seed 20261219
@@ -401,7 +436,7 @@
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-sync (run-probe-storage-sync {:light-node-bin light-node-bin :state-dir state-dir :exec-fn exec-fn})
-        s-e2ee (run-probe-e2ee-browser {:relays relays :http-get-fn http-get-fn})
+        s-e2ee (run-probe-e2ee-browser {:relays relays :http-get-fn http-get-fn :http-get-bytes-fn http-get-bytes-fn})
         s-upd (run-probe-upd-cursor-continuity {:light-node-bin light-node-bin :state-dir state-dir :exec-fn exec-fn})
         fleet (poll-fleet-telemetry {:relays relays :http-get-fn http-get-fn})
         scenario-results {:s-validator-sc4 s-val
@@ -418,9 +453,10 @@
                    :twin-review (or twin-review {:status :pending})
                    :telemetry (:telemetry fleet)
                    :shrinkage-delta shrinkage-delta
+                   :require-shrinkage? require-shrinkage?
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.3"
+    {:suite-version "soak-suite-v1.4"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

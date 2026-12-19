@@ -192,4 +192,34 @@
                                       (empty? (:block-reasons gate))
                                       (some #{:shrinkage-ratchet-failed} (:block-reasons gate))))))
                :seed 20261219)]
-      (is (:pass? res) (pr-str res)))))
+      (is (:pass? res) (pr-str res)))
+    (testing "v1.4 Axiom L1/M1: missing/negative metrics fail closed; :require-shrinkage? true rejects nil delta; :behavioral? false prevents floor shortening"
+      (let [missing-cur (sg/verify-shrinkage-delta {:shell-loc 1000 :shell-atoms 50} {})
+            neg-metric (sg/verify-shrinkage-delta {:shell-loc 1000 :shell-atoms 50} {:shell-loc -1 :shell-atoms 40})
+            req-nil (sg/evaluate-soak-gate
+                     {:mode :devnet
+                      :touched-paths ["src/bitecho/full_node_main.cljs"]
+                      :scenario-results all-passing-results
+                      :twin-review {:status :pass :personas 3}
+                      :telemetry healthy-telemetry
+                      :require-shrinkage? true
+                      :elapsed-min 20
+                      :elapsed-epochs 120})
+            non-beh (sg/evaluate-soak-gate
+                     {:mode :devnet
+                      :touched-paths ["src/bitecho/light_node/args.cljc"]
+                      :scenario-results (assoc all-passing-results
+                                               :s-storage-sync {:status :pass :behavioral? false})
+                      :twin-review {:status :pass :personas 3}
+                      :telemetry healthy-telemetry
+                      :elapsed-min 20
+                      :elapsed-epochs 120})]
+        (is (false? (:ok? missing-cur)))
+        (is (= :invalid-metrics (:reason missing-cur)))
+        (is (false? (:ok? neg-metric)))
+        (is (= :invalid-metrics (:reason neg-metric)))
+        (is (false? (:promote? req-nil)))
+        (is (some #{:shrinkage-delta-missing} (:block-reasons req-nil)))
+        (is (false? (:promote? non-beh)))
+        (is (= 60 (:soak-floor-min non-beh)))
+        (is (some #{:s-storage-sync} (:non-behavioral-scenarios non-beh)))))))
