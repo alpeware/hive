@@ -14,9 +14,12 @@
             [clojure.string :as str])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
+           [java.nio.charset StandardCharsets]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]
-           [java.time Duration]))
+           [java.security MessageDigest]
+           [java.time Duration]
+           [java.util Base64]))
 
 (def default-relays
   "Default devnet relay endpoints polled by Scenario Suite v1."
@@ -143,59 +146,133 @@
         (doseq [f (reverse (file-seq tmp-dir))]
           (io/delete-file f true))))))
 
+(defn- sha384-sri-digest
+  "Computes W3C Subresource Integrity `sha384-<base64>` digest for string `body`."
+  [body]
+  (let [md (MessageDigest/getInstance "SHA-384")
+        digest (.digest md (.getBytes (str (or body "")) StandardCharsets/UTF_8))]
+    (str "sha384-" (.encodeToString (Base64/getEncoder) digest))))
+
+(defn- extract-chat-js-sri
+  "Extracts the `sha384-...` integrity attribute anchored specifically to the `<script ... ./chat.js ...>` tag."
+  [html]
+  (let [s (str (or html ""))
+        m1 (re-find #"<script\b[^>]*\bsrc=\"\./chat\.js\"[^>]*\bintegrity=\"(sha384-[A-Za-z0-9+/=]+)\"" s)
+        m2 (re-find #"<script\b[^>]*\bintegrity=\"(sha384-[A-Za-z0-9+/=]+)\"[^>]*\bsrc=\"\./chat\.js\"" s)]
+    (or (second m1) (second m2))))
+
+(defn default-state-dir
+  "Portable default light-node state directory via `BITECHO_STATE_DIR` or `user.home`."
+  []
+  (or (System/getenv "BITECHO_STATE_DIR")
+      (str (System/getProperty "user.home") "/.bitecho/light-node")))
+
 (defn run-probe-storage-sync
-  "Track B (`S-STORAGE-SYNC`, `lumen-0196` ratchet): verifies `--sync` and `--local-only`
-   are exposed in `--help` and invalid `--local-only=0` fails closed with `invalid-bool-flag-value`."
-  [{:keys [light-node-bin exec-fn]}]
+  "Track B (`S-STORAGE-SYNC`, `lumen-0196` ratchet, v1.3 behavioral `M1`):
+   Verifies `--local-only=0` fails closed with `invalid-bool-flag-value`, and executes
+   a live `ctl get --sync` on `bitecho.org/infra @ config/devnet/active.edn` when
+   `state-dir` is available (asserting `ok=true`, `seq > 0`, and non-empty `cid`)."
+  [{:keys [light-node-bin state-dir exec-fn]}]
   (let [t0 (System/nanoTime)
         run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
-        r-help (run! "--help")
         r-bad (run! "ctl" "get" "--local-only=0")
-        ok? (and (= 0 (:exit r-help))
-                 (str/includes? (str (:out r-help)) "\"--sync\"")
-                 (str/includes? (str (:out r-help)) "\"--local-only\"")
-                 (= 1 (:exit r-bad))
-                 (str/includes? (str (:out r-bad)) "invalid-bool-flag-value"))
-        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
-    {:status (if ok? :pass :fail)
-     :duration-ms dur-ms
-     :probes {:help-rc (:exit r-help)
-              :invalid-local-only-rc (:exit r-bad)}}))
+        eff-sd (or state-dir (when (.exists (io/file (default-state-dir) "control.json"))
+                               (default-state-dir)))
+        tmp-out (when eff-sd
+                  (str (Files/createTempFile "hive-sync-probe-" ".edn" (into-array FileAttribute []))))]
+    (try
+      (let [r-sync (when eff-sd
+                     (run! "ctl" "get"
+                           "--state-dir" eff-sd
+                           "--subnet-id" "bitecho.org/infra"
+                           "--path" "config/devnet/active.edn"
+                           "--sync"
+                           "--out" tmp-out))
+            sync-json (when (and r-sync (= 0 (:exit r-sync)))
+                        (try (json/read-str (str (:out r-sync))) (catch Exception _ nil)))
+            sync-ok? (if eff-sd
+                       (boolean (and (= 0 (:exit r-sync))
+                                     (true? (get sync-json "ok"))
+                                     (pos? (long (or (get sync-json "seq") 0)))
+                                     (not (str/blank? (str (get sync-json "cid"))))))
+                       (let [r-help (run! "--help")]
+                         (and (= 0 (:exit r-help))
+                              (str/includes? (str (:out r-help)) "\"--sync\"")
+                              (str/includes? (str (:out r-help)) "\"--local-only\""))))
+            ok? (and (= 1 (:exit r-bad))
+                     (str/includes? (str (:out r-bad)) "invalid-bool-flag-value")
+                     sync-ok?)
+            dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+        {:status (if ok? :pass :fail)
+         :duration-ms dur-ms
+         :behavioral? (boolean eff-sd)
+         :probes {:invalid-local-only-rc (:exit r-bad)
+                  :sync-rc (when r-sync (:exit r-sync))
+                  :sync-seq (when sync-json (get sync-json "seq"))}})
+      (finally
+        (when tmp-out (io/delete-file tmp-out true))))))
 
 (defn run-probe-e2ee-browser
-  "Track B (`S-E2EE-BROWSER`, `lumen-0194` ratchet): fetches `/app/` from the primary relay
-   and verifies HTTP 200 with a subresource-integrity (`integrity=\"sha384-...\"`) `chat.js` tag."
+  "Track B (`S-E2EE-BROWSER`, `lumen-0194` ratchet, v1.3 behavioral `M1/L2`):
+   Polls ALL configured `relays` for `/app/`, extracts the `<script src=\"./chat.js\" integrity=\"sha384-...\">`
+   SRI hash, fetches `/app/chat.js`, and cryptographically verifies `SHA-384(chat.js) == SRI`."
   [{:keys [relays http-get-fn timeout-ms]
     :or {relays default-relays timeout-ms 10000}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn http-get-string)
-        resp (get! (str (first relays) "/app/") timeout-ms)
-        body (str (:body resp))
-        ok? (boolean (and (:ok? resp)
-                          (str/includes? body "chat.js")
-                          (str/includes? body "integrity=\"sha384-")))
+        checks (mapv (fn [base]
+                       (let [html-resp (get! (str base "/app/") timeout-ms)
+                             expected-sri (when (:ok? html-resp)
+                                            (extract-chat-js-sri (:body html-resp)))
+                             js-resp (when expected-sri
+                                       (get! (str base "/app/chat.js") timeout-ms))
+                             actual-sri (when (:ok? js-resp)
+                                          (sha384-sri-digest (:body js-resp)))
+                             sri-match? (boolean (and expected-sri actual-sri (= expected-sri actual-sri)))]
+                         {:relay base
+                          :ok? (boolean (and (:ok? html-resp) (:ok? js-resp) sri-match?))
+                          :html-status (:status html-resp)
+                          :js-status (when js-resp (:status js-resp))
+                          :sri-match? sri-match?}))
+                     relays)
+        ok? (boolean (and (seq checks) (every? :ok? checks)))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
      :duration-ms dur-ms
-     :http-status (:status resp)}))
+     :relay-checks checks}))
 
 (defn run-probe-upd-cursor-continuity
-  "Track B (`S-UPD-CURSOR-CONTINUITY`, `BIP-048-W2.5` ratchet): verifies `--cursor` is in
-   `--help` and legacy `--after-cursor` fails closed with `unknown-cli-flag`."
-  [{:keys [light-node-bin exec-fn]}]
+  "Track B (`S-UPD-CURSOR-CONTINUITY`, `BIP-048-W2.5` ratchet, v1.3 behavioral `M1`):
+   Verifies legacy `--after-cursor` fails closed with `unknown-cli-flag` AND executes a
+   real `ctl wait-event --cursor 0 --timeout-ms 100` against `state-dir` when available
+   (asserting `ok=true` and numeric `cursor`)."
+  [{:keys [light-node-bin state-dir exec-fn]}]
   (let [t0 (System/nanoTime)
         run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
-        r-help (run! "--help")
         r-legacy (run! "ctl" "wait-event" "--after-cursor" "0")
-        ok? (and (= 0 (:exit r-help))
-                 (str/includes? (str (:out r-help)) "\"--cursor\"")
-                 (= 1 (:exit r-legacy))
-                 (str/includes? (str (:out r-legacy)) "unknown-cli-flag"))
+        eff-sd (or state-dir (when (.exists (io/file (default-state-dir) "control.json"))
+                               (default-state-dir)))
+        r-cur (when eff-sd
+                (run! "ctl" "wait-event" "--state-dir" eff-sd "--cursor" "0" "--timeout-ms" "100"))
+        cur-json (when (and r-cur (= 0 (:exit r-cur)))
+                   (try (json/read-str (str (:out r-cur))) (catch Exception _ nil)))
+        cur-ok? (if eff-sd
+                  (boolean (and (= 0 (:exit r-cur))
+                                (true? (get cur-json "ok"))
+                                (number? (get cur-json "cursor"))))
+                  (let [r-help (run! "--help")]
+                    (and (= 0 (:exit r-help))
+                         (str/includes? (str (:out r-help)) "\"--cursor\""))))
+        ok? (and (= 1 (:exit r-legacy))
+                 (str/includes? (str (:out r-legacy)) "unknown-cli-flag")
+                 cur-ok?)
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
      :duration-ms dur-ms
-     :probes {:help-rc (:exit r-help)
-              :legacy-after-cursor-rc (:exit r-legacy)}}))
+     :behavioral? (boolean eff-sd)
+     :probes {:legacy-after-cursor-rc (:exit r-legacy)
+              :wait-cursor-rc (when r-cur (:exit r-cur))
+              :cursor (when cur-json (get cur-json "cursor"))}}))
 
 (defn- extract-sc4-and-halt-counts
   "Pure helper (`L1`) extracting real `sc4-*`, `fsync`, and `halt` diagnostic counts
@@ -284,10 +361,12 @@
                               (= 0 (:exit newcomer-help))
                               (str/includes? (str (:out newcomer-help)) "bitecho.org/welcome-01"))
             adv-bool (run! "serve" "--require-pqc=garbage")
-            adv-case (run! "ctl" "status" "--autonomous=0")
+            adv-lower (run! "ctl" "status" "--autonomous=0")
+            adv-upper (run! "ctl" "status" "--Autonomous=0")
             adv-ok? (and (= 1 (:exit adv-bool))
-                         (= 1 (:exit adv-case))
-                         (str/includes? (str (:out adv-case)) "invalid-bool-flag-value"))
+                         (= 1 (:exit adv-lower))
+                         (str/includes? (str (:out adv-lower)) "invalid-bool-flag-value")
+                         (= 1 (:exit adv-upper)))
             steward-checks (mapv (fn [base]
                                    (let [st (get! (str base "/statusz") timeout-ms)]
                                      {:relay base :ok? (boolean (:ok? st)) :status (:status st)}))
@@ -308,10 +387,10 @@
           (io/delete-file f true))))))
 
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1.2 (Track A + Track B + Fleet Telemetry) and evaluates
-   the pure `bitecho.hive.soak-gate/evaluate-soak-gate` decision."
-  [{:keys [mode touched-paths light-node-bin relays twin-review elapsed-min elapsed-epochs
-           exec-fn http-get-fn http-head-fn seed]
+  "Executes Scenario Suite v1.3 (Track A + Behavioral Track B + Fleet Telemetry + optional
+   `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
+  [{:keys [mode touched-paths light-node-bin state-dir relays twin-review shrinkage-delta
+           elapsed-min elapsed-epochs exec-fn http-get-fn http-head-fn seed]
     :or {mode :devnet
          relays default-relays
          seed 20261219
@@ -321,9 +400,9 @@
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
-        s-sync (run-probe-storage-sync {:light-node-bin light-node-bin :exec-fn exec-fn})
+        s-sync (run-probe-storage-sync {:light-node-bin light-node-bin :state-dir state-dir :exec-fn exec-fn})
         s-e2ee (run-probe-e2ee-browser {:relays relays :http-get-fn http-get-fn})
-        s-upd (run-probe-upd-cursor-continuity {:light-node-bin light-node-bin :exec-fn exec-fn})
+        s-upd (run-probe-upd-cursor-continuity {:light-node-bin light-node-bin :state-dir state-dir :exec-fn exec-fn})
         fleet (poll-fleet-telemetry {:relays relays :http-get-fn http-get-fn})
         scenario-results {:s-validator-sc4 s-val
                           :s-cli-strict s-cli
@@ -338,9 +417,10 @@
                    :scenario-results scenario-results
                    :twin-review (or twin-review {:status :pending})
                    :telemetry (:telemetry fleet)
+                   :shrinkage-delta shrinkage-delta
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.2"
+    {:suite-version "soak-suite-v1.3"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

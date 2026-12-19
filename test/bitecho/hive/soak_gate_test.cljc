@@ -160,3 +160,36 @@
                                     (= (zero? failed-probes) (:meets-six-nines? sc)))))
                :seed 20261219)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-shrinkage-ratchet-enforces-strict-subtraction-test
+  (testing "BIP-048 §5.2 shrinkage ratchet accepts strict LOC/atom reduction and blocks neutral or regressive deltas"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [base-loc (gen/choose 5000 50000)
+                              base-atoms (gen/choose 10 400)
+                              d-loc (gen/choose -500 500)
+                              d-atoms (gen/choose -10 10)]
+                             (let [baseline {:shell-loc base-loc :shell-atoms base-atoms}
+                                   current {:shell-loc (+ base-loc d-loc) :shell-atoms (+ base-atoms d-atoms)}
+                                   chk (sg/verify-shrinkage-delta baseline current)
+                                   expected-ok? (and (<= d-loc 0)
+                                                     (<= d-atoms 0)
+                                                     (or (neg? d-loc) (neg? d-atoms)))
+                                   gate (sg/evaluate-soak-gate
+                                         {:mode :devnet
+                                          :touched-paths ["src/bitecho/light_node/args.cljc"]
+                                          :scenario-results all-passing-results
+                                          :twin-review {:status :pass :personas 3}
+                                          :telemetry healthy-telemetry
+                                          :shrinkage-delta chk
+                                          :elapsed-min 20
+                                          :elapsed-epochs 120})]
+                               (and (= d-loc (:shell-loc-delta chk))
+                                    (= d-atoms (:shell-atoms-delta chk))
+                                    (= expected-ok? (:ok? chk))
+                                    (= expected-ok? (:promote? gate))
+                                    (if expected-ok?
+                                      (empty? (:block-reasons gate))
+                                      (some #{:shrinkage-ratchet-failed} (:block-reasons gate))))))
+               :seed 20261219)]
+      (is (:pass? res) (pr-str res)))))

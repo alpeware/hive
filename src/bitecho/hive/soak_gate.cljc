@@ -157,6 +157,29 @@
       (pos? restarts) (conj :unhandled-restarts-nonzero)
       stalled? (conj :finalized-epoch-stalled))))
 
+(defn verify-shrinkage-delta
+  "Pure `BIP-048 §5.2` mechanical shrinkage ratchet (`AGENTS.md` Rule 2).
+   Accepts `baseline` and `current` maps `{:shell-loc <int> :shell-atoms <int>}`
+   and returns `{:ok? bool :shrank? bool :shell-loc-delta int :shell-atoms-delta int :reason kw}`.
+   Passes iff neither metric regressed (`<= 0`) and at least one strictly decreased (`< 0`)."
+  [baseline current]
+  (let [b-loc (long (or (:shell-loc baseline) 0))
+        c-loc (long (or (:shell-loc current) 0))
+        b-atoms (long (or (:shell-atoms baseline) 0))
+        c-atoms (long (or (:shell-atoms current) 0))
+        d-loc (- c-loc b-loc)
+        d-atoms (- c-atoms b-atoms)
+        no-regression? (and (<= d-loc 0) (<= d-atoms 0))
+        shrank? (and no-regression? (or (neg? d-loc) (neg? d-atoms)))]
+    {:ok? shrank?
+     :shrank? shrank?
+     :shell-loc-delta d-loc
+     :shell-atoms-delta d-atoms
+     :reason (cond
+               shrank? :ok
+               (not no-regression?) :regression-detected
+               :else :zero-net-shrinkage)}))
+
 (defn evaluate-soak-gate
   "Pure mechanical soak-gate evaluator.
    Input map:
@@ -165,10 +188,11 @@
       :scenario-results {:s-cli-strict {:status :pass :duration-ms 120} ...}
       :twin-review {:status :pass :personas 3}
       :telemetry {:state-save-p95-ms ... :event-loop-lag-p95-ms ... :heap-used-mib ...}
+      :shrinkage-delta <optional result of verify-shrinkage-delta>
       :elapsed-min <number>
       :elapsed-epochs <int>}
    Returns deterministic promotion decision map."
-  [{:keys [mode touched-paths scenario-results twin-review telemetry elapsed-min elapsed-epochs]}]
+  [{:keys [mode touched-paths scenario-results twin-review telemetry shrinkage-delta elapsed-min elapsed-epochs]}]
   (let [eff-mode (if (contains? mode-floors mode) mode :devnet)
         {:keys [t-base t-min-real epochs-per-min]} (get mode-floors eff-mode)
         paths (vec (distinct (remove str/blank? (map str (or touched-paths [])))))
@@ -194,11 +218,13 @@
         elapsed-e (long (or elapsed-epochs 0))
         time-ok? (and (>= elapsed-m (double soak-floor-min))
                       (>= elapsed-e required-epochs))
+        shrinkage-ok? (if (some? shrinkage-delta) (true? (:ok? shrinkage-delta)) true)
         block-reasons (cond-> []
                         (seq missing) (conj :missing-required-scenarios)
                         (seq failed) (conj :failed-required-scenarios)
                         (not twin-ok?) (conj :twin-review-not-passed)
                         (seq breaches) (conj :telemetry-ceiling-breach)
+                        (not shrinkage-ok?) (conj :shrinkage-ratchet-failed)
                         (not time-ok?) (conj :soak-floor-not-met))
         promote? (empty? block-reasons)]
     {:mode eff-mode
@@ -211,6 +237,7 @@
      :missing-scenarios missing
      :failed-scenarios failed
      :twin-review-ok? twin-ok?
+     :shrinkage-ok? shrinkage-ok?
      :ceiling-breaches breaches
      :soak-floor-min soak-floor-min
      :required-epochs required-epochs

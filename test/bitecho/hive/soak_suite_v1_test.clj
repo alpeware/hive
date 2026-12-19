@@ -2,16 +2,35 @@
   "Unit + mock-boundary tests for `bitecho.hive.scenarios.soak-suite-v1`."
   (:require [bitecho.hive.scenarios.soak-suite-v1 :as suite]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]])
+  (:import [java.nio.charset StandardCharsets]
+           [java.security MessageDigest]
+           [java.util Base64]))
+
+(defn- sha384-sri
+  [s]
+  (let [md (MessageDigest/getInstance "SHA-384")
+        digest (.digest md (.getBytes (str s) StandardCharsets/UTF_8))]
+    (str "sha384-" (.encodeToString (Base64/getEncoder) digest))))
+
+(def ^:private sample-chat-js
+  "console.log('bitecho.org/welcome-01');")
+
+(def ^:private sample-app-html
+  (str "<script type=\"module\" src=\"./chat.js\" integrity=\"" (sha384-sri sample-chat-js) "\" crossorigin=\"anonymous\"></script>"))
 
 (deftest soak-suite-v1-green-and-injected-403-ratchet-test
-  (testing "Track A + Track B pass under healthy mocks, and injected HTTP 403 (lumen-0198) blocks promotion"
+  (testing "Track A + Track B pass under healthy behavioral mocks, and injected HTTP 403 (lumen-0198) blocks promotion"
     (let [mock-exec (fn [& args]
                       (cond
                         (some #{"--require-pqc=0" "--local-only=0" "--autonomous=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"invalid-bool-flag-value\"}"}
-                        (some #{"--require-pqcc" "--after-cursor"} args)
+                        (some #{"--require-pqcc" "--after-cursor" "--Autonomous=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
+                        (and (= "ctl" (first args)) (= "get" (second args)) (some #{"--sync"} args))
+                        {:exit 0 :out "{\"ok\":true,\"seq\":82,\"cid\":\"1729cc9a\"}"}
+                        (and (= "ctl" (first args)) (= "wait-event" (second args)) (some #{"--cursor"} args))
+                        {:exit 0 :out "{\"ok\":true,\"events\":[],\"cursor\":42}"}
                         (some #{"--help"} args)
                         {:exit 0 :out "{\"ok\":true,\"help\":true,\"flags\":[\"--sync\",\"--local-only\",\"--cursor\"]}"}
                         (= "identity" (first args)) {:exit 0 :out "{\"ok\":true,\"pubkey\":\"abcd\"}"}
@@ -21,7 +40,9 @@
                        (str/ends-with? url "/config/devnet/canary.edn")
                        {:ok? true :status 200 :body "{:light-node-cid \"3a0409a1\"}"}
                        (str/ends-with? url "/app/")
-                       {:ok? true :status 200 :body "<script type=\"module\" src=\"./chat.js\" integrity=\"sha384-abc\"></script>"}
+                       {:ok? true :status 200 :body sample-app-html}
+                       (str/ends-with? url "/app/chat.js")
+                       {:ok? true :status 200 :body sample-chat-js}
                        :else
                        {:ok? true :status 200 :body "{\"finalized_epoch\":306700,\"stalled\":false,\"latency\":{\"state_save_latency_ms\":{\"p95\":0},\"event_loop_lag_ms\":{\"p95\":5}},\"memory\":{\"heap_used_bytes\":44000000}}"}))
           ok-head (fn [_ _] {:ok? true :status 200})
@@ -31,6 +52,7 @@
                   :touched-paths ["src/bitecho/light_node/args.cljc"
                                   "src/bitecho/full_node_main.cljs"
                                   "resources/public/chat.js"]
+                  :state-dir "/tmp/mock-state"
                   :exec-fn mock-exec
                   :http-get-fn mock-get
                   :http-head-fn ok-head
@@ -40,6 +62,7 @@
           red-403 (suite/run-soak-suite-v1!
                    {:mode :devnet
                     :touched-paths ["src/bitecho/core/infra.cljc"]
+                    :state-dir "/tmp/mock-state"
                     :exec-fn mock-exec
                     :http-get-fn mock-get
                     :http-head-fn bad-head
@@ -60,6 +83,38 @@
       (is (false? (get-in red-403 [:decision :promote?])))
       (is (some #{:s-canary-acl} (get-in red-403 [:decision :failed-scenarios]))))))
 
+(deftest soak-suite-v1-3-sri-tamper-and-case-parity-ratchet-test
+  (testing "v1.3 M1/L1/L2: tampered chat.js fails cryptographic SHA-384 SRI check across all relays; :adversarial-prober enforces both --autonomous=0 and --Autonomous=0"
+    (let [tampered-get (fn [url _]
+                         (cond
+                           (str/ends-with? url "/app/")
+                           {:ok? true :status 200 :body sample-app-html}
+                           (str/ends-with? url "/app/chat.js")
+                           (if (str/includes? url "ns3.bitecho.org")
+                             {:ok? true :status 200 :body "TAMPERED_JS"}
+                             {:ok? true :status 200 :body sample-chat-js})
+                           :else {:ok? true :status 200 :body "{}"}))
+          e2ee-res (suite/run-probe-e2ee-browser {:http-get-fn tampered-get})
+          missing-case-exec (fn [& args]
+                              (cond
+                                (some #{"--require-pqc=garbage" "--autonomous=0"} args)
+                                {:exit 1 :out "{\"ok\":false,\"error\":\"invalid-bool-flag-value\"}"}
+                                (some #{"--Autonomous=0"} args)
+                                {:exit 0 :out "{\"ok\":true}"}
+                                (or (some #{"--help"} args) (= "help" (first args)))
+                                {:exit 0 :out "{\"ok\":true,\"help\":true,\"example\":\"bitecho.org/welcome-01\"}"}
+                                (= "identity" (first args))
+                                {:exit 0 :out "{\"ok\":true,\"pubkey\":\"abcd\"}"}
+                                :else {:exit 0 :out "{}"}))
+          twins-bad-case (suite/run-track-c-twin-personas
+                          {:exec-fn missing-case-exec
+                           :http-get-fn (fn [_ _] {:ok? true :status 200 :body "{}"})})]
+      (is (= :fail (:status e2ee-res)))
+      (is (= 3 (count (:relay-checks e2ee-res))))
+      (is (false? (get-in e2ee-res [:relay-checks 2 :sri-match?])))
+      (is (= :fail (:status twins-bad-case)))
+      (is (false? (get-in twins-bad-case [:persona-results :adversarial-prober :ok?]))))))
+
 (deftest soak-suite-v1-2-snake-case-sc4-and-multi-relay-steward-test
   (testing "v1.2 L1/L2: snake_case fsync_failed/double_vote trigger rollback; :ops-steward fails when any follower relay is degraded"
     (let [snake-get (fn [url _]
@@ -78,7 +133,7 @@
                       (cond
                         (some #{"--require-pqc=0" "--require-pqc=garbage" "--autonomous=0" "--local-only=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"invalid-bool-flag-value\"}"}
-                        (some #{"--require-pqcc" "--after-cursor"} args)
+                        (some #{"--require-pqcc" "--after-cursor" "--Autonomous=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
                         (or (some #{"--help"} args) (= "help" (first args)))
                         {:exit 0 :out "{\"ok\":true,\"help\":true,\"flags\":[\"--sync\",\"--local-only\",\"--cursor\"],\"example\":\"bitecho.org/welcome-01\"}"}
@@ -114,7 +169,7 @@
                       (cond
                         (some #{"--require-pqc=0" "--require-pqc=garbage" "--autonomous=0" "--local-only=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"invalid-bool-flag-value\"}"}
-                        (some #{"--require-pqcc" "--after-cursor"} args)
+                        (some #{"--require-pqcc" "--after-cursor" "--Autonomous=0"} args)
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
                         (or (some #{"--help"} args) (= "help" (first args)))
                         {:exit 0 :out "{\"ok\":true,\"help\":true,\"flags\":[\"--sync\",\"--local-only\",\"--cursor\"],\"example\":\"bitecho.org/welcome-01\"}"}
