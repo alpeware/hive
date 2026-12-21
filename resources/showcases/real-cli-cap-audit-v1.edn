@@ -39,7 +39,7 @@
   "config/sample.edn" "{:service \"hive-audit-sample\"\n :version 1\n :timeout-ms 5000\n :require-consent true}\n"
   "src/math.clj" "(ns sample.math)\n\n(defn safe-div\n  \"Divides n by d; returns nil when d is zero.\"\n  [n d]\n  (when-not (zero? d)\n    (/ n d)))\n"}
  :bounty/template
- {:cap-kind :capability/real-cli-audit
+ {:cap-kind :capability/code-review
   :max-price-ech 1000
   :escrow {:amount-ech 1000
            :take-bps 500

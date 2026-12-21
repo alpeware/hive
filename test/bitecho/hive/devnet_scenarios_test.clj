@@ -59,3 +59,13 @@
   (testing "S10: Broadcast delivery to all subscribers (BIP-027 no-silent-drop) + isolation"
     (let [r (ds/run-s10-broadcast-delivery)]
       (is (:ok? r) (pr-str r)))))
+
+(deftest s15-bip057-paid-rpc-gateway-test
+  (testing "S15 (BIP-057): Paid RPC service gateway — private quote gate, Mode B :datalog-query 100 ECH admission/settlement/idempotent replay, unpaid fail-closed, and browser :paid-mutation scope isolation"
+    (let [r (ds/run-s15-bip057-paid-rpc-gateway)]
+      (is (true? (:ok? r)) (pr-str r))
+      (is (true? (get-in r [:checks :s15/private-quote-gate])) (pr-str r))
+      (is (true? (get-in r [:checks :s15/unpaid-fail-closed])) (pr-str r))
+      (is (true? (get-in r [:checks :s15/paid-datalog-settlement])) (pr-str r))
+      (is (true? (get-in r [:checks :s15/idempotent-replay])) (pr-str r))
+      (is (true? (get-in r [:checks :s15/browser-paid-mutation-isolation])) (pr-str r)))))

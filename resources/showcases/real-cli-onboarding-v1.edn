@@ -55,7 +55,7 @@
    :order 6
    :description "Claimed fresh 0400 INVITE.json via `faucet-claim` (exact Fressian SHA-256 hash, zero live faucet reload needed during S3) with zero plaintext invite_code or passphrase leaked."}]
  :bounty/template
- {:cap-kind :capability/real-cli-onboarding
+ {:cap-kind :capability/research
   :max-price-ech 1000
   :escrow {:amount-ech 1000
            :take-bps 500

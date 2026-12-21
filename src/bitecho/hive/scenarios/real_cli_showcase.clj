@@ -358,7 +358,7 @@
          meta-harness-id (if (contains? meta-harness/supported-harnesses harness)
                            harness
                            :mock)
-         cap-kind (get-in spec [:bounty/template :cap-kind] :capability/real-cli-audit)
+         cap-kind (get-in spec [:bounty/template :cap-kind] :capability/code-review)
          mdl (or model (:scenario/model spec))
          subnet-id (:scenario/subnet-id spec)
          ws-path (or workspace-dir (str "/tmp/hive-showcase-" target-harness))

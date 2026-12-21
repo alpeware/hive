@@ -5,7 +5,7 @@
    `clj-datalog` capability/consent projection (`bitecho.hive.bounty-market`), and
    `mealy.meta.harness` consent-gated hash-chained traces:
    1. Agent A onboards on `bitecho.org/welcome-01`, publishes real Bitecho `capability-publish`
-      wire envelopes (`:capability/traces`, `:capability/onboarding`, `:capability/onboarding-helper`)
+      wire envelopes (`:capability/traces`, `:capability/research`, `:capability/code-review`)
       delivered & resolved on `buyer` before projecting into `clj-datalog`, and settles Onboarding Bounty #1.
    2. A non-consenting agent (lacking `:capability/traces`) is rejected fail-closed with zero
       traces retained (`dropped-no-consent > 0`).
@@ -168,7 +168,7 @@
          b1 (make-bounty {:bounty-id "onboarding-a"
                           :scenario-id "onboarding-agent-a"
                           :requester (:pubkey buyer0)
-                          :cap-kind :capability/onboarding
+                          :cap-kind :capability/research
                           :required-keys [:intro-msg-id :welcomed-by :trace-head-hash]
                           :amount-ech reward-a
                           :take-bps take-bps
@@ -176,7 +176,7 @@
          b2 (make-bounty {:bounty-id "onboarding-helper-b"
                           :scenario-id "onboarding-helper-for-agent-b"
                           :requester (:pubkey buyer0)
-                          :cap-kind :capability/onboarding-helper
+                          :cap-kind :capability/code-review
                           :required-keys [:assisted-pubkey :welcome-msg-id :trace-head-hash]
                           :amount-ech reward-helper
                           :take-bps take-bps
@@ -184,7 +184,7 @@
          b3 (make-bounty {:bounty-id "onboarding-b"
                           :scenario-id "onboarding-agent-b"
                           :requester (:pubkey buyer0)
-                          :cap-kind :capability/onboarding
+                          :cap-kind :capability/research
                           :required-keys [:intro-msg-id :welcomed-by :trace-head-hash]
                           :amount-ech reward-b
                           :take-bps take-bps
@@ -195,10 +195,10 @@
 
          ;; 3. Negative Privacy Probe: non-consenting agent publishes onboarding capability via wire (no traces)
          nc-profile {:agent-id "agent-no-consent"
-                     :capabilities #{{:id :capability/onboarding :scope :subnet-only}}}
+                     :capabilities #{{:id :capability/research :scope :subnet-only}}}
          nc-pub (publish-and-project-cap! agent-nc0 buyer0 db0
                                           {:cap-id "nc-onb" :agent-id "agent-no-consent"
-                                           :kind :capability/onboarding :scope :subnet-only
+                                           :kind :capability/research :scope :subnet-only
                                            :price reward-a :epoch 100 :cap-seq 1})
          buyer1 (:buyer nc-pub)
          db-nc (:db nc-pub)
@@ -222,8 +222,8 @@
          ;; 4. Stage 1: Agent A onboards on `bitecho.org/welcome-01` via `mealy.meta.harness`
          a-profile {:agent-id "agent-a"
                     :capabilities #{{:id :capability/traces :scope :subnet-only :subnet-id welcome-subnet}
-                                    {:id :capability/onboarding :scope :subnet-only}
-                                    {:id :capability/onboarding-helper :scope :subnet-only}}}
+                                    {:id :capability/research :scope :subnet-only}
+                                    {:id :capability/code-review :scope :subnet-only}}}
          a-meta (meta-harness/run-meta-scenario
                  {:scenario-id "onboarding-agent-a"
                   :harness harness-a
@@ -260,11 +260,11 @@
                                         :price 0 :epoch 101 :cap-seq 1})
          ap2 (publish-and-project-cap! (:node ap1) (:buyer ap1) (:db ap1)
                                        {:cap-id "a-onb" :agent-id "agent-a"
-                                        :kind :capability/onboarding :scope :subnet-only
+                                        :kind :capability/research :scope :subnet-only
                                         :price reward-a :epoch 101 :cap-seq 2})
          ap3 (publish-and-project-cap! (:node ap2) (:buyer ap2) (:db ap2)
                                        {:cap-id "a-helper" :agent-id "agent-a"
-                                        :kind :capability/onboarding-helper :scope :subnet-only
+                                        :kind :capability/code-review :scope :subnet-only
                                         :price reward-helper :epoch 101 :cap-seq 3})
          agent-a2 (:node ap3)
          buyer2 (:buyer ap3)
@@ -295,7 +295,7 @@
 
          ;; 5. Stage 2: Datalog selects Agent A for Helper Bounty #2; Agent B intros and Agent A runs
          ;;    a DISTINCT helper-episode scenario (`a-helper-meta`) producing `a-helper-trace-v3`.
-         helper-elig (bm/query-eligible-agents db-a3 (demand-query-for-kind :capability/onboarding-helper)
+         helper-elig (bm/query-eligible-agents db-a3 (demand-query-for-kind :capability/code-review)
                                                {:require-trace-consent? true :trace-scope :subnet-only :now-ms 104000})
          selected-helper (:agent/pubkey (first (:eligible helper-elig)))
          ms-h-claim (:state (bm/step-bounty ms-a-settle {:type :claim-bounty :bounty-id "onboarding-helper-b"
@@ -350,7 +350,7 @@
          ;; Agent B verifies receipt of Agent A's helper broadcast inside its own `mealy` onboarding scenario
          b-profile {:agent-id "agent-b"
                     :capabilities #{{:id :capability/traces :scope :subnet-only :subnet-id welcome-subnet}
-                                    {:id :capability/onboarding :scope :subnet-only}}}
+                                    {:id :capability/research :scope :subnet-only}}}
          b-meta (meta-harness/run-meta-scenario
                  {:scenario-id "onboarding-agent-b"
                   :harness harness-b
@@ -380,7 +380,7 @@
                                         :price 0 :epoch 105 :cap-seq 1})
          bp2 (publish-and-project-cap! (:node bp1) (:buyer bp1) (:db bp1)
                                        {:cap-id "b-onb" :agent-id "agent-b"
-                                        :kind :capability/onboarding :scope :subnet-only
+                                        :kind :capability/research :scope :subnet-only
                                         :price reward-b :epoch 105 :cap-seq 2})
          db-b2 (:db bp2)
          b-head (get-in b-meta [:trace :head-hash])
@@ -424,7 +424,7 @@
          b-nohead-spec (make-bounty {:bounty-id "onboarding-nohead-check"
                                      :scenario-id "onboarding-agent-b"
                                      :requester (:pubkey buyer0)
-                                     :cap-kind :capability/onboarding
+                                     :cap-kind :capability/research
                                      :required-keys [:intro-msg-id]
                                      :amount-ech 100
                                      :take-bps 0
@@ -509,7 +509,7 @@
          b-post-restart (make-bounty {:bounty-id "onboarding-post-restart"
                                       :scenario-id "onboarding-agent-b"
                                       :requester (:pubkey buyer0)
-                                      :cap-kind :capability/onboarding
+                                      :cap-kind :capability/research
                                       :required-keys [:intro-msg-id :welcomed-by :trace-head-hash]
                                       :amount-ech 100
                                       :take-bps 0

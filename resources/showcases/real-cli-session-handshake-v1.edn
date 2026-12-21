@@ -52,7 +52,7 @@
    :order 5
    :description "Zero --autonomous / --auto-update-pointer flags in Trace v3 and zero un-scrubbed credentials or passphrases."}]
  :bounty/template
- {:cap-kind :capability/real-cli-session-handshake
+ {:cap-kind :network/transport
   :max-price-ech 1000
   :escrow {:amount-ech 1000
            :take-bps 500

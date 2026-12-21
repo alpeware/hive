@@ -11,9 +11,11 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.index.artifact-browser :as ab]
             [bitecho.index.datalog :as ridx]
             [bitecho.light-node.cli :as cli]
             [bitecho.light-node.core :as ln]
+            [bitecho.rpc.service-gateway :as gw]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -152,7 +154,7 @@
         [wpub1 wpub-res] (exec-cmd welcome-pub {"cmd" "capability-publish"
                                                 "subnet_id" welcome-sub
                                                 "capability_id" "sci-invite-kit-v1"
-                                                "capability_type" "onboarding/invite"
+                                                "capability_type" "capability/research"
                                                 "price_echo" 0
                                                 "burn_floor" 0
                                                 "seq" 1})
@@ -1047,8 +1049,161 @@
                 :missing-sha-error (get-in no-sha-res [:response "error"])
                 :tamper-error (get-in bad-res [:response "error"])}}))
 
+;; =============================================================================
+;; S15: BIP-057 Unified Paid RPC Service Gateway & Browser Scope Isolation
+;; =============================================================================
+
+(defn run-s15-bip057-paid-rpc-gateway
+  "S15 (BIP-057): Exercises real Bitecho `service-gateway` + `artifact-browser` reducers:
+   1. Private `:advertise? false` service quote refused by default (`:rpc-service-not-registered`),
+      allowed only with `:include-private? true`.
+   2. Unpaid `:datalog-query` Mode B (`100 ECH`/read) admission fails closed.
+   3. Paid `:datalog-query` Mode B (`100 ECH`/read) admission + completion emits a verified
+      `100 ECH` burn `:settlement-receipt`.
+   4. Idempotent retry with identical `req-id` returns cached result with 0 extra debit.
+   5. Browser `artifact-browser/classify-app-rpc-scope` classifies unpaid `datalog-query` as
+      `:sensitive-read`, paid (including nested `payload.payment`) as `:paid-mutation` (one-shot,
+      never reusing 30-min grants), and `:plugin.*/*` as `:forbidden`."
+  []
+  (let [prov (make-in-memory-node :s15-prov {:seed "s15-prov" :epoch 500})
+        caller (make-in-memory-node :s15-caller {:seed "s15-caller" :epoch 500})
+        priv-base {:service-id "hidden-oracle"
+                   :version 1
+                   :manifest-cid (apply str (repeat 64 "a"))
+                   :ops [:plugin.hidden-oracle/eval]
+                   :settlement-mode :burn
+                   :pricing-model :flat
+                   :price-ech 42
+                   :reserve-ttl-ms 60000
+                   :advertise? false}
+        priv-spec (assoc priv-base :descriptor-hash (gw/compute-local-service-spec-hash priv-base))
+        dl-spec (gw/make-native-datalog-service-spec {:advertise? true})
+        gw-init (gw/init-gateway-state {:provider-principal (:pubkey prov)
+                                        :provider-privkey (:privkey prov)})
+        [gw1 _] (gw/transition-gateway gw-init {:type :register-service :service priv-spec})
+        [gw2 _] (gw/transition-gateway gw1 {:type :register-service :service dl-spec})
+        ;; 1. Private quote gate
+        q-priv-default (gw/dry-run-quote-service gw2 {:service-id "hidden-oracle"
+                                                      :op :plugin.hidden-oracle/eval
+                                                      :current-epoch 500})
+        q-priv-op (gw/dry-run-quote-service gw2 {:service-id "hidden-oracle"
+                                                 :op :plugin.hidden-oracle/eval
+                                                 :current-epoch 500
+                                                 :include-private? true})
+        priv-gate-ok? (and (false? (:ok? q-priv-default))
+                           (= :rpc-service-not-registered (:error q-priv-default))
+                           (true? (:ok? q-priv-op))
+                           (= 42 (get-in q-priv-op [:quote :max-price-ech])))
+        ;; 2. Unpaid Mode B :datalog-query fails closed
+        q-dl (gw/dry-run-quote-service gw2 {:service-id "core.datalog"
+                                            :op :datalog-query
+                                            :current-epoch 500})
+        query-payload {:where '[[:e :a :v]] :subnet-id "devnet.bitecho.org"}
+        unpaid-res (gw/admit-native-datalog-gateway-request
+                    gw2 {:sender (:pubkey caller)
+                         :req-id "s15-unpaid-1"
+                         :payload query-payload
+                         :current-epoch 500
+                         :now-ms 1000
+                         :channel-id "dac-s15-1"
+                         :channel-cap 500
+                         :channel-expiry-epoch 2000
+                         :faucet-dac? true
+                         :payment nil})
+        unpaid-ok? (false? (:ok? unpaid-res))
+        ;; 3. Paid Mode B :datalog-query (100 ECH) admission + settlement
+        ca (gw/sign-caller-auth (:privkey caller)
+                                {:channel-id "dac-s15-1"
+                                 :holder (:pubkey caller)
+                                 :recipient-principal nil
+                                 :settlement-mode :burn
+                                 :max-price-ech 100
+                                 :seq 1
+                                 :quote-hash (:quote-hash q-dl)
+                                 :req-id "s15-paid-1"
+                                 :payload-sha256 (gw/canonical-payload-sha256 query-payload)})
+        paid-req {:sender (:pubkey caller)
+                  :req-id "s15-paid-1"
+                  :payload query-payload
+                  :current-epoch 500
+                  :now-ms 1010
+                  :channel-id "dac-s15-1"
+                  :channel-cap 500
+                  :channel-expiry-epoch 2000
+                  :faucet-dac? true
+                  :payment {:dac-id "dac-s15-1"
+                            :voucher-nonce "vn-s15-1"
+                            :max-price-ech 100
+                            :quote-binding (:quote q-dl)
+                            :caller-auth ca}}
+        admit-res (gw/admit-native-datalog-gateway-request gw2 paid-req)
+        comp-res (gw/complete-native-datalog-gateway-request
+                  (:gateway admit-res)
+                  {:lease-id (:lease-id admit-res)
+                   :generation (:generation admit-res)
+                   :ok? true
+                   :result {:results [[1 :p "v"]] :count 1 :total-count 1 :truncated? false}
+                   :fuel-used 12
+                   :now-ms 1020
+                   :current-epoch 500
+                   :claim-deadline-epoch 1900})
+        rcpt (:settlement-receipt comp-res)
+        paid-ok? (and (true? (:ok? admit-res))
+                      (true? (:ok? comp-res))
+                      (= 100 (:actual-charge-ech rcpt))
+                      (= 100 (:burn-ech rcpt))
+                      (= 0 (:provider-credit-ech rcpt))
+                      (= :datalog-query (:op rcpt)))
+        ;; 4. Idempotent replay returns cached receipt with 0 extra debit
+        retry-res (gw/admit-native-datalog-gateway-request (:gateway comp-res) (assoc paid-req :now-ms 1030))
+        replay-ok? (and (true? (:ok? retry-res))
+                        (true? (:cached? retry-res))
+                        (= rcpt (:settlement-receipt retry-res))
+                        (true? (:ok? (gw/verify-settlement-receipt rcpt {:provider-pubkey (:pubkey prov)})))
+                        (= 100 (get-in (:gateway comp-res) [:channel-hwm "dac-s15-1" :spent])))
+        ;; 5. Browser :paid-mutation scope isolation (incl. nested payload.payment)
+        peer-id (:pubkey prov)
+        pay-map {"max_price_ech" 100 "settlement_mode" "burn"}
+        unpaid-scope (ab/classify-app-rpc-scope
+                      "tools/call" "bitecho_ctl"
+                      {"cmd" "rpc" "args" {"peer" peer-id "op" "datalog-query"}})
+        paid-payload-scope (ab/classify-app-rpc-scope
+                            "tools/call" "bitecho_ctl"
+                            {"cmd" "rpc" "args" {"peer" peer-id "op" "datalog-query"
+                                                 "payload" {"payment" pay-map}}})
+        plugin-scope (ab/classify-app-rpc-scope
+                      "tools/call" "bitecho_ctl"
+                      {"cmd" "rpc" "args" {"peer" peer-id "op" "plugin.hidden-oracle/eval"
+                                           "payment" pay-map}})
+        origin (str "bitecho-app://" peer-id "/plans/search-studio.html")
+        cid (apply str (repeat 64 "e"))
+        [g1 _] (ab/transition-app-grants (ab/init-app-grant-state)
+                                         {:type :grant :app-origin origin :cid cid
+                                          :scope :sensitive-read :now-ms 1000})
+        browser-ok? (and (= :sensitive-read unpaid-scope)
+                         (= :paid-mutation paid-payload-scope)
+                         (= :forbidden plugin-scope)
+                         (true? (:granted? (ab/check-app-grant g1 origin cid :sensitive-read 2000)))
+                         (false? (:granted? (ab/check-app-grant g1 origin cid :paid-mutation 2000))))
+        checks {:s15/private-quote-gate priv-gate-ok?
+                :s15/unpaid-fail-closed unpaid-ok?
+                :s15/paid-datalog-settlement paid-ok?
+                :s15/idempotent-replay replay-ok?
+                :s15/browser-paid-mutation-isolation browser-ok?}
+        ok? (every? true? (vals checks))]
+    {:scenario :S15
+     :name "bip057-paid-rpc-gateway"
+     :ok? ok?
+     :checks checks
+     :evidence {:unpaid-error (:error unpaid-res)
+                :receipt-charge (:actual-charge-ech rcpt)
+                :idempotent-cached (:cached? retry-res)
+                :unpaid-scope unpaid-scope
+                :paid-payload-scope paid-payload-scope
+                :plugin-scope plugin-scope}}))
+
 (defn run-all-devnet-scenarios
-  "Runs all in-memory Hive scenarios (`S1`–`S14`) and returns a structured summary."
+  "Runs all in-memory Hive scenarios (`S1`–`S15`) and returns a structured summary."
   []
   (let [results [(run-s1-capability-publish-resolve)
                  (run-s2-spend-dac-lifecycle)
@@ -1063,7 +1218,8 @@
                  (run-s11-anchoring-dac-access-gate)
                  (run-s12-welcome-greeter-onboarding)
                  (run-s13-governance-bip-hydration)
-                 (run-s14-portability-export-import)]
+                 (run-s14-portability-export-import)
+                 (run-s15-bip057-paid-rpc-gateway)]
         passed (count (filter :ok? results))]
     {:ok? (= passed (count results))
      :passed passed
