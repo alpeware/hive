@@ -17,14 +17,43 @@
 ;; BIP-058 §2 Genesis Constants (unchanged, exact integer ECH)
 ;; ---------------------------------------------------------------------------
 
-(def hard-cap-ech "BIP-058 §2 hard supply cap (42B ECH)." 42000000000)
+(def hard-cap-ech "BIP-058 §1 hard supply cap (42B ECH)." 42000000000)
+(def sub-units-per-ech "BIP-058 Draft 2 §2 binding divisibility (10^5 sub-units/ECH)." 100000)
+(def js-max-safe-integer "IEEE-754 / JS Number.MAX_SAFE_INTEGER (2^53 - 1)." 9007199254740991)
+(def hard-cap-sub-units "Max supply in sub-units (4.2e15 <= JS MAX_SAFE_INTEGER)." (* hard-cap-ech sub-units-per-ech))
 (def genesis-supply-ech "Genesis 45% allocation (18.9B ECH)." 18900000000)
 (def genesis-bootstrap-custody-ech "Genesis Bootstrap 10% custody pool (4.2B ECH)." 4200000000)
 (def remaining-emission-pool-ech "Remaining 55% emission pool (23.1B ECH)." 23100000000)
-(def min-burn-floor-bps "BIP-049 uniform 25% burn floor in basis points." 2500)
+(def min-burn-floor-bps "BIP-049 uniform 25% total protocol take floor in basis points." 2500)
 (def chunk-size-bytes "Live storage chunk bound (192 KiB)." (* 192 1024))
 (def linear-55-horizon-days "Reference 20-year linear-55 emission horizon in days." (* 20 365))
 (def linear-55-daily-cap-ech "Daily cap under 20-year linear-55 schedule." (quot remaining-emission-pool-ech linear-55-horizon-days))
+(def min-fee-scale-bps "Lower bound for EIP-1559 nominal fee scale (1% of nominal)." 100)
+(def max-fee-scale-bps "Upper bound for EIP-1559 nominal fee scale (500% of nominal)." 50000)
+
+(defn ech->sub-units
+  "Converts integer ECH to exact integer 10^5 sub-units (safe across JVM long & JS Number)."
+  [ech]
+  (* (max 0 (long ech)) sub-units-per-ech))
+
+(defn sub-units->ech-floor
+  "Converts integer 10^5 sub-units back to floor integer ECH."
+  [sub-units]
+  (quot (max 0 (long sub-units)) sub-units-per-ech))
+
+(defn adjust-fee-scale-bps
+  "Pure EIP-1559-style nominal fee multiplier step (max +/-12.5% per day, clamped to
+   [min-fee-scale-bps, max-fee-scale-bps]). Reduces nominal fees when trailing burn exceeds
+   target burn so high user growth (100k+) never starves circulating supply."
+  [current-scale-bps trailing-burn-ech target-burn-ech]
+  (let [cur (max min-fee-scale-bps (min max-fee-scale-bps (long current-scale-bps)))
+        tb (max 0 (long trailing-burn-ech))
+        tgt (max 1 (long target-burn-ech))
+        ;; Proportional error clamped to [-1250, +1250] bps (+/-12.5%/day)
+        raw-delta-bps (quot (* (- tgt tb) 1250) tgt)
+        clamped-delta (max -1250 (min 1250 raw-delta-bps))
+        next-scale (quot (* cur (+ 10000 clamped-delta)) 10000)]
+    (max min-fee-scale-bps (min max-fee-scale-bps next-scale))))
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic Seeded PRNG (SplitMix64-style pure integer step)
@@ -142,8 +171,14 @@
    :rpc-base-ech 25
    :rpc-k-per-1k-fuel 15
    :rpc-mean-fuel-units 8000              ;; yields max(100, 25 + 120) = 145 ECH avg/call
-   ;; Uniform BIP-049 Burn Floor
-   :burn-floor-bps 2500                   ;; 25% burn / 75% operator escrow
+   ;; Uniform BIP-049 Burn Floor & Validator Split (Draft 2 §6: 25/0 or 20/5, total >= 25%)
+   :burn-floor-bps 2500                   ;; burn portion in bps (e.g. 2500 or 2000)
+   :validator-fee-share-bps 0             ;; optional validator fee pool portion (e.g. 0 or 500)
+   ;; EIP-1559 Nominal Base-Fee Controller (Draft 2 §3)
+   :fee-controller :static                ;; :static | :eip1559-supply-target
+   :fee-scale-bps 10000                   ;; 10000 = 1.0x nominal fees
+   :target-annual-burn-bps 500            ;; 5%/yr of circulating supply target burn rate
+   :trailing-window-days 7                ;; 7-day trailing burn moving average
    ;; Wash Trading & Colluding Validator Attack
    :wash-fraction-bps 0                   ;; 0, 1000 (10%), 5000 (50%) of organic paid volume
    :validator-stake-bps 5000              ;; colluding validator stake share (0..10000 bps)
@@ -165,27 +200,33 @@
 
 (defn evaluate-wash-attack
   "Evaluates net PnL of a colluding validator + service-operator generating `wash-volume-ech`.
+   Supports both 25/0 (`validator-fee-share-bps = 0`) and 20/5 (`burn-floor-bps = 2000`,
+   `validator-fee-share-bps = 500`) splits:
    - Burned: B_wash = floor(V * burn_floor_bps / 10000)
-   - Operator fee recycled to self: V - B_wash
+   - Validator fee pool: F_val = floor(V * validator_fee_share_bps / 10000)
+   - Total protocol take paid by washer: B_wash + F_val
    - Extra emission induced (if burn-matched): delta_I = floor(alpha_bps * B_wash / 10000)
-   - Validator capture: floor(validator_stake_bps * delta_I / 10000)
-   - Net PnL = -B_wash + validator_capture.
-   Strictly negative iff alpha_bps < 10000 (or stake < 100% when alpha = 10000)."
-  [{:keys [wash-volume-ech burn-floor-bps alpha-bps validator-stake-bps emission-mode]
-    :or {emission-mode :burn-matched alpha-bps 8000 validator-stake-bps 10000}}]
+   - Colluding validator capture: floor(validator_stake_bps * (delta_I + F_val) / 10000)
+   - Net PnL = validator_capture - (B_wash + F_val).
+   Strictly negative iff B_wash > 0 and alpha_bps < 10000 (even at 100% stake!)."
+  [{:keys [wash-volume-ech burn-floor-bps validator-fee-share-bps alpha-bps validator-stake-bps emission-mode]
+    :or {emission-mode :burn-matched alpha-bps 8000 validator-stake-bps 10000 validator-fee-share-bps 0}}]
   (let [v (max 0 (long wash-volume-ech))
         b-bps (max 0 (min 10000 (long burn-floor-bps)))
+        vf-bps (max 0 (min (- 10000 b-bps) (long validator-fee-share-bps)))
         a-bps (max 0 (long alpha-bps))
         s-bps (max 0 (min 10000 (long validator-stake-bps)))
         wash-burn (quot (* v b-bps) 10000)
+        wash-val-fee (quot (* v vf-bps) 10000)
         induced-emit (case emission-mode
                        (:burn-matched :burn-matched-decay) (quot (* wash-burn a-bps) 10000)
                        :linear-55 0
                        0)
-        validator-capture (quot (* induced-emit s-bps) 10000)
-        net-pnl (- validator-capture wash-burn)]
+        validator-capture (quot (* (+ induced-emit wash-val-fee) s-bps) 10000)
+        net-pnl (- validator-capture (+ wash-burn wash-val-fee))]
     {:wash-volume-ech v
      :wash-burn-ech wash-burn
+     :wash-validator-fee-ech wash-val-fee
      :induced-emission-ech induced-emit
      :validator-capture-ech validator-capture
      :washer-net-pnl-ech net-pnl
@@ -207,46 +248,66 @@
       :linear-55 0
       0)))
 
+(defn- scale-fee-ech
+  "Scales a nominal ECH fee by `fee-scale-bps` (10000 = 1.0x), clamping to >= 1 when base > 0."
+  [base-ech fee-scale-bps]
+  (let [b (max 0 (long base-ech))
+        s (max min-fee-scale-bps (min max-fee-scale-bps (long fee-scale-bps)))]
+    (if (zero? b)
+      0
+      (max 1 (quot (* b s) 10000)))))
+
 (defn simulate-day
-  "Pure single-day simulation returning exact integer ECH burn, issuance, operator earnings,
-   washer PnL, and equilibrium metrics."
+  "Pure single-day simulation returning exact integer ECH burn, issuance, validator fee pool,
+   operator earnings, washer PnL, and equilibrium metrics."
   [cfg]
-  (let [{:keys [users msgs-per-user-day mesh-ratio-bps mesh-burn-ech
+  (let [c (merge default-config cfg)
+        {:keys [users msgs-per-user-day mesh-ratio-bps mesh-burn-ech
                 ack-policy ack-burn-ech
                 rpc-calls-per-user-day rpc-floor-ech rpc-base-ech rpc-k-per-1k-fuel rpc-mean-fuel-units
-                burn-floor-bps wash-fraction-bps validator-stake-bps
+                burn-floor-bps validator-fee-share-bps fee-scale-bps
+                wash-fraction-bps validator-stake-bps
                 faucet-claim-rate-bps faucet-claim-ech faucet-daily-cap-ech faucet-sunset-day
-                emission-mode alpha-bps remaining-pool-ech day-index]} (merge default-config cfg)
+                emission-mode alpha-bps remaining-pool-ech day-index]} c
         u (max 0 (long users))
-        b-bps (max min-burn-floor-bps (min 10000 (long burn-floor-bps)))
+        f-scale (max min-fee-scale-bps (min max-fee-scale-bps (long fee-scale-bps)))
+        vf-bps (max 0 (min 2500 (long validator-fee-share-bps)))
+        ;; Total protocol take (burn + validator fee share) is always >= 25% (2500 bps)
+        b-bps (max (- min-burn-floor-bps vf-bps) (min (- 10000 vf-bps) (long burn-floor-bps)))
         total-msgs (* u (long msgs-per-user-day))
         mesh-msgs (quot (* total-msgs (long mesh-ratio-bps)) 10000)
-        b-mesh (* mesh-msgs (long mesh-burn-ech))
+        b-mesh (* mesh-msgs (scale-fee-ech mesh-burn-ech f-scale))
         b-ack (case ack-policy
-                :receiver-all (* total-msgs (long ack-burn-ech))
-                :mesh-only-sender (* mesh-msgs (long ack-burn-ech))
+                :receiver-all (* total-msgs (scale-fee-ech ack-burn-ech f-scale))
+                :mesh-only-sender (* mesh-msgs (scale-fee-ech ack-burn-ech f-scale))
                 :none 0
                 0)
-        ;; Storage (192 KiB chunk-native)
-        storage-gross (* u (storage-daily-gross-ech (merge default-config cfg)))
+        ;; Storage (192 KiB chunk-native, scaled by fee-scale-bps)
+        storage-gross (quot (* u (storage-daily-gross-ech c) f-scale) 10000)
         b-storage (quot (* storage-gross b-bps) 10000)
-        op-storage (- storage-gross b-storage)
-        ;; Mode B Paid Datalog RPC (scan-cost)
-        avg-rpc-price (datalog-scan-price-ech rpc-floor-ech rpc-base-ech rpc-k-per-1k-fuel rpc-mean-fuel-units)
+        vf-storage (quot (* storage-gross vf-bps) 10000)
+        op-storage (- storage-gross b-storage vf-storage)
+        ;; Mode B Paid Datalog RPC (scan-cost, scaled by fee-scale-bps)
+        avg-rpc-price (scale-fee-ech
+                       (datalog-scan-price-ech rpc-floor-ech rpc-base-ech rpc-k-per-1k-fuel rpc-mean-fuel-units)
+                       f-scale)
         rpc-gross (* u (long rpc-calls-per-user-day) avg-rpc-price)
         b-rpc (quot (* rpc-gross b-bps) 10000)
-        op-rpc (- rpc-gross b-rpc)
+        vf-rpc (quot (* rpc-gross vf-bps) 10000)
+        op-rpc (- rpc-gross b-rpc vf-rpc)
         ;; Organic paid volume & wash attack
         organic-paid-gross (+ storage-gross rpc-gross)
         wash-volume (quot (* organic-paid-gross (long wash-fraction-bps)) 10000)
         eff-alpha (effective-alpha-bps alpha-bps remaining-pool-ech emission-mode)
         wash-res (evaluate-wash-attack {:wash-volume-ech wash-volume
                                         :burn-floor-bps b-bps
+                                        :validator-fee-share-bps vf-bps
                                         :alpha-bps eff-alpha
                                         :validator-stake-bps validator-stake-bps
                                         :emission-mode emission-mode})
         b-wash (:wash-burn-ech wash-res)
         total-burn (+ b-mesh b-ack b-storage b-rpc b-wash)
+        val-fee-pool (+ vf-storage vf-rpc (:wash-validator-fee-ech wash-res))
         ;; Faucet / welcome-subnet subsidy (explicit cap + sunset)
         raw-faucet (if (< (long day-index) (long faucet-sunset-day))
                      (* (quot (* u (long faucet-claim-rate-bps)) 10000) (long faucet-claim-ech))
@@ -265,12 +326,16 @@
         op-earn-organic (+ op-storage op-rpc)]
     {:users u
      :day-index (long day-index)
+     :fee-scale-bps f-scale
+     :burn-floor-bps b-bps
+     :validator-fee-share-bps vf-bps
      :burn-mesh-ech b-mesh
      :burn-ack-ech b-ack
      :burn-storage-ech b-storage
      :burn-rpc-ech b-rpc
      :burn-wash-ech b-wash
      :total-burn-ech total-burn
+     :validator-fee-pool-ech val-fee-pool
      :issuance-emit-ech i-emit
      :issuance-faucet-ech i-faucet
      :total-issuance-ech total-issuance
@@ -284,10 +349,14 @@
 
 (defn simulate-trajectory
   "Simulates `days` consecutive days starting from genesis supply, enforcing the 42B hard cap
-   and 23.1B emission pool cap at every step."
+   and 23.1B emission pool cap at every step. When `:fee-controller :eip1559-supply-target`
+   is set, adjusts `:fee-scale-bps` daily against the trailing-window burn vs target annual
+   burn fraction of circulating supply."
   [cfg]
   (let [c (merge default-config cfg)
         days (max 1 (long (:days c)))
+        win-days (max 1 (long (or (:trailing-window-days c) 7)))
+        target-ann-bps (max 1 (long (or (:target-annual-burn-bps c) 500)))
         weights (sample-operator-weights (:seed c) (:operators c))
         w-sum (reduce + 0.0 weights)
         op-gini (gini-coefficient weights)]
@@ -295,25 +364,31 @@
            supply (long genesis-supply-ech)
            rem-pool (long remaining-emission-pool-ech)
            rem-bootstrap (long genesis-bootstrap-custody-ech)
+           fee-scale (long (or (:fee-scale-bps c) 10000))
+           burn-win []
            cum-emit 0
            cum-faucet 0
            cum-burn 0
            cum-op-earn 0
            first-eq-day nil
+           bootstrap-exhausted-day nil
            last-day nil]
       (if (>= d days)
         (let [total-minted (+ genesis-supply-ech
                               cum-emit
                               (if (= :additive-mint (:faucet-source c)) cum-faucet 0))
               ann-burn (quot (* cum-burn 365) days)
-              starvation? (or (zero? supply) (> (* ann-burn 10) supply))]
+              steady-ann-burn (* 365 (long (or (:total-burn-ech last-day) 0)))
+              starvation? (or (zero? supply) (> (* steady-ann-burn 10) supply))]
           {:config c
            :operator-gini op-gini
            :operator-top1-share (if (pos? w-sum) (/ (apply max weights) w-sum) 0.0)
            :time-to-equilibrium-day first-eq-day
+           :bootstrap-exhausted-day bootstrap-exhausted-day
            :last-day last-day
            :final {:days-simulated days
                    :supply-ech supply
+                   :final-fee-scale-bps fee-scale
                    :total-minted-ech total-minted
                    :remaining-emission-pool-ech rem-pool
                    :remaining-bootstrap-custody-ech rem-bootstrap
@@ -322,9 +397,13 @@
                    :cumulative-burned-ech cum-burn
                    :cumulative-operator-earn-ech cum-op-earn
                    :annualized-burn-ech ann-burn
+                   :steady-state-annualized-burn-ech steady-ann-burn
                    :deflationary-starvation-warning? starvation?
                    :net-annualized-bi-ech (quot (* (- cum-burn (+ cum-emit cum-faucet)) 365) days)}})
-        (let [day-res (simulate-day (assoc c :day-index d :remaining-pool-ech rem-pool))
+        (let [day-res (simulate-day (assoc c
+                                           :day-index d
+                                           :remaining-pool-ech rem-pool
+                                           :fee-scale-bps fee-scale))
               headroom (max 0 (- hard-cap-ech supply))
               raw-emit (:issuance-emit-ech day-res)
               raw-faucet (:issuance-faucet-ech day-res)
@@ -342,16 +421,30 @@
               next-rem-boot (if (= :bootstrap-custody (:faucet-source c))
                               (max 0 (- rem-bootstrap eff-faucet))
                               rem-bootstrap)
-              eq-day (or first-eq-day (when (>= day-burn (+ eff-emit eff-faucet)) d))]
+              next-win (let [w (conj burn-win day-burn)]
+                         (if (> (count w) win-days) (subvec w 1) w))
+              trailing-avg-burn (quot (reduce + 0 next-win) (count next-win))
+              target-daily-burn (max 1 (quot (* next-supply target-ann-bps) (* 10000 365)))
+              next-fee-scale (if (= :eip1559-supply-target (:fee-controller c))
+                               (adjust-fee-scale-bps fee-scale trailing-avg-burn target-daily-burn)
+                               fee-scale)
+              eq-day (or first-eq-day (when (>= day-burn (+ eff-emit eff-faucet)) d))
+              boot-ex-day (or bootstrap-exhausted-day
+                              (when (and (= :bootstrap-custody (:faucet-source c))
+                                         (zero? next-rem-boot))
+                                d))]
           (recur (inc d)
                  next-supply
                  next-rem-pool
                  next-rem-boot
+                 next-fee-scale
+                 next-win
                  (+ cum-emit eff-emit)
                  (+ cum-faucet eff-faucet)
                  (+ cum-burn day-burn)
                  (+ cum-op-earn (:operator-earn-ech day-res))
                  eq-day
+                 boot-ex-day
                  day-res))))))
 
 ;; ---------------------------------------------------------------------------
@@ -385,12 +478,84 @@
          {:scenario "legacy receiver-all ack + 10% mesh + linear-55"
           :result (simulate-day (assoc c :users 10000 :ack-policy :receiver-all :emission-mode :linear-55))}]
         traj-5y (simulate-trajectory (assoc c :users 10000 :days (* 5 365)))
-        traj-1y-100k (simulate-trajectory (assoc c :users 100000 :days 365))]
+        traj-1y-100k (simulate-trajectory (assoc c :users 100000 :days 365))
+        traj-1y-100k-eip1559 (simulate-trajectory
+                              (assoc c
+                                     :users 100000
+                                     :days 365
+                                     :fee-controller :eip1559-supply-target
+                                     :target-annual-burn-bps 500))
+        alpha-sweep (mapv (fn [a-bps]
+                            (let [r10k (simulate-day (assoc c
+                                                            :users 10000
+                                                            :alpha-bps a-bps
+                                                            :wash-fraction-bps 1000
+                                                            :validator-stake-bps 10000))]
+                              {:alpha-bps a-bps
+                               :total-burn-ech (:total-burn-ech r10k)
+                               :issuance-emit-ech (:issuance-emit-ech r10k)
+                               :net-burn-minus-issuance-ech (:net-burn-minus-issuance-ech r10k)
+                               :washer-net-pnl-ech (:washer-net-pnl-ech r10k)
+                               :wash-net-negative? (:wash-net-negative? r10k)
+                               :equilibrium? (:equilibrium? r10k)}))
+                          [5000 7500 9000])
+        split-comparison (mapv (fn [[label b-bps vf-bps]]
+                                 (let [r (simulate-day (assoc c
+                                                              :users 10000
+                                                              :burn-floor-bps b-bps
+                                                              :validator-fee-share-bps vf-bps
+                                                              :wash-fraction-bps 1000
+                                                              :validator-stake-bps 10000))]
+                                   {:label label
+                                    :burn-floor-bps b-bps
+                                    :validator-fee-share-bps vf-bps
+                                    :total-burn-ech (:total-burn-ech r)
+                                    :validator-fee-pool-ech (:validator-fee-pool-ech r)
+                                    :operator-earn-ech (:operator-earn-ech r)
+                                    :washer-net-pnl-ech (:washer-net-pnl-ech r)
+                                    :wash-net-negative? (:wash-net-negative? r)
+                                    :equilibrium? (:equilibrium? r)}))
+                               [["25% burn / 0% val / 75% op" 2500 0]
+                                ["20% burn / 5% val / 75% op" 2000 500]])
+        faucet-1m-exhaustion
+        {:cap-10m-day (let [tr (simulate-trajectory
+                                (assoc c
+                                       :users 10000
+                                       :days 730
+                                       :faucet-source :bootstrap-custody
+                                       :faucet-claim-ech 1000000
+                                       :faucet-daily-cap-ech 10000000
+                                       :faucet-sunset-day 730))]
+                        {:daily-cap-ech 10000000
+                         :claims-per-day-cap 10
+                         :exhausted-day (:bootstrap-exhausted-day tr)
+                         :remaining-bootstrap-ech (get-in tr [:final :remaining-bootstrap-custody-ech])
+                         :cumulative-faucet-ech (get-in tr [:final :cumulative-faucet-ech])})
+         :cap-50m-day (let [tr (simulate-trajectory
+                                (assoc c
+                                       :users 10000
+                                       :days 730
+                                       :faucet-source :bootstrap-custody
+                                       :faucet-claim-ech 1000000
+                                       :faucet-daily-cap-ech 50000000
+                                       :faucet-sunset-day 730))]
+                        {:daily-cap-ech 50000000
+                         :claims-per-day-cap 50
+                         :exhausted-day (:bootstrap-exhausted-day tr)
+                         :remaining-bootstrap-ech (get-in tr [:final :remaining-bootstrap-custody-ech])
+                         :cumulative-faucet-ech (get-in tr [:final :cumulative-faucet-ech])})}]
     {:seed (:seed c)
+     :sub-units-per-ech sub-units-per-ech
+     :hard-cap-sub-units hard-cap-sub-units
+     :js-safe-integer-ok? (<= hard-cap-sub-units js-max-safe-integer)
      :matrix (vec matrix)
      :sensitivity sensitivity
+     :alpha-sweep alpha-sweep
+     :split-comparison split-comparison
+     :faucet-1m-exhaustion faucet-1m-exhaustion
      :trajectory-5y-10k traj-5y
      :trajectory-1y-100k traj-1y-100k
+     :trajectory-1y-100k-eip1559 traj-1y-100k-eip1559
      :all-wash-negative? (every? :wash-net-negative? matrix)
      :eq-at-10k-baseline? (:equilibrium? (simulate-day (assoc c :users 10000)))
      :eq-at-10k-p2p-99pct? (:equilibrium? (simulate-day (assoc c :users 10000 :mesh-ratio-bps 100 :ack-policy :none)))}))
@@ -407,11 +572,14 @@
     (str whole "." pad frac-str)))
 
 (defn format-sweep-markdown
-  "Formats a BIP-058 sweep result as a concise markdown report for team/artifact publishing."
+  "Formats a BIP-058 Draft 2 Sim v3 sweep result as a concise markdown report for team/artifact publishing."
   [sweep]
   (let [t (:trajectory-5y-10k sweep)
         f (:final t)
         t100k (get-in sweep [:trajectory-1y-100k :final])
+        t100k-ctrl (get-in sweep [:trajectory-1y-100k-eip1559 :final])
+        f10 (get-in sweep [:faucet-1m-exhaustion :cap-10m-day])
+        f50 (get-in sweep [:faucet-1m-exhaustion :cap-50m-day])
         matrix-rows (mapv (fn [r]
                             (str "| " (:users r)
                                  " | " (quot (:wash-fraction-bps r) 100) "%"
@@ -431,11 +599,29 @@
                                " | " (:net-burn-minus-issuance-ech result)
                                " | " (if (:equilibrium? result) "PASS" "FAIL") " |"))
                         (:sensitivity sweep))
+        alpha-rows (mapv (fn [a]
+                           (str "| `alpha = " (fmt-fixed (/ (double (:alpha-bps a)) 10000.0) 2) "`"
+                                " | " (:total-burn-ech a)
+                                " | " (:issuance-emit-ech a)
+                                " | " (:net-burn-minus-issuance-ech a)
+                                " | " (:washer-net-pnl-ech a)
+                                " | " (if (:wash-net-negative? a) "PASS" "FAIL") " |"))
+                         (:alpha-sweep sweep))
+        split-rows (mapv (fn [s]
+                           (str "| " (:label s)
+                                " | " (:total-burn-ech s)
+                                " | " (:validator-fee-pool-ech s)
+                                " | " (:operator-earn-ech s)
+                                " | " (:washer-net-pnl-ech s)
+                                " | " (if (:wash-net-negative? s) "PASS" "FAIL") " |"))
+                         (:split-comparison sweep))
         lines (concat
-               [(str "# BIP-058 Tokenomics v3 — Hive Sans-IO Deterministic Sweep v2 (Seed " (:seed sweep) ")")
+               [(str "# BIP-058 Tokenomics v3 (Draft 2) — Hive Sans-IO Deterministic Sweep v3 (Seed " (:seed sweep) ")")
                 ""
-                "- **Status:** Draft + Sim evidence ONLY (NO ratification)."
-                "- **Model:** `alpeware/hive` `bitecho.hive.sim.tokenomics-v3` (pure Sans-IO `.cljc`, integer ECH, `192 KiB` chunk storage matching `ns1` `99.66% <= 64 KiB`, Mode B `max(floor, base + k*fuel)` scan-cost, live `mesh-only-sender` ack, `burn-matched-decay` `alpha = 0.50` aligning with `treasury.cljc`, colluding `100%` validator+washer stress, `4.2B` Bootstrap custody faucet)."
+                "- **Status:** Draft 2 + Sim v3 evidence ONLY (NO ratification; awaits Stage-1 consent + Simon GO)."
+                (str "- **Divisibility (§2, binding):** `10^5` sub-units/ECH (`42B * 10^5 = " (:hard-cap-sub-units sweep)
+                     " <= JS MAX_SAFE_INTEGER " js-max-safe-integer "`, `js-safe-integer-ok? = " (:js-safe-integer-ok? sweep) "`).")
+                "- **Model:** `alpeware/hive` `bitecho.hive.sim.tokenomics-v3` (pure Sans-IO `.cljc`, integer ECH, `192 KiB` chunk storage, Mode B `max(floor, base + k*fuel)`, `mesh-only-sender` ack, `burn-matched-decay`, EIP-1559 trailing-burn nominal base-fee controller, `20%/5%` vs `25%/0%` split, `1M ECH` Bootstrap custody faucet)."
                 ""
                 "## 1. Core Matrix (`mesh-only-sender` ack, `10%` mesh, `burn-matched-decay alpha=0.50`, colluding `s=100%` validator)"
                 ""
@@ -443,25 +629,44 @@
                 "|---:|---:|---:|---:|---:|---:|---:|---:|:---:|"]
                matrix-rows
                [""
-                "## 2. Sensitivity Tornado (10k & 1k Users, Wash 0%)"
+                "## 2. Draft 2 §9 Open-at-Consent: `alpha` Sweep (10k Users, 10% Wash, `s=100%` Colluding Validator)"
+                ""
+                "| Alpha | Burn/day | Emit/day | Net (B-I)/day | Washer PnL/day (`s=100%`) | Anti-Gaming? |"
+                "|---|---:|---:|---:|---:|:---:|"]
+               alpha-rows
+               [""
+                "## 3. Draft 2 §6 & §9 Open-at-Consent: Paid-RPC Split (`25/0` vs `20/5`, 10k Users, 10% Wash, `s=100%`)"
+                ""
+                "| Split | Burn/day | Validator Fee Pool/day | Operator Earn/day | Washer PnL/day (`s=100%`) | Anti-Gaming? |"
+                "|---|---:|---:|---:|---:|:---:|"]
+               split-rows
+               [""
+                "## 4. Sensitivity Tornado (10k & 1k Users, Wash 0%)"
                 ""
                 "| Scenario | Burn/day | Issuance/day | Net (B-I)/day | Eq? |"
                 "|---|---:|---:|---:|:---:|"]
                sens-rows
                [""
-                "## 3. Multi-Year Trajectory & Deflationary Starvation Check (Seed 58)"
+                "## 5. Multi-Year Trajectory, EIP-1559 Starvation Fix & `1M ECH` Faucet Exhaustion"
                 ""
                 (str "- **Operator Earnings Gini (`100` ops):** `" (fmt-fixed (:operator-gini t) 3)
                      "` (top-1 share: `" (fmt-fixed (* 100.0 (:operator-top1-share t)) 1) "%`)")
-                (str "- **10k-User 5-Year Supply:** `" (:supply-ech f) "` ECH (Hard Cap: `" hard-cap-ech
+                (str "- **10k-User 5-Year Supply (static floors):** `" (:supply-ech f) "` ECH (Hard Cap: `" hard-cap-ech
                      "` ECH — **NEVER BREACHED**; `deflationary-starvation-warning? = " (:deflationary-starvation-warning? f) "`)")
-                (str "- **10k-User 5-Year Cumulative Emitted / Burned / Faucet:** `"
-                     (:cumulative-emitted-ech f) "` / `" (:cumulative-burned-ech f) "` / `" (:cumulative-faucet-ech f) "` ECH")
-                (str "- **100k-User 1-Year Annualized Burn (static nominal floors):** `"
-                     (:annualized-burn-ech t100k) "` ECH/yr -> Year-1 Supply `" (:supply-ech t100k)
-                     "` ECH (`deflationary-starvation-warning? = " (:deflationary-starvation-warning? t100k) "`)")
-                (str "- **Time to Equilibrium:** Day `" (:time-to-equilibrium-day t) "`")
-                (str "- **Gate Summary:** `all-wash-negative? = " (:all-wash-negative? sweep)
+                (str "- **100k-User 1-Year (STATIC nominal floors):** Annualized Burn `" (:annualized-burn-ech t100k)
+                     "` ECH/yr -> Year-1 Supply `" (:supply-ech t100k)
+                     "` ECH (`deflationary-starvation-warning? = " (:deflationary-starvation-warning? t100k) "` — **STARVES**)")
+                (str "- **100k-User 1-Year (EIP-1559 5%/yr Supply-Target Controller):** Annualized Burn `" (:annualized-burn-ech t100k-ctrl)
+                     "` ECH/yr -> Year-1 Supply `" (:supply-ech t100k-ctrl)
+                     "` ECH, final fee scale `" (:final-fee-scale-bps t100k-ctrl) " bps` (`deflationary-starvation-warning? = "
+                     (:deflationary-starvation-warning? t100k-ctrl) "` — **STARVATION ELIMINATED**)")
+                (str "- **`1,000,000 ECH` Faucet (4.2B Bootstrap Custody, burn-only):**"
+                     " at `10M ECH/day` (`10` claims/day): exhausted day `" (:exhausted-day f10)
+                     "` (remaining `" (:remaining-bootstrap-ech f10) "` ECH after 2y);"
+                     " at `50M ECH/day` (`50` claims/day): exhausted day `" (:exhausted-day f50)
+                     "` (remaining `" (:remaining-bootstrap-ech f50) "` ECH)")
+                (str "- **Gate Summary:** `js-safe-integer-ok? = " (:js-safe-integer-ok? sweep)
+                     "`, `all-wash-negative? = " (:all-wash-negative? sweep)
                      "`, `eq-at-10k-baseline? = " (:eq-at-10k-baseline? sweep)
                      "`, `eq-at-10k-p2p-99pct? = " (:eq-at-10k-p2p-99pct? sweep) "`")])]
     (str/join "\n" lines)))

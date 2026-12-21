@@ -94,13 +94,78 @@
       (is (:pass? res) (pr-str res)))
     (is (< (Math/abs (- 0.0 (tok/gini-coefficient [100 100 100 100 100]))) 1e-9))))
 
+(deftest prop-sub-units-js-safe-integer-bound
+  (testing "BIP-058 Draft 2 §2: 10^5 sub-units/ECH keeps 42B hard cap strictly <= JS MAX_SAFE_INTEGER (9.007e15)"
+    (is (= 100000 tok/sub-units-per-ech))
+    (is (= 4200000000000000 tok/hard-cap-sub-units))
+    (is (<= tok/hard-cap-sub-units tok/js-max-safe-integer))
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [ech (gen/choose 0 tok/hard-cap-ech)]
+                             (let [su (tok/ech->sub-units ech)]
+                               (and (>= su 0)
+                                    (<= su tok/js-max-safe-integer)
+                                    (= ech (tok/sub-units->ech-floor su))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-20-5-split-colluding-validator-still-strictly-lossy
+  (testing "BIP-058 Draft 2 §6: 20% burn / 5% validator / 75% operator split remains strictly net-negative for s=100% colluding validator+washer whenever burn-part > 0 and alpha < 1.0"
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [wash-vol (gen/choose 10000 10000000)
+                              alpha-bps (gen/choose 0 9500)
+                              stake-bps (gen/choose 0 10000)
+                              val-fee-bps (gen/elements [0 500 1000])]
+                             (let [burn-bps (- 2500 val-fee-bps)
+                                   pnl (tok/evaluate-wash-attack
+                                        {:wash-volume-ech wash-vol
+                                         :burn-floor-bps burn-bps
+                                         :validator-fee-share-bps val-fee-bps
+                                         :alpha-bps alpha-bps
+                                         :validator-stake-bps stake-bps
+                                         :emission-mode :burn-matched})]
+                               (and (< (:washer-net-pnl-ech pnl) 0)
+                                    (pos? (:wash-burn-ech pnl))
+                                    (:net-negative? pnl)))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-eip1559-fee-controller-prevents-starvation
+  (testing "BIP-058 Draft 2 §3: EIP-1559 trailing-burn nominal base-fee controller stays bounded and prevents 100k-user deflationary starvation"
+    (let [res (tc/quick-check
+               80
+               (prop/for-all [scale-bps (gen/choose 100 50000)
+                              trailing-burn (gen/choose 0 500000000)
+                              target-burn (gen/choose 1000 50000000)]
+                             (let [next-scale (tok/adjust-fee-scale-bps scale-bps trailing-burn target-burn)]
+                               (and (>= next-scale tok/min-fee-scale-bps)
+                                    (<= next-scale tok/max-fee-scale-bps)
+                                    (if (> trailing-burn target-burn)
+                                      (<= next-scale scale-bps)
+                                      (>= next-scale scale-bps))))))]
+      (is (:pass? res) (pr-str res)))
+    ;; Concrete 100k-user 1-year trajectory with EIP-1559 controller does NOT starve!
+    (let [traj-ctrl (tok/simulate-trajectory
+                     (assoc tok/default-config
+                            :users 100000
+                            :days 365
+                            :fee-controller :eip1559-supply-target))
+          final-st (:final traj-ctrl)]
+      (is (pos? (:supply-ech final-st)))
+      (is (false? (:deflationary-starvation-warning? final-st))
+          (str "Expected EIP-1559 controller to prevent 100k-user starvation: " (pr-str final-st))))))
+
 (deftest deterministic-sweep-and-bip058-gates-test
-  (testing "BIP-058 seeded sweep is bit-reproducible and evaluates equilibrium + anti-gaming gates"
+  (testing "BIP-058 seeded sweep is bit-reproducible and evaluates equilibrium + anti-gaming + Draft 2 open-at-consent gates"
     (let [r1 (tok/run-bip058-sweep {:seed 58})
           r2 (tok/run-bip058-sweep {:seed 58})]
       (is (= r1 r2))
       (is (= 12 (count (:matrix r1))))
       (is (every? :wash-net-negative? (:matrix r1)))
+      (is (= 3 (count (:alpha-sweep r1))))
+      (is (= 2 (count (:split-comparison r1))))
+      (is (every? :wash-net-negative? (:split-comparison r1)))
+      (is (false? (get-in r1 [:trajectory-1y-100k-eip1559 :final :deflationary-starvation-warning?])))
+      (is (some? (:faucet-1m-exhaustion r1)))
       ;; Burn-matched (alpha=0.80) + chunk/scan pricing achieves equilibrium at <= 10k users
       ;; even with ack-policy :mesh-only-sender and 1% mesh collapse!
       (let [p2p-1pct-10k (tok/simulate-day
