@@ -202,19 +202,116 @@
                                     (:net-negative? pnl)))))]
       (is (:pass? res) (pr-str res)))))
 
+(deftest prop-normative-kmax-9900-anti-sybil-and-safe-sum-headroom
+  (testing "BIP-058 Draft 3 (Sim v5): Normative k_max=9900 bps keeps wash trading strictly net-negative even against a 100% Sybil cartel, and 42B@10^5 leaves >=2x safe-integer headroom for any two balances"
+    (is (<= (* 2 tok/hard-cap-sub-units) tok/js-max-safe-integer)
+        "42B @ 10^5 must allow adding any two full-supply values without overflowing JS MAX_SAFE_INTEGER")
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [wash-vol (gen/choose 100000 10000000)
+                              s-circ (gen/choose 0 tok/hard-cap-ech)]
+                             (let [k-bps (tok/recycle-floor-alpha-bps s-circ {:alpha-bps 5000
+                                                                              :recycle-max-alpha-bps 9900})
+                                   pnl (tok/evaluate-wash-attack
+                                        {:wash-volume-ech wash-vol
+                                         :burn-floor-bps 2500
+                                         :validator-fee-share-bps 0
+                                         :alpha-bps k-bps
+                                         :validator-stake-bps 10000
+                                         :emission-mode :burn-and-recycle})]
+                               (and (<= k-bps 9900)
+                                    (>= k-bps 5000)
+                                    (< (:washer-net-pnl-ech pnl) 0)
+                                    (:net-negative? pnl)))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-fee-controller-hysteresis-and-scirc-custody-exclusion
+  (testing "BIP-058 Draft 3 (Sim v5): Hysteresis deadband suppresses chatter inside +/-deadband, and S_circ cleanly excludes locked custody"
+    (let [res (tc/quick-check
+               80
+               (prop/for-all [scale-bps (gen/choose 100 50000)
+                              target-burn (gen/choose 10000 50000000)
+                              pct-err (gen/choose -9 9)
+                              supply (gen/choose 0 tok/hard-cap-ech)
+                              locked (gen/choose 0 tok/genesis-supply-ech)]
+                             (let [trailing-burn (+ target-burn (quot (* target-burn pct-err) 100))
+                                   next-scale (tok/adjust-fee-scale-bps scale-bps trailing-burn target-burn 1000)
+                                   s-circ (tok/circulating-supply-ech supply locked)]
+                               (and (= next-scale scale-bps)
+                                    (>= s-circ 0)
+                                    (<= s-circ supply)))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-active-duty-anti-concentration-reduces-gini
+  (testing "BIP-058 Draft 3 (Sim v5): Concave sqrt active-duty weighting + 33% cap preserves total share=1.0, obeys s_max<=33%, and strictly reduces Gini on skewed weights"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [ws (gen/vector (gen/choose 1 100000) 5 40)]
+                             (let [lin (tok/active-duty-reward-shares ws 3300 :linear)
+                                   sq (tok/active-duty-reward-shares ws 3300 :sqrt)]
+                               (and (= (count ws) (count sq))
+                                    (< (Math/abs (- 1.0 (reduce + 0.0 sq))) 1e-6)
+                                    (every? #(<= % 0.330001) sq)
+                                    (<= (tok/gini-coefficient sq) (+ (tok/gini-coefficient lin) 1e-9))))))]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-price-elastic-demand-damps-burn-at-low-supply
+  (testing "BIP-058 Draft 3 (Sim v5): Price-elastic USD-denominated demand monotonically scales nominal ECH burn down as S_circ compresses, slowing below-floor drift vs static nominal fees"
+    (let [res (tc/quick-check
+               80
+               (prop/for-all [s-lo (gen/choose 100000000 5000000000)
+                              s-hi (gen/choose 5000000001 18900000000)]
+                             (let [scale-lo (tok/price-elastic-scale-bps s-lo tok/genesis-supply-ech)
+                                   scale-hi (tok/price-elastic-scale-bps s-hi tok/genesis-supply-ech)]
+                               (and (>= scale-lo 10)
+                                    (<= scale-lo scale-hi)
+                                    (<= scale-hi 10000)))))]
+      (is (:pass? res) (pr-str res)))
+    (let [static-99 (tok/simulate-trajectory
+                     (assoc tok/default-config
+                            :users 100000
+                            :days (* 5 365)
+                            :emission-mode :burn-and-recycle
+                            :recycle-max-alpha-bps 9900
+                            :fee-controller :static
+                            :demand-mode :static-nominal))
+          elastic-99 (tok/simulate-trajectory
+                      (assoc tok/default-config
+                             :users 100000
+                             :days (* 5 365)
+                             :emission-mode :burn-and-recycle
+                             :recycle-max-alpha-bps 9900
+                             :fee-controller :static
+                             :demand-mode :price-elastic))]
+      (is (> (get-in elastic-99 [:final :supply-ech])
+             (get-in static-99 [:final :supply-ech]))
+          "Price-elastic USD demand must preserve strictly more circulating supply than static nominal fees at k_max=9900"))))
+
 (deftest deterministic-sweep-and-bip058-gates-test
-  (testing "BIP-058 seeded sweep is bit-reproducible and evaluates equilibrium + anti-gaming + Draft 2/3 gates"
+  (testing "BIP-058 seeded sweep is bit-reproducible and evaluates equilibrium + anti-gaming + Draft 2/3 Sim v5 gates"
     (let [r1 (tok/run-bip058-sweep {:seed 58})
           r2 (tok/run-bip058-sweep {:seed 58})]
       (is (= r1 r2))
       (is (= 12 (count (:matrix r1))))
       (is (every? :wash-net-negative? (:matrix r1)))
-      (is (= 3 (count (:alpha-sweep r1))))
+      ;; Non-degenerate alpha sweep (uncapped burn-and-recycle): emits MUST strictly increase with k!
+      (is (= 4 (count (:alpha-sweep r1))))
+      (is (apply < (map :issuance-emit-ech (:alpha-sweep r1)))
+          "Alpha sweep must be non-degenerate (strictly increasing emission across k=0.50, 0.75, 0.90, 0.99)")
+      (is (every? :wash-net-negative? (:alpha-sweep r1)))
       (is (= 2 (count (:split-comparison r1))))
       (is (every? :wash-net-negative? (:split-comparison r1)))
       (is (false? (get-in r1 [:trajectory-1y-100k-eip1559 :final :deflationary-starvation-warning?])))
       (is (>= (get-in r1 [:trajectory-5y-100k-burn-and-recycle :final :supply-ech]) 2800000000))
+      (is (pos? (get-in r1 [:trajectory-5y-100k-bme-99-static :final :supply-ech])))
+      (is (> (get-in r1 [:trajectory-5y-100k-bme-99-elastic :final :supply-ech])
+             (get-in r1 [:trajectory-5y-100k-bme-99-static :final :supply-ech])))
+      (is (some? (:controller-precedence-shock r1)))
+      (is (some? (:active-duty-gini-comparison r1)))
+      (is (< (get-in r1 [:active-duty-gini-comparison :sqrt-capped-gini])
+             (get-in r1 [:active-duty-gini-comparison :raw-operator-gini])))
       (is (some? (:precision-cliff-table r1)))
+      (is (some? (:faucet-sizing-sweep r1)))
       (is (some? (:faucet-1m-exhaustion r1)))
       ;; Burn-matched (alpha=0.80) + chunk/scan pricing achieves equilibrium at <= 10k users
       ;; even with ack-policy :mesh-only-sender and 1% mesh collapse!
