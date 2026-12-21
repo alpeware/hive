@@ -125,7 +125,7 @@
             t-bi #?(:clj (bigint t) :cljs (js/BigInt t))
             three-bi #?(:clj 30000N :cljs (js/BigInt 30000))
             two-bi #?(:clj 2N :cljs (js/BigInt 2))
-            denom-bi #?(:clj 10000000000N :cljs (js/BigInt 10000000000))
+            denom-bi #?(:clj 100000000N :cljs (js/BigInt 100000000))
             smooth-bps (long #?(:clj (quot (* t-bi t-bi (- three-bi (* two-bi t-bi))) denom-bi)
                                 :cljs (js/Number (/ (* t-bi t-bi (- three-bi (* two-bi t-bi))) denom-bi))))]
         (min max-a (+ base-a (quot (* (- max-a base-a) smooth-bps) 10000)))))))
