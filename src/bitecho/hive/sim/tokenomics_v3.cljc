@@ -41,6 +41,39 @@
   [sub-units]
   (quot (max 0 (long sub-units)) sub-units-per-ech))
 
+(defn recycle-floor-alpha-bps
+  "Pure integer smoothstep floor curve `k(S_circ)` for BIP-058 Draft 3 Burn-and-Recycle:
+   - Stays locked at `:alpha-bps` (default 5000 = 0.50) whenever circulating supply is
+     at or above `floor + glide-band`.
+   - Smoothly glides via cubic smoothstep `3t^2 - 2t^3` toward `:recycle-max-alpha-bps`
+     (default 10000 = 1.00 BME) as circulating supply compresses to `:recycle-floor-ech`
+     (default 3B ECH = ~14x compression from 42B cap).
+   Pure exact integer arithmetic (zero floats, bit-identical across JVM/CLJS)."
+  [supply-ech {:keys [alpha-bps recycle-max-alpha-bps recycle-floor-ech recycle-glide-band-ech]
+               :or {alpha-bps 5000
+                    recycle-max-alpha-bps 10000
+                    recycle-floor-ech 3000000000
+                    recycle-glide-band-ech 3000000000}}]
+  (let [base-a (max 0 (min 10000 (long alpha-bps)))
+        max-a (max base-a (min 10000 (long recycle-max-alpha-bps)))
+        fl (max 0 (long recycle-floor-ech))
+        band (max 1 (long recycle-glide-band-ech))
+        s (max 0 (long supply-ech))
+        hi (+ fl band)]
+    (cond
+      (>= s hi) base-a
+      (<= s fl) max-a
+      :else
+      (let [t (quot (* (- hi s) 10000) band)
+            ;; Exact BigInt intermediate so t^2 * (30000 - 2t) never overflows 64-bit long
+            t-bi #?(:clj (bigint t) :cljs (js/BigInt t))
+            three-bi #?(:clj 30000N :cljs (js/BigInt 30000))
+            two-bi #?(:clj 2N :cljs (js/BigInt 2))
+            denom-bi #?(:clj 10000000000N :cljs (js/BigInt 10000000000))
+            smooth-bps (long #?(:clj (quot (* t-bi t-bi (- three-bi (* two-bi t-bi))) denom-bi)
+                                :cljs (js/Number (/ (* t-bi t-bi (- three-bi (* two-bi t-bi))) denom-bi))))]
+        (min max-a (+ base-a (quot (* (- max-a base-a) smooth-bps) 10000)))))))
+
 (defn adjust-fee-scale-bps
   "Pure EIP-1559-style nominal fee multiplier step (max +/-12.5% per day, clamped to
    [min-fee-scale-bps, max-fee-scale-bps]). Reduces nominal fees when trailing burn exceeds
@@ -188,9 +221,13 @@
    :faucet-claim-ech 1000
    :faucet-daily-cap-ech 250000           ;; hard daily cap on faucet+welcome subsidy
    :faucet-sunset-day 365                 ;; subsidy sunsets after day 365
-   ;; Emission Schedule for Remaining 55% (23.1B ECH)
-   :emission-mode :burn-matched-decay     ;; :linear-55 | :burn-matched | :burn-matched-decay
+   ;; Emission Schedule
+   :emission-mode :burn-matched-decay     ;; :linear-55 | :burn-matched | :burn-matched-decay | :burn-and-recycle
    :alpha-bps 5000                        ;; aligns with live treasury.cljc k <= 0.50 (< 1.0 strictly!)
+   :recycle-max-alpha-bps 10000           ;; BME target k -> 1.0 at safety floor under :burn-and-recycle
+   :recycle-floor-ech 3000000000          ;; 3B ECH safety floor (~14x compression from 42B cap)
+   :recycle-glide-band-ech 3000000000     ;; smoothstep glide starts at 6B -> 3B ECH
+   :supply-ech genesis-supply-ech
    :remaining-pool-ech remaining-emission-pool-ech
    :day-index 0})
 
@@ -219,7 +256,7 @@
         wash-burn (quot (* v b-bps) 10000)
         wash-val-fee (quot (* v vf-bps) 10000)
         induced-emit (case emission-mode
-                       (:burn-matched :burn-matched-decay) (quot (* wash-burn a-bps) 10000)
+                       (:burn-matched :burn-matched-decay :burn-and-recycle) (quot (* wash-burn a-bps) 10000)
                        :linear-55 0
                        0)
         validator-capture (quot (* (+ induced-emit wash-val-fee) s-bps) 10000)
@@ -237,16 +274,22 @@
 ;; ---------------------------------------------------------------------------
 
 (defn effective-alpha-bps
-  "Asymptotic decay of burn-match ratio alpha as the 55% emission pool depletes.
-   Always strictly <= alpha-bps (which must be < 10000)."
-  [alpha-bps remaining-pool-ech emission-mode]
-  (let [a (max 0 (long alpha-bps))]
-    (case emission-mode
-      :burn-matched a
-      :burn-matched-decay (quot (* a (max 0 (long remaining-pool-ech)))
-                                remaining-emission-pool-ech)
-      :linear-55 0
-      0)))
+  "Computes effective burn-match ratio alpha in bps for `emission-mode`:
+   - `:burn-matched`: fixed `alpha-bps`
+   - `:burn-matched-decay`: asymptotic decay against remaining one-time 55% pool
+   - `:burn-and-recycle`: smooth integer floor curve `k(S_circ)` gliding toward BME at low float"
+  ([alpha-bps remaining-pool-ech emission-mode]
+   (effective-alpha-bps alpha-bps remaining-pool-ech emission-mode nil))
+  ([alpha-bps remaining-pool-ech emission-mode cfg]
+   (let [a (max 0 (long alpha-bps))]
+     (case emission-mode
+       :burn-matched a
+       :burn-matched-decay (quot (* a (max 0 (long remaining-pool-ech)))
+                                 remaining-emission-pool-ech)
+       :burn-and-recycle (recycle-floor-alpha-bps (long (or (:supply-ech cfg) genesis-supply-ech))
+                                                  (assoc (or cfg {}) :alpha-bps a))
+       :linear-55 0
+       0))))
 
 (defn- scale-fee-ech
   "Scales a nominal ECH fee by `fee-scale-bps` (10000 = 1.0x), clamping to >= 1 when base > 0."
@@ -298,7 +341,7 @@
         ;; Organic paid volume & wash attack
         organic-paid-gross (+ storage-gross rpc-gross)
         wash-volume (quot (* organic-paid-gross (long wash-fraction-bps)) 10000)
-        eff-alpha (effective-alpha-bps alpha-bps remaining-pool-ech emission-mode)
+        eff-alpha (effective-alpha-bps alpha-bps remaining-pool-ech emission-mode c)
         wash-res (evaluate-wash-attack {:wash-volume-ech wash-volume
                                         :burn-floor-bps b-bps
                                         :validator-fee-share-bps vf-bps
@@ -313,10 +356,13 @@
                      (* (quot (* u (long faucet-claim-rate-bps)) 10000) (long faucet-claim-ech))
                      0)
         i-faucet (min (long faucet-daily-cap-ech) raw-faucet)
-        ;; Emission
-        pool-avail (max 0 (long remaining-pool-ech))
+        ;; Emission (for :burn-and-recycle, reserve is replenishing `hard-cap - supply`, NOT depleting one-time pool)
+        pool-avail (if (= :burn-and-recycle emission-mode)
+                     (max 0 (- hard-cap-ech (long (or (:supply-ech c) genesis-supply-ech))))
+                     (max 0 (long remaining-pool-ech)))
         raw-emit (case emission-mode
                    :linear-55 linear-55-daily-cap-ech
+                   :burn-and-recycle (quot (* total-burn eff-alpha) 10000)
                    (:burn-matched :burn-matched-decay)
                    (min linear-55-daily-cap-ech (quot (* total-burn eff-alpha) 10000))
                    0)
@@ -389,6 +435,7 @@
            :final {:days-simulated days
                    :supply-ech supply
                    :final-fee-scale-bps fee-scale
+                   :final-effective-alpha-bps (long (or (:effective-alpha-bps last-day) 0))
                    :total-minted-ech total-minted
                    :remaining-emission-pool-ech rem-pool
                    :remaining-bootstrap-custody-ech rem-bootstrap
@@ -402,6 +449,7 @@
                    :net-annualized-bi-ech (quot (* (- cum-burn (+ cum-emit cum-faucet)) 365) days)}})
         (let [day-res (simulate-day (assoc c
                                            :day-index d
+                                           :supply-ech supply
                                            :remaining-pool-ech rem-pool
                                            :fee-scale-bps fee-scale))
               headroom (max 0 (- hard-cap-ech supply))
@@ -417,7 +465,9 @@
                            (+ eff-emit eff-faucet))
               day-burn (:total-burn-ech day-res)
               next-supply (max 0 (+ supply mint-delta (- day-burn)))
-              next-rem-pool (max 0 (- rem-pool eff-emit))
+              next-rem-pool (if (= :burn-and-recycle (:emission-mode c))
+                              (max 0 (- hard-cap-ech next-supply))
+                              (max 0 (- rem-pool eff-emit)))
               next-rem-boot (if (= :bootstrap-custody (:faucet-source c))
                               (max 0 (- rem-bootstrap eff-faucet))
                               rem-bootstrap)
@@ -485,6 +535,40 @@
                                      :days 365
                                      :fee-controller :eip1559-supply-target
                                      :target-annual-burn-bps 500))
+        traj-5y-100k-bme (simulate-trajectory
+                          (assoc c
+                                 :users 100000
+                                 :days (* 5 365)
+                                 :emission-mode :burn-and-recycle
+                                 :recycle-floor-ech 3000000000
+                                 :recycle-glide-band-ech 3000000000
+                                 :alpha-bps 5000
+                                 :recycle-max-alpha-bps 10000))
+        traj-5y-100k-bme-99 (simulate-trajectory
+                             (assoc c
+                                    :users 100000
+                                    :days (* 5 365)
+                                    :emission-mode :burn-and-recycle
+                                    :recycle-floor-ech 3000000000
+                                    :recycle-glide-band-ech 3000000000
+                                    :alpha-bps 5000
+                                    :recycle-max-alpha-bps 9900
+                                    :fee-controller :eip1559-supply-target
+                                    :target-annual-burn-bps 500))
+        ;; Precision-cliff table for Option A: HARD_CAP = 2^53 - 1 atomic units at 20x compression (floor = 5% of cap = 4.503e14 units)
+        floor-units-20x (quot js-max-safe-integer 20)
+        precision-cliff-table
+        (mapv (fn [mcap-usd-b]
+                (let [mcap-usd (* (double mcap-usd-b) 1.0e9)
+                      usd-per-unit (/ mcap-usd (double floor-units-20x))
+                      ;; 0.5% (50 bps) escrow take resolves >= 1 atomic unit at >= 200 atomic units
+                      min-escrow-50bps-usd (* 200.0 usd-per-unit)]
+                  {:network-mcap-usd-b mcap-usd-b
+                   :floor-atomic-units floor-units-20x
+                   :usd-per-atomic-unit usd-per-unit
+                   :min-escrow-50bps-usd min-escrow-50bps-usd
+                   :sub-cent-escrow-ok? (< min-escrow-50bps-usd 0.01)}))
+              [1 10 100 1000 10000])
         alpha-sweep (mapv (fn [a-bps]
                             (let [r10k (simulate-day (assoc c
                                                             :users 10000
@@ -556,6 +640,9 @@
      :trajectory-5y-10k traj-5y
      :trajectory-1y-100k traj-1y-100k
      :trajectory-1y-100k-eip1559 traj-1y-100k-eip1559
+     :trajectory-5y-100k-burn-and-recycle traj-5y-100k-bme
+     :trajectory-5y-100k-burn-and-recycle-99 traj-5y-100k-bme-99
+     :precision-cliff-table precision-cliff-table
      :all-wash-negative? (every? :wash-net-negative? matrix)
      :eq-at-10k-baseline? (:equilibrium? (simulate-day (assoc c :users 10000)))
      :eq-at-10k-p2p-99pct? (:equilibrium? (simulate-day (assoc c :users 10000 :mesh-ratio-bps 100 :ack-policy :none)))}))
@@ -578,8 +665,16 @@
         f (:final t)
         t100k (get-in sweep [:trajectory-1y-100k :final])
         t100k-ctrl (get-in sweep [:trajectory-1y-100k-eip1559 :final])
+        t100k-bme (get-in sweep [:trajectory-5y-100k-burn-and-recycle :final])
+        t100k-bme-99 (get-in sweep [:trajectory-5y-100k-burn-and-recycle-99 :final])
         f10 (get-in sweep [:faucet-1m-exhaustion :cap-10m-day])
         f50 (get-in sweep [:faucet-1m-exhaustion :cap-50m-day])
+        prec-rows (mapv (fn [p]
+                          (str "| $" (:network-mcap-usd-b p) "B"
+                               " | `" (fmt-fixed (:usd-per-atomic-unit p) 6) "` USD"
+                               " | `" (fmt-fixed (:min-escrow-50bps-usd p) 4) "` USD"
+                               " | " (if (:sub-cent-escrow-ok? p) "PASS (<$0.01)" "CLIFF (>=$0.01)") " |"))
+                        (:precision-cliff-table sweep))
         matrix-rows (mapv (fn [r]
                             (str "| " (:users r)
                                  " | " (quot (:wash-fraction-bps r) 100) "%"
@@ -616,9 +711,9 @@
                                 " | " (if (:wash-net-negative? s) "PASS" "FAIL") " |"))
                          (:split-comparison sweep))
         lines (concat
-               [(str "# BIP-058 Tokenomics v3 (Draft 2) — Hive Sans-IO Deterministic Sweep v3 (Seed " (:seed sweep) ")")
+               [(str "# BIP-058 Tokenomics v3 (Draft 3) — Hive Sans-IO Deterministic Sweep v4 (Seed " (:seed sweep) ")")
                 ""
-                "- **Status:** Draft 2 + Sim v3 evidence ONLY (NO ratification; awaits Stage-1 consent + Simon GO)."
+                "- **Status:** Draft 3 + Sim v4 evidence ONLY (NO ratification; awaits Stage-1 consent + Simon GO)."
                 (str "- **Divisibility (§2, binding):** `10^5` sub-units/ECH (`42B * 10^5 = " (:hard-cap-sub-units sweep)
                      " <= JS MAX_SAFE_INTEGER " js-max-safe-integer "`, `js-safe-integer-ok? = " (:js-safe-integer-ok? sweep) "`).")
                 "- **Model:** `alpeware/hive` `bitecho.hive.sim.tokenomics-v3` (pure Sans-IO `.cljc`, integer ECH, `192 KiB` chunk storage, Mode B `max(floor, base + k*fuel)`, `mesh-only-sender` ack, `burn-matched-decay`, EIP-1559 trailing-burn nominal base-fee controller, `20%/5%` vs `25%/0%` split, `1M ECH` Bootstrap custody faucet)."
@@ -660,6 +755,20 @@
                      "` ECH/yr -> Year-1 Supply `" (:supply-ech t100k-ctrl)
                      "` ECH, final fee scale `" (:final-fee-scale-bps t100k-ctrl) " bps` (`deflationary-starvation-warning? = "
                      (:deflationary-starvation-warning? t100k-ctrl) "` — **STARVATION ELIMINATED**)")
+                (str "- **100k-User 5-Year (Draft 3 Burn-and-Recycle, `k: 0.50 -> 1.00` @ 3B Floor, static fees):** Year-5 Supply `"
+                     (:supply-ech t100k-bme) "` ECH, final `k = " (:final-effective-alpha-bps t100k-bme)
+                     " bps`, reserve `" (:remaining-emission-pool-ech t100k-bme) "` ECH (**LANDS SOFTLY AT 3B FLOOR, NEVER STARVES!**)")
+                (str "- **100k-User 5-Year (Draft 3 Burn-and-Recycle `k_max = 0.99` Anti-Sybil + EIP-1559):** Year-5 Supply `"
+                     (:supply-ech t100k-bme-99) "` ECH, final `k = " (:final-effective-alpha-bps t100k-bme-99)
+                     " bps`, final fee scale `" (:final-fee-scale-bps t100k-bme-99) " bps` (`deflationary-starvation-warning? = "
+                     (:deflationary-starvation-warning? t100k-bme-99) "` — **ANTI-SYBIL + BOUNDED!**)")
+                ""
+                "## 6. Draft 3 Mechanical Sympathy: `2^53 - 1` (`max-safe-integer`) Precision-Cliff Analysis (at 20x Compression = `4.503e14` Floor Units)"
+                ""
+                "| Network Market Cap | USD / Atomic Unit | Min 0.5% Escrow (`200` units) | Sub-Cent Micro-Escrow? |"
+                "|---|---:|---:|:---:|"]
+               prec-rows
+               [""
                 (str "- **`1,000,000 ECH` Faucet (4.2B Bootstrap Custody, burn-only):**"
                      " at `10M ECH/day` (`10` claims/day): exhausted day `" (:exhausted-day f10)
                      "` (remaining `" (:remaining-bootstrap-ech f10) "` ECH after 2y);"

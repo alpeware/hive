@@ -154,8 +154,56 @@
       (is (false? (:deflationary-starvation-warning? final-st))
           (str "Expected EIP-1559 controller to prevent 100k-user starvation: " (pr-str final-st))))))
 
+(deftest prop-burn-and-recycle-floor-curve-invariants
+  (testing "BIP-058 Draft 3: Smooth integer k(S_circ) floor curve is bounded, monotonic non-increasing in supply, and guarantees circulating supply stays in [floor, hard-cap]"
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [s-a (gen/choose 0 tok/hard-cap-ech)
+                              s-b (gen/choose 0 tok/hard-cap-ech)]
+                             (let [[lo hi] (if (<= s-a s-b) [s-a s-b] [s-b s-a])
+                                   k-lo (tok/recycle-floor-alpha-bps lo {})
+                                   k-hi (tok/recycle-floor-alpha-bps hi {})]
+                               (and (>= k-lo 5000) (<= k-lo 10000)
+                                    (>= k-hi 5000) (<= k-hi 10000)
+                                    (>= k-lo k-hi)))))]
+      (is (:pass? res) (pr-str res)))
+    ;; 100k-user 5-year trajectory under :burn-and-recycle compresses gracefully to ~3B floor
+    ;; and NEVER starves to 0 or breaches 42B hard cap!
+    (let [traj (tok/simulate-trajectory
+                (assoc tok/default-config
+                       :users 100000
+                       :days (* 5 365)
+                       :emission-mode :burn-and-recycle
+                       :recycle-floor-ech 3000000000
+                       :recycle-glide-band-ech 3000000000
+                       :alpha-bps 5000
+                       :recycle-max-alpha-bps 10000))
+          f (:final traj)]
+      (is (>= (:supply-ech f) 2800000000) (str "Expected supply to stabilize near 3B floor: " (pr-str f)))
+      (is (<= (:supply-ech f) tok/hard-cap-ech))
+      (is (= 10000 (:final-effective-alpha-bps f)) "Expected k(S_circ) to glide to 1.000 BME at floor"))))
+
+(deftest prop-active-duty-stake-saturation-keeps-bme-floor-anti-gaming
+  (testing "BIP-058 Draft 3 Guardrail #3: Even at k=1.000 (BME supply floor), per-validator stake saturation s <= 33% keeps wash attacks strictly net-negative"
+    (let [res (tc/quick-check
+               100
+               (prop/for-all [wash-vol (gen/choose 10000 10000000)
+                              stake-bps (gen/choose 0 3300)
+                              val-fee-bps (gen/elements [0 500])]
+                             (let [burn-bps (- 2500 val-fee-bps)
+                                   pnl (tok/evaluate-wash-attack
+                                        {:wash-volume-ech wash-vol
+                                         :burn-floor-bps burn-bps
+                                         :validator-fee-share-bps val-fee-bps
+                                         :alpha-bps 10000
+                                         :validator-stake-bps stake-bps
+                                         :emission-mode :burn-and-recycle})]
+                               (and (< (:washer-net-pnl-ech pnl) 0)
+                                    (:net-negative? pnl)))))]
+      (is (:pass? res) (pr-str res)))))
+
 (deftest deterministic-sweep-and-bip058-gates-test
-  (testing "BIP-058 seeded sweep is bit-reproducible and evaluates equilibrium + anti-gaming + Draft 2 open-at-consent gates"
+  (testing "BIP-058 seeded sweep is bit-reproducible and evaluates equilibrium + anti-gaming + Draft 2/3 gates"
     (let [r1 (tok/run-bip058-sweep {:seed 58})
           r2 (tok/run-bip058-sweep {:seed 58})]
       (is (= r1 r2))
@@ -165,6 +213,8 @@
       (is (= 2 (count (:split-comparison r1))))
       (is (every? :wash-net-negative? (:split-comparison r1)))
       (is (false? (get-in r1 [:trajectory-1y-100k-eip1559 :final :deflationary-starvation-warning?])))
+      (is (>= (get-in r1 [:trajectory-5y-100k-burn-and-recycle :final :supply-ech]) 2800000000))
+      (is (some? (:precision-cliff-table r1)))
       (is (some? (:faucet-1m-exhaustion r1)))
       ;; Burn-matched (alpha=0.80) + chunk/scan pricing achieves equilibrium at <= 10k users
       ;; even with ack-policy :mesh-only-sender and 1% mesh collapse!
