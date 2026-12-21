@@ -100,9 +100,11 @@
               :sentinel-help-rc (:exit r3)}}))
 
 (defn run-probe-canary-acl
-  "Track B (`S-CANARY-ACL`, `lumen-0198` ratchet): fetches `config/devnet/canary.edn`
-   and asserts unauthenticated `HEAD /artifact/v1/blob/<light-node-cid>` returns HTTP 200
-   across all configured relays."
+  "Track B (`S-CANARY-ACL`, `lumen-0198` + `FIX-PUBLIC-CHUNK-MANIFEST-BLOB-ACL` `6b83c0f` ratchet):
+   Fetches `config/devnet/canary.edn` and verifies unauthenticated public blob access across all
+   configured relays. When `:light-node-manifest-cid` is present (zero-scp BIP-017a chunked
+   release), verifies `GET /artifact/v1/blob/<manifest-cid>` == 200 AND `HEAD` on first + last
+   chunk CIDs == 200 across all relays; otherwise verifies `HEAD /artifact/v1/blob/<light-node-cid>` == 200."
   [{:keys [relays http-get-fn http-head-fn timeout-ms]
     :or {relays default-relays timeout-ms 10000}}]
   (let [t0 (System/nanoTime)
@@ -112,21 +114,63 @@
         parsed (when (:ok? ptr-resp)
                  (try (edn/read-string (:body ptr-resp)) (catch Exception _ nil)))
         cid (:light-node-cid parsed)
-        blob-checks (if (string? cid)
-                      (mapv (fn [base]
-                              (assoc (head! (str base "/artifact/v1/blob/" cid) timeout-ms)
-                                     :relay base))
-                            relays)
-                      [])
-        ok? (boolean (and (string? cid)
-                          (seq blob-checks)
-                          (every? :ok? blob-checks)))
+        manifest-cid (:light-node-manifest-cid parsed)
+        chunked? (and (string? manifest-cid) (not (str/blank? manifest-cid)))
+        result
+        (if chunked?
+          (let [man-resps (mapv (fn [base]
+                                  (assoc (get! (str base "/artifact/v1/blob/" manifest-cid) timeout-ms)
+                                         :relay base))
+                                relays)
+                first-ok-body (:body (first (filter :ok? man-resps)))
+                manifest-map (when first-ok-body
+                               (try (json/read-str first-ok-body) (catch Exception _ nil)))
+                chunks (when (map? manifest-map) (get manifest-map "chunks"))
+                probe-cids (when (and (sequential? chunks) (seq chunks))
+                             (let [c0 (get (first chunks) "cid")
+                                   cn (get (last chunks) "cid")]
+                               (vec (distinct (filter #(and (string? %) (not (str/blank? %))) [c0 cn])))))
+                relay-checks
+                (mapv (fn [mresp]
+                        (let [base (:relay mresp)
+                              c-checks (if (seq probe-cids)
+                                         (mapv (fn [ccid]
+                                                 (assoc (head! (str base "/artifact/v1/blob/" ccid) timeout-ms)
+                                                        :cid ccid))
+                                               probe-cids)
+                                         [])]
+                          {:relay base
+                           :manifest-status (:status mresp)
+                           :chunk-checks c-checks
+                           :ok? (boolean (and (:ok? mresp)
+                                              (seq c-checks)
+                                              (every? :ok? c-checks)))}))
+                      man-resps)]
+            {:mode :chunk-manifest
+             :light-node-manifest-cid manifest-cid
+             :chunk-count (if (sequential? chunks) (count chunks) 0)
+             :relay-checks relay-checks
+             :ok? (boolean (and (seq relay-checks) (every? :ok? relay-checks)))})
+          (let [blob-checks (if (string? cid)
+                              (mapv (fn [base]
+                                      (assoc (head! (str base "/artifact/v1/blob/" cid) timeout-ms)
+                                             :relay base))
+                                    relays)
+                              [])]
+            {:mode :whole-blob
+             :relay-checks blob-checks
+             :ok? (boolean (and (string? cid)
+                                (seq blob-checks)
+                                (every? :ok? blob-checks)))}))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
-    {:status (if ok? :pass :fail)
-     :behavioral? true
-     :duration-ms dur-ms
-     :light-node-cid cid
-     :relay-checks blob-checks}))
+    (cond-> {:status (if (:ok? result) :pass :fail)
+             :behavioral? true
+             :duration-ms dur-ms
+             :mode (:mode result)
+             :light-node-cid cid
+             :relay-checks (:relay-checks result)}
+      chunked? (assoc :light-node-manifest-cid manifest-cid
+                      :chunk-count (:chunk-count result)))))
 
 (defn run-probe-onboard-welcome-offline
   "Track B (`S-ONBOARD-WELCOME`): spins up an isolated throwaway `--state-dir`

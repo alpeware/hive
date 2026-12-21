@@ -207,3 +207,29 @@
       (is (true? (:ok? res)) (pr-str res))
       (is (empty? (:breaches res)))
       (is (<= (double (get-in res [:metrics :node-heap-used-mib])) 384.0)))))
+
+(deftest test-v16-chunk-manifest-canary-acl-ratchet
+  (testing "v1.6 zero-scp BIP-017a chunk-manifest canary passes when manifest + first/last chunks return 200 (even when whole-blob returns 404)"
+    (let [manifest-json "{\"artifact_name\":\"bitecho-light-node.cjs\",\"chunk_size\":196608,\"chunks\":[{\"cid\":\"chunk0cid\",\"index\":0,\"size\":196608},{\"cid\":\"chunk16cid\",\"index\":16,\"size\":12345}]}"
+          chunk-get (fn [url _]
+                      (cond
+                        (str/ends-with? url "/config/devnet/canary.edn")
+                        {:ok? true :status 200 :body "{:light-node-cid \"whole404\" :light-node-manifest-cid \"man123\"}"}
+                        (str/ends-with? url "/artifact/v1/blob/man123")
+                        {:ok? true :status 200 :body manifest-json}
+                        :else {:ok? false :status 404 :body "not-found"}))
+          ok-head (fn [url _]
+                    (if (or (str/ends-with? url "/chunk0cid")
+                            (str/ends-with? url "/chunk16cid"))
+                      {:ok? true :status 200}
+                      {:ok? false :status 404}))
+          chunk-403-head (fn [url _]
+                           (if (str/ends-with? url "/chunk0cid")
+                             {:ok? false :status 403}
+                             {:ok? true :status 200}))
+          pass-res (suite/run-probe-canary-acl {:http-get-fn chunk-get :http-head-fn ok-head})
+          fail-res (suite/run-probe-canary-acl {:http-get-fn chunk-get :http-head-fn chunk-403-head})]
+      (is (= :pass (:status pass-res)) (pr-str pass-res))
+      (is (= :chunk-manifest (:mode pass-res)))
+      (is (= "man123" (:light-node-manifest-cid pass-res)))
+      (is (= :fail (:status fail-res)) (pr-str fail-res)))))
