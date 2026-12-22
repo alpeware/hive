@@ -52,7 +52,8 @@
                     "src/bitecho/index/datalog.cljc"
                     "src/bitecho/shell/acme.clj"
                     "src/bitecho/shell/http.clj"
-                    "src/bitecho/shell/infra.clj"]}
+                    "src/bitecho/shell/infra.clj"
+                    "src/bitecho/shell/tracker_fold.clj"]}
 
    :s-canary-acl
    {:id :s-canary-acl
@@ -168,6 +169,7 @@
                     "src/bitecho/transport/rpc.cljc"
                     "src/bitecho/transport/peer_rpc.cljc"
                     "src/bitecho/core/protocol/relay.cljc"
+                    "src/bitecho/core/transport_disco.cljc"
                     "src/bitecho/defense/core.cljc"]}})
 
 (defn- path-matches-scenario?
