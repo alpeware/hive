@@ -7,7 +7,9 @@
      and explicit `:soak-probe` labeling (never touches `devnet.bitecho.org`)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config.flags :as flags]
+            [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -906,8 +908,100 @@
     (catch Exception e
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
+(defn run-track-a-n1-compat
+  "Track A behavioral scenario (`:s-n1-compat`, `N1-COMPAT-LIVE-INT-SCENARIO`):
+   Verifies mixed-version N/N-1 HTTP read/blob auth, Wave 9 -> Wave 10B-r2 narrow v1 fallback,
+   anti-downgrade `auth_v2: true` & cold-boot `503 server-epoch-unsynced` fail-closed guard,
+   behind-head client epoch nonce retention, and v1/v2 relay poll auth dual-accept parity."
+  [{:keys [seed] :or {seed 20261222}}]
+  (try
+    (let [kp (crypto/generate-keypair (str "hive-n1-compat-" seed))
+          pk (str/lower-case (basalt/bytes->hex (:public kp)))
+          sk (:private kp)
+          now-ms 1797951000000
+          srv-ep 336450
+          sample-cid (apply str (repeat 64 "b"))
+          w9-fb-ok? (boolean
+                     (and (true? (core-infra/should-fallback-http-auth-v1?
+                                  {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"}))
+                          (true? (core-infra/should-fallback-http-auth-v1?
+                                  {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-read-timestamp\"}"}))
+                          (true? (core-infra/should-fallback-http-auth-v1?
+                                  {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-blob-timestamp\"}"}))))
+          w10-anti-ok? (boolean
+                        (and (false? (core-infra/should-fallback-http-auth-v1?
+                                      {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"auth_v2\":true}"}))
+                             (false? (core-infra/should-fallback-http-auth-v1?
+                                      {:kind :read :status 503 :body-str "{\"ok\":false,\"error\":\"server-epoch-unsynced\"}"}))
+                             (false? (core-infra/should-fallback-http-auth-v1?
+                                      {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-blob-epoch\"}"}))))
+          r-v2-hdrs (core-infra/sign-http-read-auth
+                     sk pk {:method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
+                            :timestamp-ms now-ms :epoch srv-ep :nonce "n1-r-v2"})
+          r-v1-hdrs (core-infra/sign-http-read-auth
+                     sk pk {:method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
+                            :timestamp-ms now-ms :epoch srv-ep :nonce "n1-r-v1" :force-v1? true})
+          b-v2-hdrs (core-infra/sign-http-blob-auth sk pk sample-cid now-ms {:epoch srv-ep})
+          b-v1-hdrs (core-infra/sign-http-blob-auth sk pk sample-cid now-ms {:epoch srv-ep :force-v1? true})
+          r-v2-ver (core-infra/verify-http-read-auth
+                    {:pubkey (get r-v2-hdrs "X-Bitecho-Pubkey")
+                     :sig-hex (get r-v2-hdrs "X-Bitecho-Read-Sig")
+                     :epoch-str (get r-v2-hdrs "X-Bitecho-Read-Epoch")
+                     :nonce (get r-v2-hdrs "X-Bitecho-Read-Nonce")
+                     :method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
+                     :now-ms (+ now-ms 86400000) :server-epoch srv-ep})
+          r-v1-ver (core-infra/verify-http-read-auth
+                    {:pubkey (get r-v1-hdrs "X-Bitecho-Pubkey")
+                     :sig-hex (get r-v1-hdrs "X-Bitecho-Read-Sig")
+                     :ts-str (get r-v1-hdrs "X-Bitecho-Read-Ts")
+                     :nonce (get r-v1-hdrs "X-Bitecho-Read-Nonce")
+                     :method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
+                     :now-ms now-ms :server-epoch srv-ep})
+          b-v2-ver (core-infra/verify-http-blob-auth
+                    {:pubkey (get b-v2-hdrs "X-Bitecho-Pubkey")
+                     :sig-hex (get b-v2-hdrs "X-Bitecho-Blob-Sig")
+                     :epoch-str (get b-v2-hdrs "X-Bitecho-Blob-Epoch")
+                     :cid sample-cid :now-ms (+ now-ms 86400000) :server-epoch srv-ep})
+          b-v1-ver (core-infra/verify-http-blob-auth
+                    {:pubkey (get b-v1-hdrs "X-Bitecho-Pubkey")
+                     :sig-hex (get b-v1-hdrs "X-Bitecho-Blob-Sig")
+                     :ts-str (get b-v1-hdrs "X-Bitecho-Blob-Ts")
+                     :cid sample-cid :now-ms now-ms :server-epoch srv-ep})
+          http-dual-ok? (boolean
+                         (and (true? (:ok? r-v2-ver)) (= :v2 (:auth-version r-v2-ver))
+                              (true? (:ok? r-v1-ver)) (= :v1 (:auth-version r-v1-ver))
+                              (true? (:ok? b-v2-ver)) (= :v2 (:auth-version b-v2-ver))
+                              (true? (:ok? b-v1-ver)) (= :v1 (:auth-version b-v1-ver))))
+          n1 (core-infra/check-and-record-http-read-nonce
+              {} {:reader pk :nonce "behind-ep" :auth-version :v2
+                  :epoch (- srv-ep 180) :server-epoch srv-ep :max-skew-epochs 180 :max-nonces 1})
+          n2 (core-infra/check-and-record-http-read-nonce
+              (:nonces n1) {:reader pk :nonce "behind-ep" :auth-version :v2
+                            :epoch (- srv-ep 180) :server-epoch (inc srv-ep) :max-skew-epochs 180 :max-nonces 1})
+          nonce-ok? (boolean (and (true? (:ok? n1)) (false? (:ok? n2)) (= :http-read-nonce-replayed (:error n2))))
+          rst (relay/init-relay-state)
+          p-v2-req {:pubkey pk :since-seq 0 :poll-epoch srv-ep :nonce "p-v2"}
+          p-v1-req {:pubkey pk :since-seq 0 :timestamp-ms now-ms :nonce "p-v1"}
+          p-v2-sig (relay/sign-poll-request sk p-v2-req)
+          p-v1-sig (relay/sign-poll-request sk p-v1-req)
+          pv2-res (relay/verify-poll-request rst (assoc p-v2-req :signature p-v2-sig :current-epoch srv-ep :now-ms (+ now-ms 86400000)))
+          pv1-res (relay/verify-poll-request rst (assoc p-v1-req :signature p-v1-sig :current-epoch srv-ep :now-ms now-ms))
+          poll-dual-ok? (boolean
+                         (and (true? (:ok? pv2-res)) (= :v2 (:auth-version pv2-res))
+                              (true? (:ok? pv1-res)) (= :v1 (:auth-version pv1-res))))
+          ok? (and w9-fb-ok? w10-anti-ok? http-dual-ok? nonce-ok? poll-dual-ok?)]
+      {:status (if ok? :pass :fail)
+       :behavioral? true
+       :checks {:wave9-n1-fallback-ok? w9-fb-ok?
+                :wave10-anti-downgrade-ok? w10-anti-ok?
+                :http-read-blob-dual-accept-ok? http-dual-ok?
+                :behind-head-nonce-ok? nonce-ok?
+                :relay-poll-dual-accept-ok? poll-dual-ok?}})
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1.4 (Track A + Behavioral Track B + Fleet Telemetry + optional
+  "Executes Scenario Suite v1.8 (Track A + Behavioral Track B + Fleet Telemetry + optional
    `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
   [{:keys [mode touched-paths light-node-bin state-dir relays twin-review shrinkage-delta
            require-shrinkage? elapsed-min elapsed-epochs exec-fn http-get-fn http-get-bytes-fn
@@ -921,6 +1015,7 @@
         s-cell (run-track-a-cell-shadow-parity {:seed seed})
         s-env2 (run-track-a-envelope-v2-mixed {:seed seed})
         s-faucet (run-track-a-faucet-dac {:seed seed})
+        s-n1 (run-track-a-n1-compat {:seed seed})
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
@@ -932,6 +1027,7 @@
                           :s-cell-shadow-parity s-cell
                           :s-envelope-v2-mixed s-env2
                           :s-faucet-dac s-faucet
+                          :s-n1-compat s-n1
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
                           :s-onboard-welcome s-onb
@@ -949,7 +1045,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.7"
+    {:suite-version "soak-suite-v1.8"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

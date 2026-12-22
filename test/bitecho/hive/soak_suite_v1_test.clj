@@ -253,3 +253,14 @@
       (is (true? (get-in res [:summary :s5-mix-4-ok?])))
       (is (true? (get-in res [:summary :s5-mix-5-ok?])))
       (is (= 12 (get-in res [:summary :golden-vectors-passed]))))))
+
+(deftest test-v18-n1-mixed-version-compat-scenario-test
+  (testing "Track A :s-n1-compat verifies Wave 9 N-1 fallback, Wave 10B-r2 auth_v2/503 anti-downgrade, behind-head nonce retention & v1/v2 relay poll parity"
+    (let [res (suite/run-track-a-n1-compat {:seed 20261222})]
+      (is (= :pass (:status res)) (pr-str res))
+      (is (true? (:behavioral? res)))
+      (is (true? (get-in res [:checks :wave9-n1-fallback-ok?])))
+      (is (true? (get-in res [:checks :wave10-anti-downgrade-ok?])))
+      (is (true? (get-in res [:checks :http-read-blob-dual-accept-ok?])))
+      (is (true? (get-in res [:checks :behind-head-nonce-ok?])))
+      (is (true? (get-in res [:checks :relay-poll-dual-accept-ok?]))))))

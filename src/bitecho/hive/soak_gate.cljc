@@ -170,7 +170,23 @@
                     "src/bitecho/transport/peer_rpc.cljc"
                     "src/bitecho/core/protocol/relay.cljc"
                     "src/bitecho/core/transport_disco.cljc"
-                    "src/bitecho/defense/core.cljc"]}})
+                    "src/bitecho/defense/core.cljc"]}
+
+   :s-n1-compat
+   {:id :s-n1-compat
+    :track :track-a
+    :title "Mixed-version N/N-1 HTTP read/blob & relay poll compatibility, anti-downgrade auth_v2 & cold-boot 503"
+    :ratchet-ref "N1-COMPAT-LIVE-INT-SCENARIO"
+    :path-prefixes ["src/bitecho/core/infra.cljc"
+                    "src/bitecho/core/protocol/relay.cljc"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/node_main.cljs"
+                    "src/bitecho/browser_main.cljs"
+                    "src/bitecho/shell/light_node.clj"
+                    "src/bitecho/shell/tracker_fold.clj"
+                    "src/bitecho/shell/http.clj"
+                    "src/bitecho/observability/core.cljc"
+                    "src/bitecho/observability/telemetry_archive.cljc"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
