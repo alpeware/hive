@@ -895,6 +895,7 @@
         r (run! "node" "--expose-gc" "-e" js)
         parsed (when (= 0 (:exit r))
                  (try (json/read-str (str/trim (str (:out r)))) (catch Exception _ nil)))
+        _ (System/gc)
         rt (Runtime/getRuntime)
         jvm-heap-mib (/ (double (- (.totalMemory rt) (.freeMemory rt))) (* 1024.0 1024.0))
         metrics {:node-heap-used-mib (get parsed "heap_mib")

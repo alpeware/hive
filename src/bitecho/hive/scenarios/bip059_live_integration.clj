@@ -207,7 +207,7 @@
    -> `ctl get --sync` byte-exact CID -> `seq+1` update -> `ctl get --sync` freshness."
   [{:keys [light-node-bin state-dir subnet path run-id exec-fn]
     :or {subnet "bitecho.org/dev"
-         path "soak/bip059-live-int-probe.edn"}}]
+         path "patches/soak-bip059-live-int-probe.edn"}}]
   (let [t0 (System/nanoTime)
         run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
         rid (or run-id (str "live-int-" (System/currentTimeMillis)))
@@ -225,7 +225,7 @@
         (with-open [os (io/output-stream f2)] (.write os b2))
         (let [put1 (run! "ctl" "--state-dir" state-dir "put"
                          "--subnet" subnet "--path" path
-                         "--file" (.getAbsolutePath f1) "--media-type" "application/edn")
+                         "--file" (.getAbsolutePath f1))
               get1 (when (= 0 (:exit put1))
                      (run! "ctl" "--state-dir" state-dir "get"
                            "--subnet" subnet "--path" path "--sync" "--out" (.getAbsolutePath o1)))
@@ -236,7 +236,7 @@
               put2 (when got1-ok?
                      (run! "ctl" "--state-dir" state-dir "put"
                            "--subnet" subnet "--path" path
-                           "--file" (.getAbsolutePath f2) "--media-type" "application/edn"))
+                           "--file" (.getAbsolutePath f2)))
               get2 (when (= 0 (:exit put2))
                      (run! "ctl" "--state-dir" state-dir "get"
                            "--subnet" subnet "--path" path "--sync" "--out" (.getAbsolutePath o2)))
@@ -293,8 +293,13 @@
                         (get! (str (first endpoints) "/artifact/v1/blob/" manifest-cid) timeout-ms))
         chunk-cids (when (:ok? manifest-resp)
                      (try
-                       (let [mm (edn/read-string (:body manifest-resp))]
-                         (vec (or (:chunks mm) (:chunk-cids mm) [])))
+                       (let [body (str/trim (str (:body manifest-resp)))]
+                         (if (str/starts-with? body "{")
+                           (let [jm (json/read-str body)
+                                 chs (get jm "chunks")]
+                             (vec (keep #(if (map? %) (get % "cid") (when (string? %) %)) chs)))
+                           (let [mm (edn/read-string body)]
+                             (vec (or (:chunks mm) (:chunk-cids mm) [])))))
                        (catch Exception _ [])))
         sample-chunks (when (seq chunk-cids)
                         (vec (distinct [(first chunk-cids) (last chunk-cids)])))
@@ -349,8 +354,8 @@
   "LIVE-INT-4: Fires live signed ML-DSA-65 Envelope v2 + 6 adversarial negative probes
    against `relay/relay/v1/send`, verifying fail-closed rejection (< 500) and continuous
    fleet finalization."
-  [{:keys [relay http-get-fn http-post-fn timeout-ms]
-    :or {relay (first default-relays) timeout-ms 10000}}]
+  [{:keys [relay http-get-fn http-post-fn timeout-ms require-env2-positive?]
+    :or {relay (first default-relays) timeout-ms 10000 require-env2-positive? false}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn http-get-string)
         post! (or http-post-fn http-post-bytes)
@@ -425,7 +430,8 @@
                  :required-probe-ids (mapv first neg-specs)
                  :epoch-before ep-before
                  :epoch-after ep-after})
-        env2-live? (boolean (get-in sz-before [:envelope-v2 :read-enabled?]))
+        env2-live? (or (true? require-env2-positive?)
+                       (boolean (get-in sz-before [:envelope-v2 :read-enabled?])))
         pos-parsed (try (when (string? (:body pos-resp)) (json/read-str (:body pos-resp))) (catch Exception _ nil))
         pos-ok? (if env2-live?
                   (and (= 200 (:status pos-resp)) (true? (get pos-parsed "ok")))
@@ -540,12 +546,13 @@
 (defn run-bip059-live-integration!
   "Runs all 6 BIP-059 live-network integration scenarios (`LIVE-INT-1..6`) and returns
    the evaluated verdict map plus rendered Markdown report."
-  [{:keys [wave-sha light-node-bin state-dir relays endpoints timeout-ms
+  [{:keys [wave-sha light-node-bin state-dir relays endpoints timeout-ms require-env2-positive?
            exec-fn http-get-fn http-get-bytes-fn http-head-fn http-post-fn]
     :or {wave-sha "live"
          relays default-relays
          endpoints default-fleet-endpoints
-         timeout-ms 10000}}]
+         timeout-ms 10000
+         require-env2-positive? false}}]
   (let [bin (or light-node-bin (soak/default-light-node-bin))
         sd (or state-dir (str (System/getProperty "user.home") "/.bitecho/light-node"))
         r1 (run-live-int-1-fleet-parity {:relays relays :http-get-fn http-get-fn :timeout-ms timeout-ms})
@@ -560,7 +567,8 @@
         r4 (run-live-int-4-envelope-v2-relay {:relay (first relays)
                                               :http-get-fn http-get-fn
                                               :http-post-fn http-post-fn
-                                              :timeout-ms timeout-ms})
+                                              :timeout-ms timeout-ms
+                                              :require-env2-positive? require-env2-positive?})
         r5 (run-live-int-5-cli-and-cursor {:light-node-bin bin
                                            :state-dir sd
                                            :expected-binary-sha256 expected-sha
@@ -579,11 +587,13 @@
     (assoc verdict :markdown-report (li/render-markdown-report verdict))))
 
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive]`"
   [& args]
   (let [wave-sha (or (first args) "live")
         out-path (second args)
-        res (run-bip059-live-integration! {:wave-sha wave-sha})]
+        req-env2? (boolean (some #{"--require-env2-positive"} args))
+        res (run-bip059-live-integration! {:wave-sha wave-sha
+                                           :require-env2-positive? req-env2?})]
     (when out-path
       (spit out-path (:markdown-report res)))
     (println (:markdown-report res))
