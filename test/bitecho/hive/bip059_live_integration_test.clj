@@ -83,4 +83,24 @@
                                                    :expected-binary-sha256 sha
                                                    :exec-fn exec-fn})]
       (is (= :pass (:status r)))
-      (is (true? (get-in r [:details :bin-match?]))))))
+      (is (true? (get-in r [:details :bin-match?])))))
+  (testing "LIVE-INT-5 fails closed when ctl status security_flags reports env2_emit=true"
+    (let [sha "959dc453351a1888d345c4aad5b4874c958d49b94f839ccf55faf59006e8a704"
+          exec-fn (fn [& args]
+                    (let [av (vec args)]
+                      (cond
+                        (some #{"--require-pqc=0" "--envelope-v2-emit=yes" "fasle" "-5" "--after-cursor" "--autonomous=0"} av)
+                        {:exit 1 :out "invalid-cli-flag" :err ""}
+                        (some #{"status"} av)
+                        {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha
+                                                       "security_flags" {"env2_read" true "env2_emit" true
+                                                                         "env2_pin_enforce" false "env2_pin_persist" false}}) :err ""}
+                        (some #{"wait-event"} av)
+                        {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
+                        :else {:exit 1 :out "" :err "unexpected"})))
+          r (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
+                                                   :state-dir "/tmp/fake"
+                                                   :expected-binary-sha256 sha
+                                                   :exec-fn exec-fn})]
+      (is (= :fail (:status r)))
+      (is (false? (get-in r [:details :sf-holds-ok?]))))))

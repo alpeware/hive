@@ -168,12 +168,16 @@
          :validator-pqc-qc-ready? (boolean (get sf "validator_pqc_qc_ready"))
          :cell-shadow-active? (boolean (and (map? cs)
                                             (not (#{"disabled" nil false} (get cs "mode")))))
-         :envelope-v2 (when (map? e2)
-                        {:read-enabled? (boolean (or (get e2 "read_enabled") (get e2 "env2_read")))
-                         :emit-enabled? (boolean (or (get e2 "emit_enabled") (get e2 "env2_emit")))
-                         :pin-enforce? (boolean (or (get e2 "pin_enforce") (get e2 "env2_pin_enforce")))
-                         :pin-persist? (boolean (or (get e2 "pin_persist") (get e2 "env2_pin_persist")))
-                         :tx-v2 (long (or (get e2 "tx_v2") (get e2 "env2_tx") 0))})})
+         :envelope-v2 (let [src (cond
+                                  (map? e2) e2
+                                  (or (contains? sf "env2_read") (contains? sf "env2_emit")) sf
+                                  :else nil)]
+                        (when src
+                          {:read-enabled? (boolean (or (get src "read_enabled") (get src "env2_read")))
+                           :emit-enabled? (boolean (or (get src "emit_enabled") (get src "env2_emit")))
+                           :pin-enforce? (boolean (or (get src "pin_enforce") (get src "env2_pin_enforce")))
+                           :pin-persist? (boolean (or (get src "pin_persist") (get src "env2_pin_persist")))
+                           :tx-v2 (long (or (get src "tx_v2") (get src "env2_tx") 0))}))})
       (catch Exception e
         {:ok? false :relay base :error (.getMessage e)}))))
 
@@ -476,25 +480,36 @@
         bin-match? (or (nil? expected-binary-sha256)
                        (= (str/lower-case (str expected-binary-sha256))
                           (str/lower-case (str bin-sha))))
+        sf (get st-json "security_flags")
+        sf-env2-present? (and (map? sf) (or (contains? sf "env2_read") (contains? sf "env2_emit")))
+        sf-holds-ok? (if sf-env2-present?
+                       (and (true? (get sf "env2_read"))
+                            (false? (get sf "env2_emit"))
+                            (false? (get sf "env2_pin_enforce"))
+                            (false? (get sf "env2_pin_persist")))
+                       true)
         st-ok? (and (= 0 (:exit st-res))
                     (true? (get st-json "ok"))
                     (true? (get st-json "connected"))
                     (= "open" (get st-json "phase"))
-                    bin-match?)
+                    bin-match?
+                    sf-holds-ok?)
         we-res (run! "ctl" "--state-dir" state-dir "wait-event" "--cursor" "0" "--timeout-ms" "1500")
         we-ok? (= 0 (:exit we-res))
         ok? (and all-neg-ok? st-ok? we-ok?)
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
      :duration-ms dur-ms
-     :summary (format "neg=%d/%d status=%s bin-match=%s wait-event=%s"
+     :summary (format "neg=%d/%d status=%s bin-match=%s env2-holds-ok=%s wait-event=%s"
                       (count (filter :ok? neg-results)) (count neg-results)
-                      st-ok? bin-match? we-ok?)
+                      st-ok? bin-match? sf-holds-ok? we-ok?)
      :details {:neg-results neg-results
                :status-ok? st-ok?
                :binary-sha256 bin-sha
                :expected-binary-sha256 expected-binary-sha256
                :bin-match? bin-match?
+               :sf-env2-present? sf-env2-present?
+               :sf-holds-ok? sf-holds-ok?
                :wait-event-ok? we-ok?}}))
 
 (defn run-live-int-6-tracker-fold
