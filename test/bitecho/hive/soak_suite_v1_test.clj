@@ -299,3 +299,29 @@
       (is (= 145.0 (get-in sustained-res [:telemetry :event-loop-lag-p95-ms])))
       (is (empty? (:lag-blip-suppressed-relays sustained-res)))
       (is (= 140.0 (get-in fail-recheck-res [:telemetry :event-loop-lag-p95-ms]))))))
+
+(deftest test-wave16b-bip058-devnet-cutover-and-genesis-scenarios-test
+  (testing "Track A :s-bip058-devnet-cutover verifies atomic epoch-boundary BIP-058 activation with zero balance/supply/escrow loss, zero multi-node digest skew, and fault detection"
+    (let [res (suite/run-track-a-bip058-devnet-cutover {:seed 20261222})]
+      (is (= :pass (:status res)) (pr-str res))
+      (is (true? (:behavioral? res)))
+      (is (true? (get-in res [:checks :staged-ok?])))
+      (is (true? (get-in res [:checks :activated-at-e1?])))
+      (is (true? (get-in res [:checks :zero-balance-loss?])))
+      (is (true? (get-in res [:checks :zero-supply-drift?])))
+      (is (true? (get-in res [:checks :zero-escrow-loss?])))
+      (is (true? (get-in res [:checks :zero-multi-node-skew?])))
+      (is (true? (get-in res [:checks :bip058-economy-active?])))
+      (is (true? (get-in res [:checks :past-epoch-rejected?])))
+      (is (true? (get-in res [:checks :fault-balance-drift-detected?])))))
+
+  (testing "Track A :s-bip058-genesis verifies exact 4.2e15 atomic supply (18.9B custody + 23.1B reserve), MAX_SAFE_INTEGER headroom, and fail-closed 25k/2.5M faucet caps"
+    (let [res (suite/run-track-a-bip058-genesis {:seed 20261222})]
+      (is (= :pass (:status res)) (pr-str res))
+      (is (true? (:behavioral? res)))
+      (is (true? (get-in res [:checks :exact-42b-atomic-ok?])))
+      (is (true? (get-in res [:checks :custody-plus-reserve-exact?])))
+      (is (true? (get-in res [:checks :max-safe-integer-headroom-ok?])))
+      (is (true? (get-in res [:checks :faucet-valid-policy-ok?])))
+      (is (true? (get-in res [:checks :faucet-out-of-bounds-claim-rejected?])))
+      (is (true? (get-in res [:checks :faucet-daily-cap-breach-rejected?]))))))

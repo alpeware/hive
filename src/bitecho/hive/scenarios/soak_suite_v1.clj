@@ -6,6 +6,7 @@
      live `ns1..ns3 /statusz` §7.2 telemetry ceilings) using isolated throwaway `--state-dir`
      and explicit `:soak-probe` labeling (never touches `devnet.bitecho.org`)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
@@ -14,6 +15,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.fressian :as fressian]
             [bitecho.hive.rolling-upgrade-sim :as ru-sim]
@@ -1027,8 +1029,194 @@
     (catch Exception e
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
+(defn run-track-a-bip058-devnet-cutover
+  "Track A (`:s-bip058-devnet-cutover`, Wave 16B): Exercises production `bitecho.deploy.core`
+   (`sign-config-pointer`, `stage-config-pointer`, `apply-epoch-boundary-configs`) across 3
+   deterministic validator nodes staging BIP-058 `:domains :economy` at epoch `E1` without
+   resetting devnet balances/supply/escrows. Verifies zero balance loss, zero supply drift,
+   zero escrow loss, zero multi-node state-digest skew, past-epoch fail-closed rejection, and
+   fault-injected balance drift detection."
+  [{:keys [seed] :or {seed 20261222}}]
+  (try
+    (let [auth-kp (crypto/generate-keypair (str "hive-bip058-cutover-" seed))
+          auth-pk (str/lower-case (basalt/bytes->hex (:public auth-kp)))
+          auth-sk (:private auth-kp)
+          base-ep 340000
+          target-ep (+ base-ep 10)
+          pre-balances {"acc-vector" 319790
+                        "acc-axiom" 49094650
+                        "acc-lumen" 680759
+                        "acc-prism" 3185}
+          pre-supply (apply + (vals pre-balances))
+          pre-escrows {"esc-1" {:amount 5000 :state :locked}}
+          mk-node (fn [nid]
+                    {:node-id nid
+                     :epoch base-ep
+                     :trusted-deploy-authorities [auth-pk]
+                     :balances pre-balances
+                     :total-supply pre-supply
+                     :escrows pre-escrows
+                     :config {:tokenomics-version :v2 :k-bps 1000 :fee-scale-bps 10000}})
+          bip058-economy {:tokenomics-version :v3
+                          :k-base-bps (:k-base-bps config/bip058-testnet-genesis-defaults)
+                          :k-max-bps (:k-max-bps config/bip058-testnet-genesis-defaults)
+                          :treasury-trailing-epochs (:treasury-trailing-epochs config/bip058-testnet-genesis-defaults)
+                          :fee-controller-target-annual-bps (:fee-controller-target-annual-bps config/bip058-testnet-genesis-defaults)
+                          :fee-controller-max-step-bps (:fee-controller-max-step-bps config/bip058-testnet-genesis-defaults)
+                          :fee-controller-deadband-bps (:fee-controller-deadband-bps config/bip058-testnet-genesis-defaults)
+                          :validator-stake-saturation-bps (:validator-stake-saturation-bps config/bip058-testnet-genesis-defaults)
+                          :paid-rpc-split (:paid-rpc-split config/bip058-testnet-genesis-defaults)
+                          :faucet-default-claim-ech (:faucet-default-claim-ech config/bip058-testnet-genesis-defaults)
+                          :faucet-daily-cap-ech (:faucet-daily-cap-ech config/bip058-testnet-genesis-defaults)}
+          raw-ptr {:seq (+ 100 (mod (long seed) 1000))
+                   :network "devnet"
+                   :author-pubkey auth-pk
+                   :activate-at-epoch target-ep
+                   :domains {:economy bip058-economy}
+                   :policy-theta {}}
+          signed-ptr (deploy/sign-config-pointer auth-sk raw-ptr)
+          past-ptr (deploy/sign-config-pointer auth-sk (assoc raw-ptr :seq (inc (:seq raw-ptr)) :activate-at-epoch base-ep))
+          nodes0 (mapv mk-node ["ns1" "ns2" "ns3"])
+          past-res (deploy/stage-config-pointer (first nodes0) past-ptr)
+          past-rej? (and (false? (:ok? past-res)) (= :config-pointer-past-epoch (:error past-res)))
+          staged-results (mapv #(deploy/stage-config-pointer % signed-ptr) nodes0)
+          staged-ok? (every? :ok? staged-results)
+          activated-results (mapv #(deploy/apply-epoch-boundary-configs (:state %) target-ep) staged-results)
+          post-states (mapv :state activated-results)
+          digests (mapv (fn [st]
+                          (deploy/sha256-hex {:epoch (:epoch st)
+                                              :active-config-hash (:active-config-hash st)
+                                              :balances (:balances st)
+                                              :total-supply (:total-supply st)
+                                              :escrows (:escrows st)
+                                              :config (:config st)}))
+                        post-states)
+          st0 (first post-states)
+          activated-at-e1? (and (every? #(= (:config-hash signed-ptr) (:active-config-hash %)) post-states)
+                                (every? #(empty? (:staged-config-pointers %)) post-states))
+          bip058-active? (and (= :v3 (get-in st0 [:config :tokenomics-version]))
+                              (= 5000 (get-in st0 [:config :k-base-bps]))
+                              (= 9900 (get-in st0 [:config :k-max-bps]))
+                              (= 168 (get-in st0 [:config :treasury-trailing-epochs]))
+                              (= 3300 (get-in st0 [:config :validator-stake-saturation-bps]))
+                              (= 2500 (get-in st0 [:config :paid-rpc-split :burn-bps]))
+                              (= 0 (get-in st0 [:config :paid-rpc-split :validator-bps]))
+                              (= 25000 (get-in st0 [:config :faucet-default-claim-ech]))
+                              (= 2500000 (get-in st0 [:config :faucet-daily-cap-ech])))
+          cons-ev (sg/evaluate-bip058-cutover-conservation
+                   {:pre-balances pre-balances
+                    :post-balances (:balances st0)
+                    :pre-supply pre-supply
+                    :post-supply (:total-supply st0)
+                    :pre-escrows pre-escrows
+                    :post-escrows (:escrows st0)
+                    :node-digests digests})
+          fault-ev (sg/evaluate-bip058-cutover-conservation
+                    {:pre-balances pre-balances
+                     :post-balances (update (:balances st0) "acc-vector" dec)
+                     :pre-supply pre-supply
+                     :post-supply (:total-supply st0)
+                     :pre-escrows pre-escrows
+                     :post-escrows (:escrows st0)
+                     :node-digests digests})
+          fault-detected? (and (false? (:ok? fault-ev))
+                               (boolean (some #{:balance-drift} (:breaches fault-ev))))
+          ok? (and staged-ok? activated-at-e1? bip058-active? past-rej? (:ok? cons-ev) fault-detected?)]
+      {:status (if ok? :pass :fail)
+       :behavioral? true
+       :checks {:staged-ok? staged-ok?
+                :activated-at-e1? activated-at-e1?
+                :zero-balance-loss? (:zero-balance-loss? cons-ev)
+                :zero-supply-drift? (:zero-supply-drift? cons-ev)
+                :zero-escrow-loss? (:zero-escrow-loss? cons-ev)
+                :zero-multi-node-skew? (:zero-multi-node-skew? cons-ev)
+                :bip058-economy-active? bip058-active?
+                :past-epoch-rejected? past-rej?
+                :fault-balance-drift-detected? fault-detected?}})
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
+(defn run-track-a-bip058-genesis
+  "Track A (`:s-bip058-genesis`, Wave 16B): Boots isolated BIP-058 testnet genesis from
+   production `bitecho.config/bip058-testnet-genesis-defaults` & `bitecho.core.protocol.faucet`,
+   verifying exact `4.2e15` atomic supply (`18.9B` custody + `23.1B` conditional reserve,
+   `2 * 4.2e15 < Number.MAX_SAFE_INTEGER`) and fail-closed `25k/claim` + `2.5M/day` faucet caps."
+  [{:keys [seed] :or {seed 20261222}}]
+  (try
+    (let [g config/bip058-testnet-genesis-defaults
+          hard-cap-ech (long (:hard-cap-ech g))
+          sub-units (long (:sub-units-per-ech g))
+          hard-cap-atomic (long (:hard-cap-atomic g))
+          max-safe (long (:max-safe-integer g))
+          custody-parts (+ (long (:genesis-bootstrap-ech g))
+                           (long (:genesis-team-ech g))
+                           (long (:genesis-partners-ech g))
+                           (long (:genesis-ecosystem-ech g)))
+          custody-ech (long (:genesis-custody-ech g))
+          reserve-ech (long (:conditional-reserve-genesis-ech g))
+          exact-42b-ok? (and (= 42000000000 hard-cap-ech)
+                             (= 100000 sub-units)
+                             (= 4200000000000000 hard-cap-atomic)
+                             (= (* hard-cap-ech sub-units) hard-cap-atomic))
+          custody-plus-reserve-ok? (and (= 18900000000 custody-ech)
+                                        (= custody-parts custody-ech)
+                                        (= 23100000000 reserve-ech)
+                                        (= hard-cap-ech (+ custody-ech reserve-ech)))
+          max-safe-ok? (and (= 9007199254740991 max-safe)
+                            (< (* 2 hard-cap-atomic) max-safe))
+          valid-pol (faucet/validate-bip058-faucet-policy
+                     {:drip-amount-ech (:faucet-default-claim-ech g)
+                      :daily-drip-cap-ech (:faucet-daily-cap-ech g)
+                      :spend-dac-max-cap-ech (:faucet-default-claim-ech g)
+                      :daily-spend-dac-cap-ech (:faucet-daily-cap-ech g)
+                      :epochs-per-day (:faucet-epochs-per-day g)})
+          bad-claim-hi (faucet/validate-bip058-faucet-policy {:drip-amount-ech 50001})
+          bad-claim-lo (faucet/validate-bip058-faucet-policy {:drip-amount-ech 9999})
+          bad-daily-cap (faucet/validate-bip058-faucet-policy
+                         {:daily-drip-cap-ech (inc (long (:faucet-custody-ech g)))})
+          ;; Behavioral claim-budget check via production faucet/issue-faucet-challenge + reduce-faucet-claim
+          daily-cap (long (:faucet-daily-cap-ech g))
+          claim-ech (long (:faucet-default-claim-ech g))
+          claimant-kp (crypto/generate-keypair (str "hive-bip058-genesis-" seed))
+          claimant-pk (str/lower-case (basalt/bytes->hex (:public claimant-kp)))
+          st0 (faucet/init-faucet-state {:network-uri (:network-uri g)
+                                         :drip-amount-ech claim-ech
+                                         :daily-drip-cap-ech daily-cap
+                                         :epochs-per-day (:faucet-epochs-per-day g)
+                                         :enforce-bip058-bounds? true})
+          ch-res (faucet/issue-faucet-challenge st0 {:nonce (str "bip058-gen-" seed)
+                                                     :network-uri (:network-uri g)} 1000)
+          ch-st (:state ch-res)
+          ch-nonce (or (:nonce ch-res) (get-in ch-res [:challenge :nonce]))
+          bucket (quot 1 (long (:faucet-epochs-per-day g)))
+          saturated-st (assoc-in ch-st [:daily-dripped bucket] daily-cap)
+          cap-breach-res (faucet/reduce-faucet-claim saturated-st
+                                                     {:nonce ch-nonce
+                                                      :network-uri (:network-uri g)
+                                                      :claimant-pubkey claimant-pk
+                                                      :epoch 1}
+                                                     1001)
+          valid-pol-ok? (true? (:ok? valid-pol))
+          oob-rej-ok? (and (false? (:ok? bad-claim-hi))
+                           (false? (:ok? bad-claim-lo))
+                           (false? (:ok? bad-daily-cap)))
+          daily-cap-rej-ok? (and (false? (:ok? cap-breach-res))
+                                 (= :faucet-daily-cap-exceeded (:error cap-breach-res)))
+          ok? (and exact-42b-ok? custody-plus-reserve-ok? max-safe-ok?
+                   valid-pol-ok? oob-rej-ok? daily-cap-rej-ok?)]
+      {:status (if ok? :pass :fail)
+       :behavioral? true
+       :checks {:exact-42b-atomic-ok? exact-42b-ok?
+                :custody-plus-reserve-exact? custody-plus-reserve-ok?
+                :max-safe-integer-headroom-ok? max-safe-ok?
+                :faucet-valid-policy-ok? valid-pol-ok?
+                :faucet-out-of-bounds-claim-rejected? oob-rej-ok?
+                :faucet-daily-cap-breach-rejected? daily-cap-rej-ok?}})
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1.8 (Track A + Behavioral Track B + Fleet Telemetry + optional
+  "Executes Scenario Suite v1.9 (Track A + Behavioral Track B + Fleet Telemetry + optional
    `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
   [{:keys [mode touched-paths light-node-bin state-dir relays twin-review shrinkage-delta
            require-shrinkage? elapsed-min elapsed-epochs exec-fn http-get-fn http-get-bytes-fn
@@ -1043,6 +1231,8 @@
         s-env2 (run-track-a-envelope-v2-mixed {:seed seed})
         s-faucet (run-track-a-faucet-dac {:seed seed})
         s-n1 (run-track-a-n1-compat {:seed seed})
+        s-cutover (run-track-a-bip058-devnet-cutover {:seed seed})
+        s-genesis (run-track-a-bip058-genesis {:seed seed})
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
@@ -1055,6 +1245,8 @@
                           :s-envelope-v2-mixed s-env2
                           :s-faucet-dac s-faucet
                           :s-n1-compat s-n1
+                          :s-bip058-devnet-cutover s-cutover
+                          :s-bip058-genesis s-genesis
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
                           :s-onboard-welcome s-onb
@@ -1072,7 +1264,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.8"
+    {:suite-version "soak-suite-v1.9"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

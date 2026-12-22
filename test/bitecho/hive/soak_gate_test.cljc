@@ -475,3 +475,41 @@
                                       (true? (:promote? dec))))))
                :seed 20261222)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-wave16b-bip058-cutover-conservation-fail-closed-test
+  (testing "Wave 16B pure BIP-058 cutover conservation evaluator passes iff balances, supply, escrows, and all node digests are identical"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [b1 (gen/choose 1 1000000)
+                              b2 (gen/choose 1 1000000)
+                              esc (gen/choose 0 50000)
+                              bal-delta (gen/elements [0 0 1 -1])
+                              sup-delta (gen/elements [0 0 1])
+                              esc-delta (gen/elements [0 0 1])
+                              skew? (gen/elements [false false true])]
+                             (let [pre-bal {"a" b1 "b" b2}
+                                   post-bal (if (zero? bal-delta) pre-bal (update pre-bal "a" + bal-delta))
+                                   pre-sup (+ b1 b2)
+                                   post-sup (+ pre-sup sup-delta)
+                                   pre-esc {"e1" esc}
+                                   post-esc (if (zero? esc-delta) pre-esc {"e1" (+ esc esc-delta)})
+                                   digs (if skew? ["h1" "h1" "h2"] ["h1" "h1" "h1"])
+                                   ev (sg/evaluate-bip058-cutover-conservation
+                                       {:pre-balances pre-bal
+                                        :post-balances post-bal
+                                        :pre-supply pre-sup
+                                        :post-supply post-sup
+                                        :pre-escrows pre-esc
+                                        :post-escrows post-esc
+                                        :node-digests digs})
+                                   clean? (and (zero? bal-delta)
+                                               (zero? sup-delta)
+                                               (zero? esc-delta)
+                                               (not skew?))]
+                               (and (= clean? (:ok? ev))
+                                    (= (zero? bal-delta) (:zero-balance-loss? ev))
+                                    (= (zero? sup-delta) (:zero-supply-drift? ev))
+                                    (= (zero? esc-delta) (:zero-escrow-loss? ev))
+                                    (= (not skew?) (:zero-multi-node-skew? ev)))))
+               :seed 20261222)]
+      (is (:pass? res) (pr-str res)))))

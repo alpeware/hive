@@ -140,6 +140,23 @@
                     "src/bitecho/crypto/key_provider.cljc"
                     "src/bitecho/shell/identity.clj"]}
 
+   :s-bip058-devnet-cutover
+   {:id :s-bip058-devnet-cutover
+    :track :track-a
+    :title "BIP-058 zero-reset devnet cutover: atomic epoch-boundary economy activation, zero balance/supply/escrow drift & multi-node digest parity"
+    :ratchet-ref "BIP-058-DEVNET-CUTOVER"
+    :path-prefixes ["src/bitecho/deploy/core.cljc"
+                    "src/bitecho/economy/treasury.cljc"
+                    "src/bitecho/state_machine.cljc"]}
+
+   :s-bip058-genesis
+   {:id :s-bip058-genesis
+    :track :track-a
+    :title "BIP-058 testnet genesis exact 4.2e15 atomic supply (18.9B custody + 23.1B reserve), MAX_SAFE_INTEGER headroom & 25k/2.5M faucet caps"
+    :ratchet-ref "BIP-058-GENESIS"
+    :path-prefixes ["src/bitecho/config.cljc"
+                    "src/bitecho/core/protocol/faucet.cljc"]}
+
    :s-cell-shadow-parity
    {:id :s-cell-shadow-parity
     :track :track-a
@@ -250,6 +267,28 @@
         :sustained-breach? false
         :blip-suppressed? true
         :initial-blip-ms s1}))))
+
+(defn evaluate-bip058-cutover-conservation
+  "Pure Wave 16B Sans-IO evaluator for BIP-058 zero-reset devnet cutover conservation.
+   Checks pre-cutover vs post-cutover balances, total supply, escrows, and multi-node digests.
+   Fails closed on ANY balance delta, supply drift, escrow loss, or multi-node digest skew."
+  [{:keys [pre-balances post-balances pre-supply post-supply pre-escrows post-escrows node-digests]}]
+  (let [bal-ok? (and (map? pre-balances) (map? post-balances) (= pre-balances post-balances))
+        sup-ok? (and (integer? pre-supply) (integer? post-supply) (= (long pre-supply) (long post-supply)))
+        esc-ok? (and (some? pre-escrows) (= pre-escrows post-escrows))
+        digs (vec (or node-digests []))
+        dig-ok? (and (seq digs) (every? some? digs) (= 1 (count (set digs))))
+        breaches (cond-> []
+                   (not bal-ok?) (conj :balance-drift)
+                   (not sup-ok?) (conj :supply-drift)
+                   (not esc-ok?) (conj :escrow-drift)
+                   (not dig-ok?) (conj :multi-node-digest-skew))]
+    {:ok? (empty? breaches)
+     :zero-balance-loss? bal-ok?
+     :zero-supply-drift? sup-ok?
+     :zero-escrow-loss? esc-ok?
+     :zero-multi-node-skew? dig-ok?
+     :breaches breaches}))
 
 (defn check-telemetry-ceilings
   "Evaluates `telemetry` against BIP-048 §7.2 ceilings. Returns vector of breach keywords."
