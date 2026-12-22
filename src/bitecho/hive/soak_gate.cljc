@@ -123,6 +123,8 @@
     :title "E2EE key_epoch broadcast & browser WebRTC/RPC fallback smoke"
     :ratchet-ref "lumen-0194"
     :path-prefixes ["src/bitecho/browser_main.cljs"
+                    "src/bitecho/shell/browser.cljc"
+                    "src/bitecho/core/p2p_ring.cljc"
                     "src/bitecho/hub/messaging.cljc"
                     "src/bitecho/hub/session.cljc"
                     "src/bitecho/crypto/subnet_broadcast.cljc"
