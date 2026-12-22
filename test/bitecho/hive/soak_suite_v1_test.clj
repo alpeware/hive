@@ -233,3 +233,23 @@
       (is (= :chunk-manifest (:mode pass-res)))
       (is (= "man123" (:light-node-manifest-cid pass-res)))
       (is (= :fail (:status fail-res)) (pr-str fail-res)))))
+
+(deftest test-v16-live-cell-shadow-parity-and-s5-mix-1-to-5-test
+  (testing "Track A :s-cell-shadow-parity drives production bitecho.economy.cell-shadow across 500 epochs"
+    (let [res (suite/run-track-a-cell-shadow-parity {:seed 20261221 :epochs 500})]
+      (is (= :pass (:status res)) (pr-str res))
+      (is (true? (get-in res [:summary :shadow-healthy?])))
+      (is (zero? (get-in res [:summary :divergences])))
+      (is (true? (get-in res [:summary :bigint-42e15-ok?])))
+      (is (true? (get-in res [:summary :fault-divergence-detected?])))
+      (is (true? (get-in res [:summary :genesis-lift-ok?])))))
+
+  (testing "Track A :s-envelope-v2-mixed drives production envelope-v2 + fressian across S5-MIX-1..5"
+    (let [res (suite/run-track-a-envelope-v2-mixed {:seed 20261221})]
+      (is (= :pass (:status res)) (pr-str res))
+      (is (true? (get-in res [:summary :s5-mix-1-ok?])))
+      (is (true? (get-in res [:summary :s5-mix-2-ok?])))
+      (is (true? (get-in res [:summary :s5-mix-3-ok?])))
+      (is (true? (get-in res [:summary :s5-mix-4-ok?])))
+      (is (true? (get-in res [:summary :s5-mix-5-ok?])))
+      (is (= 12 (get-in res [:summary :golden-vectors-passed]))))))

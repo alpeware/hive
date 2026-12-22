@@ -93,6 +93,32 @@
                :seed 20261219)]
       (is (:pass? res) (pr-str res)))))
 
+(deftest bip059-cell-shadow-and-envelope-v2-gate-ratchet-test
+  (testing "BIP-059-CELL-SHADOW & S5 diff-mapping + fail-closed telemetry ceilings"
+    (is (some #{:s-cell-shadow-parity}
+              (sg/required-scenarios-for-paths ["src/bitecho/economy/cell_shadow.cljc"])))
+    (is (some #{:s-envelope-v2-mixed}
+              (sg/required-scenarios-for-paths ["src/bitecho/rpc/envelope_v2.cljc"])))
+    ;; Active shadow with missing telemetry MUST fail closed
+    (is (some #{:cell-shadow-telemetry-missing}
+              (sg/check-telemetry-ceilings (assoc healthy-telemetry :cell-shadow-active? true))))
+    ;; Active shadow with zero-error counters passes cleanly
+    (is (empty?
+         (sg/check-telemetry-ceilings
+          (assoc healthy-telemetry
+                 :cell-shadow-active? true
+                 :cell-shadow-divergences 0
+                 :cell-shadow-conservation-errors 0
+                 :cell-shadow-puzzle-cid-drifts 0
+                 :cell-shadow-mirror-errors 0))))
+    ;; Any nonzero divergence / conservation breach / SCI contamination blocks promotion
+    (is (some #{:cell-shadow-divergence-nonzero}
+              (sg/check-telemetry-ceilings (assoc healthy-telemetry :cell-shadow-divergences 1))))
+    (is (some #{:cell-shadow-conservation-breach}
+              (sg/check-telemetry-ceilings (assoc healthy-telemetry :cell-shadow-conservation-errors 1))))
+    (is (some #{:browser-sci-split-violated}
+              (sg/check-telemetry-ceilings (assoc healthy-telemetry :browser-sci-bundle-contaminated? true))))))
+
 (deftest prop-telemetry-ceiling-breach-blocks-promotion-and-recommends-rollback-test
   (testing "Any BIP-048 §7.2 telemetry ceiling breach blocks promotion and triggers rollback recommendation"
     (let [res (tc/quick-check

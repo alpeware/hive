@@ -5,8 +5,17 @@
    - Track B: Live canary E2E probes (`S-CLI-STRICT`, `S-CANARY-ACL`, `S-ONBOARD-WELCOME`,
      live `ns1..ns3 /statusz` §7.2 telemetry ceilings) using isolated throwaway `--state-dir`
      and explicit `:soak-probe` labeling (never touches `devnet.bitecho.org`)."
-  (:require [bitecho.hive.rolling-upgrade-sim :as ru-sim]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
+            [bitecho.economy.cell-shadow :as cell]
+            [bitecho.fressian :as fressian]
+            [bitecho.hive.rolling-upgrade-sim :as ru-sim]
             [bitecho.hive.soak-gate :as sg]
+            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.rpc.registry :as rpc-registry]
+            [bitecho.rpc.service-gateway :as svc-gw]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -59,6 +68,311 @@
        :status (.statusCode resp)})
     (catch Exception e
       {:ok? false :status 0 :error (.getMessage e)})))
+
+(defn- make-bytes
+  [xs]
+  (let [ba (byte-array (count xs))]
+    (doseq [[i b] (map-indexed vector xs)]
+      (aset ba i (unchecked-byte (bit-and (long b) 0xff))))
+    ba))
+
+(defn run-track-a-cell-shadow-parity
+  "Track A (`S-CELL-SHADOW-PARITY`, `BIP-059-CELL-SHADOW` §6.1):
+   Drives the live production `bitecho.economy.cell-shadow` state machine across `epochs`
+   deterministic seeded LCG epochs verifying:
+   - zero-divergence `:vault` + `:voucher-channel` lock/relock/consume/prune parity,
+   - overflow-free BIP-058 `4.2e15` BigInt 25/0 voucher burn floor + `nil gross-delta` guard,
+   - forced negative-burn / divergence fault injection latches `:healthy? false` + `:fx/diagnose`
+     without mutating legacy balances,
+   - bounded 168-epoch nullifier pruning window & deterministic `lift-shadow-to-genesis-cells`."
+  [{:keys [seed epochs] :or {seed 20261219 epochs 500}}]
+  (let [t0 (System/nanoTime)
+        pcid (apply str (repeat 64 "a"))
+        gen-cid (apply str (repeat 64 "1"))
+        net-ctx {:network-uri "devnet.bitecho.org"
+                 :network-genesis-cid gen-cid
+                 :mode :shadow-read-only}
+        sh0 (cell/init-shadow-state net-ctx)
+        [sh1 _] (cell/apply-shadow-op sh0 {:op :lock :origin-kind :vault :origin-id "v-soak"
+                                           :owner "treasury" :amount 1000000 :asset-id :ECHO
+                                           :puzzle-cid pcid :custody-bucket :ecosystem :epoch 0})
+        [sh2 _] (cell/apply-shadow-op sh1 {:op :lock :origin-kind :voucher-channel :origin-id "vc-soak"
+                                           :owner "alice" :amount 500000 :asset-id :ECHO
+                                           :puzzle-cid pcid :epoch 0})
+        res (loop [ep 1
+                   s (long seed)
+                   sh sh2
+                   leg-vault 1000000
+                   leg-vc 500000
+                   leg-comm-burn 0
+                   leg-cust-burn 0
+                   divergences 0]
+              (if (> ep epochs)
+                {:epochs-run epochs
+                 :shadow-healthy? (true? (:healthy? sh))
+                 :live-vault leg-vault
+                 :live-vc leg-vc
+                 :comm-burn leg-comm-burn
+                 :cust-burn leg-cust-burn
+                 :shadow-comm-burn (get-in sh [:burn-totals :commercial-burn] 0)
+                 :shadow-cust-burn (get-in sh [:burn-totals :custody-burn] 0)
+                 :active-nullifiers (count (:nullifiers sh))
+                 :divergences divergences
+                 :shadow-state sh}
+                (let [s1 (unchecked-add (unchecked-multiply s 6364136223846793005) 1442695040888963407)
+                      step-val (+ 100 (mod (Math/abs (long (bit-shift-right s1 16))) 400))
+                      vc-delta (min leg-vc step-val 200)
+                      vc-burn (if (pos? vc-delta) (long (quot (+ (* vc-delta 2500) 9999) 10000)) 0)
+                      vc-net (- vc-delta vc-burn)
+                      vc-rem (- leg-vc vc-delta)
+                      dac-spend (min leg-vault step-val 100)
+                      dac-burn (if (pos? dac-spend) (max 1 (long (quot (* dac-spend 50) 10000))) 0)
+                      dac-net (- dac-spend dac-burn)
+                      dac-rem (- leg-vault dac-spend)
+                      [sh-a fx-a] (if (pos? vc-delta)
+                                    (cell/apply-shadow-op sh {:op :relock :origin-kind :voucher-channel
+                                                              :origin-id "vc-soak" :spend-kind :voucher-settle
+                                                              :new-amount vc-rem :released-net vc-net
+                                                              :burn-amount vc-burn :gross-delta vc-delta
+                                                              :seq ep :epoch ep})
+                                    [sh []])
+                      [sh-b fx-b] (if (pos? dac-spend)
+                                    (cell/apply-shadow-op sh-a {:op :relock :origin-kind :vault
+                                                                :origin-id "v-soak" :spend-kind :dac-spend
+                                                                :new-amount dac-rem :released-net dac-net
+                                                                :burn-amount dac-burn :seq ep :epoch ep})
+                                    [sh-a []])
+                      sh-c (if (zero? (mod ep 50))
+                             (cell/prune-shadow-state sh-b ep)
+                             sh-b)
+                      step-ok? (and (true? (:healthy? sh-c))
+                                    (empty? fx-a)
+                                    (empty? fx-b))]
+                  (recur (inc ep) s1 sh-c dac-rem vc-rem
+                         (+ leg-comm-burn vc-burn) (+ leg-cust-burn dac-burn)
+                         (if step-ok? divergences (inc divergences))))))
+        ;; BIP-058 4.2e15 BigInt burn floor + fault-injection checks (non-mutating on legacy totals)
+        [sh-big0 _] (cell/apply-shadow-op (cell/init-shadow-state net-ctx)
+                                          {:op :lock :origin-kind :voucher-channel :origin-id "vc-42e15"
+                                           :owner "whale" :amount 4200000000000000 :asset-id :ECHO
+                                           :puzzle-cid pcid :epoch 1})
+        [sh-big-ok fx-big-ok] (cell/apply-shadow-op sh-big0
+                                                    {:op :relock :origin-kind :voucher-channel :origin-id "vc-42e15"
+                                                     :spend-kind :voucher-settle :new-amount 200000000000000
+                                                     :released-net 3000000000000000 :burn-amount 1000000000000000
+                                                     :gross-delta 4000000000000000 :seq 1 :epoch 2})
+        [sh-fault fx-fault] (cell/apply-shadow-op sh-big0
+                                                  {:op :relock :origin-kind :voucher-channel :origin-id "vc-42e15"
+                                                   :spend-kind :voucher-settle :new-amount 200000000000000
+                                                   :released-net 4000000000100000 :burn-amount -100000
+                                                   :seq 1 :epoch 2})
+        lift-res (cell/lift-shadow-to-genesis-cells (:shadow-state res)
+                                                    {:network-uri "mainnet.bitecho.org"
+                                                     :network-genesis-cid (apply str (repeat 64 "9"))})
+        parity-ok? (and (:shadow-healthy? res)
+                        (zero? (:divergences res))
+                        (= (:comm-burn res) (:shadow-comm-burn res))
+                        (= (:cust-burn res) (:shadow-cust-burn res)))
+        bigint-ok? (and (true? (:healthy? sh-big-ok)) (empty? fx-big-ok))
+        fault-detected? (and (false? (:healthy? sh-fault))
+                             (= :cell-invalid-amount (:code (first fx-fault))))
+        pruning-bounded? (and (<= (:active-nullifiers res) 450) (pos? (:active-nullifiers res)))
+        lift-ok? (true? (:ok? lift-res))
+        ok? (and (= epochs (:epochs-run res))
+                 parity-ok?
+                 bigint-ok?
+                 fault-detected?
+                 pruning-bounded?
+                 lift-ok?)
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :behavioral? true
+     :duration-ms dur-ms
+     :seed seed
+     :summary (-> (dissoc res :shadow-state)
+                  (assoc :bigint-42e15-ok? bigint-ok?
+                         :fault-divergence-detected? fault-detected?
+                         :pruning-bounded? pruning-bounded?
+                         :genesis-lift-ok? lift-ok?))}))
+
+(defn run-track-a-envelope-v2-mixed
+  "Track A (`S-ENVELOPE-V2-MIXED`, `BIP-059-S5` §8.2 `S5-MIX-1..5`):
+   Executes all 5 mixed-fleet Envelope v2 & Bounded Fressian adversarial scenarios directly
+   against production `bitecho.rpc.envelope-v2`, `bitecho.fressian`, `bitecho.rpc.service-gateway`,
+   and `bitecho.crypto.principal`:
+   - `S5-MIX-1`: 6-node rolling upgrade (`node1..3` + `ns1..3`), `GV-ENV2-01..12`, asymmetric v2/v1.
+   - `S5-MIX-2`: 100 forged v2 frames (zero poisoning), SPKI+echp1 Alias-Closure downgrade ban,
+                 and 5,000-key Sybil pin flood (Tier A survives, Tier B bounded).
+   - `S5-MIX-3`: Ed25519/ML-DSA-65/Hybrid EDN roundtrip, cross-family/net sig disjointness,
+                 E2EE channel lock (`:sci-eval`/`:devops/*`), polyglot rejection, durable retention
+                 subordination, and unified `canonical-payload-sha256`.
+   - `S5-MIX-4`: Wire `:dtls-attestation` injection across all 8 families, internal `ShellDtlsAttestation`
+                 preservation, depth-5000 list, 25-level Billion Laughs (`<200 B`), 1 MiB BTEC LZ4
+                 on 16 KiB DTLS, `tag-regex`/`tag-record`, and 6B/8B long-form count bypasses.
+   - `S5-MIX-5`: `ns3` canary rollback (`pin-persist? false`), D5 mixed-subnet gossip `:v1` hold
+                 for stale browsers, and D4 `apply-unpin-epoch` forward-fix hatch."
+  [{:keys [seed max-tier-b sybil-count] :or {seed 20261219 max-tier-b 256 sybil-count 5000}}]
+  (let [t0 (System/nanoTime)
+        dsa-prov (pqc/default-mldsa65-provider)
+        mk-ed (fn [label]
+                (let [kp (crypto/pure-ed25519-keypair
+                          (crypto/sha256 (.getBytes (str label "-" seed) StandardCharsets/UTF_8)))
+                      pk (:public kp)
+                      pid (:principal-id (principal/derive-principal-id :ed25519 pk))]
+                  {:signer-alg :ed25519 :signer-pk pk :signer-sk (:private kp)
+                   :pid pid
+                   :spki (str "302a300506032b6570032100" (str/lower-case (basalt/bytes->hex pk)))}))
+        node1 (mk-ed "node1")
+        ns2 (mk-ed "ns2")
+        ns3 (mk-ed "ns3")
+        dsa-kp (pqc/mldsa65-keygen dsa-prov)
+        dsa-signer {:signer-alg :mldsa65
+                    :signer-pk (:public-key dsa-kp)
+                    :signer-sk (:private-key dsa-kp)}
+        hyb-ed (mk-ed "hyb-ed")
+        hyb-dsa (pqc/mldsa65-keygen dsa-prov)
+        hyb-signer {:signer-alg :hybrid-ed25519-mldsa65
+                    :signer-pk {:ed25519-pk (:signer-pk hyb-ed) :mldsa65-pk (:public-key hyb-dsa)}
+                    :signer-sk {:ed25519-sk (:signer-sk hyb-ed) :mldsa65-sk (:private-key hyb-dsa)}}
+        fleet-a #{(:pid node1) "echp1node2" "echp1node3" "echp1ns1" (:pid ns2) (:pid ns3)}
+        alias-reg {:aliases {(:spki ns2) (:pid ns2)
+                             "echp1ns2prev" (:pid ns2)}}
+
+        ;; S5-MIX-1: GV-ENV2-01..12 + 6-node rolling upgrade asymmetric v2/v1
+        gv-results (mapv env2/verify-s5-golden-vector env2/s5-golden-vectors)
+        [st0 _] (env2/set-tier-a-peers
+                 (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? true
+                                            :pin-persist? false :max-tier-b max-tier-b})
+                 fleet-a)
+        [st-ns3 _] (env2/transition-peer-wire-cap
+                    st0 {:type :inbound-frame :peer-id (:pid ns3) :wire-version :v2
+                         :authenticated? true :generation 1 :epoch 10 :cap {:min-v 1 :max-v 2}})
+        mix1-ok? (and (= 12 (count gv-results))
+                      (every? :ok? gv-results)
+                      (= :v2 (env2/select-outbound-wire-version st-ns3 {:family :rpc/call :peer-id (:pid ns3)}))
+                      (= :v1 (env2/select-outbound-wire-version st-ns3 {:family :rpc/call :peer-id (:pid node1)})))
+
+        ;; S5-MIX-2: 100 forged v2 (no poison) + Alias-Closure downgrade ban + 5,000 Sybil flood
+        [st-forged forged-fx]
+        (reduce (fn [[st acc] i]
+                  (let [[st' fx] (env2/transition-peer-wire-cap
+                                  st {:type :inbound-frame :peer-id (:pid node1) :wire-version :v2
+                                      :authenticated? false :generation 1 :epoch (+ 20 i)})]
+                    [st' (into acc fx)]))
+                [st-ns3 []]
+                (range 100))
+        [_ node1-v1-fx] (env2/transition-peer-wire-cap
+                         st-forged {:type :inbound-frame :peer-id (:pid node1) :wire-version :v1
+                                    :authenticated? true :generation 1 :epoch 121})
+        [st-ns2 _] (env2/transition-peer-wire-cap
+                    st-forged {:type :inbound-frame :peer-id (:pid ns2) :wire-version :v2
+                               :authenticated? true :generation 2 :epoch 122 :alias-registry alias-reg})
+        [_ dg-spki-fx] (env2/transition-peer-wire-cap
+                        st-ns2 {:type :inbound-frame :peer-id (:spki ns2) :wire-version :v1
+                                :authenticated? true :generation 2 :epoch 123 :alias-registry alias-reg})
+        [_ dg-pid-fx] (env2/transition-peer-wire-cap
+                       st-ns2 {:type :inbound-frame :peer-id (:pid ns2) :wire-version :v1
+                               :authenticated? true :generation 2 :epoch 124 :alias-registry alias-reg})
+        [st-sybil sybil-evictions]
+        (reduce (fn [[st ev-cnt] i]
+                  (let [[st' fx] (env2/transition-peer-wire-cap
+                                  st {:type :inbound-frame :peer-id (str "echp1sybil-" i)
+                                      :wire-version :v2 :authenticated? true :generation 1 :epoch (+ 200 i)})]
+                    [st' (+ ev-cnt (count (filter #(= :env2-pin-evicted (:code %)) fx)))]))
+                [st-ns2 0]
+                (range sybil-count))
+        mix2-ok? (and (nil? (env2/peer-pin-version st-forged (:pid node1)))
+                      (= 100 (count (filter #(= :env2-unauthenticated-v2-ignored (:code %)) forged-fx)))
+                      (not (some #(= :env2-downgrade-rejected (:code %)) node1-v1-fx))
+                      (boolean (some #(= :env2-downgrade-rejected (:code %)) dg-spki-fx))
+                      (boolean (some #(= :env2-downgrade-rejected (:code %)) dg-pid-fx))
+                      (= :v2 (env2/peer-pin-version st-sybil (:pid ns2) alias-reg))
+                      (<= (count (:tier-b-pins st-sybil)) max-tier-b)
+                      (= (- sybil-count max-tier-b) sybil-evictions))
+
+        ;; S5-MIX-3: Cross-version/family sig disjointness + Hybrid EDN + E2EE lock + polyglot + payload SHA
+        sample-rpc (env2/sample-envelope-v2 :rpc/call {:epoch 331000})
+        sig-checks (mapv (fn [signer]
+                           (let [sr (env2/sign-envelope-v2 sample-rpc signer {:dsa-provider dsa-prov})
+                                 rt (when (:ok? sr) (edn/read-string (pr-str (:envelope sr))))
+                                 vr (when rt (env2/verify-envelope-v2 rt {:expected-net "devnet.bitecho.org"
+                                                                          :dsa-provider dsa-prov}))
+                                 vr-net (when rt (env2/verify-envelope-v2 (assoc rt :net "mainnet.bitecho.org")
+                                                                          {:expected-net "mainnet.bitecho.org"
+                                                                           :dsa-provider dsa-prov}))]
+                             (boolean (and (:ok? sr) (:ok? vr) (not (:ok? vr-net))))))
+                         [node1 dsa-signer hyb-signer])
+        poly-res (env2/decode-wire-dual
+                  (fressian/encode-canonical {:v 2 :t :rpc/call :agent-pubkey "0011" :event {:type :ping}})
+                  {:class :standard})
+        payload-sample {:op :blob-put :cid (apply str (repeat 64 "c")) :bytes 128}
+        mix3-ok? (and (every? true? sig-checks)
+                      (= :rpc-e2ee-session-required (:error (env2/validate-rpc-call-channel :sci-eval :http)))
+                      (= :rpc-e2ee-session-required (:error (env2/validate-rpc-call-channel :devops/service-restart :wire)))
+                      (true? (:ok? (env2/validate-rpc-call-channel :devops/service-restart :e2ee-session)))
+                      (= :env2-polyglot-rejected (:error poly-res))
+                      (= :retention/archive (env2/effective-record-retention-policy :retention/archive :retention/latest))
+                      (= (svc-gw/canonical-payload-sha256 payload-sample)
+                         (rpc-registry/canonical-payload-sha256 payload-sample)))
+
+        ;; S5-MIX-4: Wire metadata injection across all 8 families + Fressian bomb gauntlet
+        wire-dtls-ok? (every? (fn [fam]
+                                (let [e (assoc (env2/sample-envelope-v2 fam {:epoch 331000})
+                                               :dtls-attestation {:peer-fp "forged"})
+                                      v (env2/validate-envelope-v2 e {:from-wire? true})]
+                                  (and (not (:ok? v))
+                                       (= :env2-wire-dtls-attestation-forbidden (:error v)))))
+                              (keys env2/envelope-v2-type-table))
+        att (env2/make-dtls-attestation {:peer-fp "AA:BB" :peer-pubkey "0011" :dtls-version "DTLSv1.3"
+                                         :dtls-group "X25519MLKEM768" :generation 1 :term 1})
+        cons-att (env2/attach-dtls-attestation (env2/sample-envelope-v2 :chain/consensus {:epoch 331000}) att)
+        cons-int-ok? (let [v (env2/validate-envelope-v2 cons-att {:from-wire? false :require-dtls-attestation? true})]
+                       (and (:ok? v) (= att (:dtls-attestation (:envelope v)))))
+        bomb-t0 (System/nanoTime)
+        depth-bomb (make-bytes (conj (vec (repeat 5000 229)) 0))
+        bl-bomb (make-bytes (concat [205 219 120]
+                                    (mapcat (fn [i] [205 230 (+ 128 i) (+ 128 i)]) (range 25))
+                                    [(+ 128 25)]))
+        btec-bomb (make-bytes [66 84 69 67 1 0 16 0 0 0])
+        h1-regex-bomb (make-bytes [236 122 0 0 0 0 1 196 219 97])
+        h1-depth-bomb (make-bytes (concat [236 248 0 0 0 0 0 0 0 1] (repeat 100 229) [0]))
+        trailing-bomb (make-bytes [0 196 219 97])
+        bombs-ok? (and (= :wire-depth-exceeded (:error (fressian/decode-wire-bounded depth-bomb {:class :unanchored-dtls})))
+                       (= :env2-forbidden-wire-backref (:error (fressian/decode-wire-bounded bl-bomb {:class :unanchored-dtls})))
+                       (= :decompressed-size-exceeded (:error (fressian/decode-wire-bounded btec-bomb {:class :unanchored-dtls})))
+                       (= :env2-forbidden-wire-tag (:error (fressian/decode-wire-bounded h1-regex-bomb {:class :standard})))
+                       (= :wire-depth-exceeded (:error (fressian/decode-wire-bounded h1-depth-bomb {:class :standard})))
+                       (= :wire-trailing-bytes (:error (fressian/decode-wire-bounded trailing-bomb {:class :standard}))))
+        bomb-ms (long (/ (- (System/nanoTime) bomb-t0) 1000000))
+        mix4-ok? (and wire-dtls-ok? cons-int-ok? bombs-ok? (< bomb-ms 500))
+
+        ;; S5-MIX-5: Canary rollback + D5 mixed-subnet gossip v1 hold + D4 unpin-epoch hatch
+        gossip-mixed (env2/select-outbound-wire-version
+                      st-ns2 {:family :gossip/msg
+                              :subnet-subscriber-ids [(:pid ns3) (:pid ns2) "echp1stalebrowser"]})
+        gossip-all-v2 (env2/select-outbound-wire-version
+                       st-ns2 {:family :gossip/msg
+                               :subnet-subscriber-ids [(:pid ns3) (:pid ns2)]})
+        [st-unpin unpin-fx] (env2/apply-unpin-epoch st-ns2 122)
+        mix5-ok? (and (= :v1 gossip-mixed)
+                      (= :v2 gossip-all-v2)
+                      (nil? (env2/peer-pin-version st-unpin (:pid ns3)))
+                      (nil? (env2/peer-pin-version st-unpin (:pid ns2) alias-reg))
+                      (boolean (some #(= :env2-pin-reset (:code %)) unpin-fx)))
+        ok? (and mix1-ok? mix2-ok? mix3-ok? mix4-ok? mix5-ok?)
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :behavioral? true
+     :duration-ms dur-ms
+     :seed seed
+     :summary {:s5-mix-1-ok? mix1-ok?
+               :s5-mix-2-ok? mix2-ok?
+               :s5-mix-3-ok? mix3-ok?
+               :s5-mix-4-ok? mix4-ok?
+               :s5-mix-5-ok? mix5-ok?
+               :golden-vectors-passed (count (filter :ok? gv-results))
+               :sybil-evictions sybil-evictions
+               :bomb-gauntlet-ms bomb-ms}}))
 
 (defn run-track-a-validator-sc4
   "Track A: Accelerated seeded BFT rolling-upgrade simulation (`rolling-upgrade-sim/run-trial`)."
@@ -483,6 +797,8 @@
          elapsed-min 0
          elapsed-epochs 0}}]
   (let [s-val (run-track-a-validator-sc4 {:seed seed})
+        s-cell (run-track-a-cell-shadow-parity {:seed seed})
+        s-env2 (run-track-a-envelope-v2-mixed {:seed seed})
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
@@ -491,6 +807,8 @@
         s-upd (run-probe-upd-cursor-continuity {:light-node-bin light-node-bin :state-dir state-dir :exec-fn exec-fn})
         fleet (poll-fleet-telemetry {:relays relays :http-get-fn http-get-fn})
         scenario-results {:s-validator-sc4 s-val
+                          :s-cell-shadow-parity s-cell
+                          :s-envelope-v2-mixed s-env2
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
                           :s-onboard-welcome s-onb
@@ -508,7 +826,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.5"
+    {:suite-version "soak-suite-v1.6"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

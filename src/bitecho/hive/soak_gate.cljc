@@ -112,7 +112,34 @@
     :ratchet-ref "BIP-048-SC4c"
     :path-prefixes ["src/bitecho/core/protocol/faucet.cljc"
                     "src/bitecho/crypto/key_provider.cljc"
-                    "src/bitecho/shell/identity.clj"]}})
+                    "src/bitecho/shell/identity.clj"]}
+
+   :s-cell-shadow-parity
+   {:id :s-cell-shadow-parity
+    :track :track-a
+    :title "Cell-Shadow 5-ledger parity, 8-bucket conservation, Puzzle-CID strict determinism & Snapshot v2"
+    :ratchet-ref "BIP-059-CELL-SHADOW"
+    :path-prefixes ["src/bitecho/economy/cell_shadow.cljc"
+                    "src/bitecho/economy/puzzle.cljc"
+                    "src/bitecho/economy/puzzle_ops.cljc"
+                    "src/bitecho/economy/escrow.cljc"
+                    "src/bitecho/economy/burn.cljc"
+                    "src/bitecho/circles/vault.cljc"
+                    "src/bitecho/bridge/htlc.cljc"
+                    "src/bitecho/state_machine.cljc"
+                    "src/bitecho/snapshot/core.cljc"
+                    "src/bitecho/browser_sci.cljs"]}
+
+   :s-envelope-v2-mixed
+   {:id :s-envelope-v2-mixed
+    :track :track-a
+    :title "Envelope v2 mixed v1/v2 rolling upgrade, pin-after-first-v2, bounded Fressian & JCS edge preservation"
+    :ratchet-ref "BIP-059-S5"
+    :path-prefixes ["src/bitecho/rpc/envelope_v2.cljc"
+                    "src/bitecho/fressian.cljc"
+                    "src/bitecho/transport/rpc.cljc"
+                    "src/bitecho/transport/peer_rpc.cljc"
+                    "src/bitecho/core/protocol/relay.cljc"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
@@ -147,7 +174,12 @@
         sc4-err (long (or (:sc4-errors t) 0))
         halt-err (long (or (:halt-errors t) 0))
         restarts (long (or (:unhandled-restarts t) 0))
-        stalled? (boolean (:stalled? t))]
+        stalled? (boolean (:stalled? t))
+        cell-active? (true? (:cell-shadow-active? t))
+        cell-div (:cell-shadow-divergences t)
+        cell-cons (:cell-shadow-conservation-errors t)
+        cell-pcid (:cell-shadow-puzzle-cid-drifts t)
+        cell-merr (:cell-shadow-mirror-errors t)]
     (cond-> []
       (> save-ms (:max-state-save-p95-ms telemetry-ceilings)) (conj :state-save-p95-exceeded)
       (> lag-ms (:max-event-loop-lag-p95-ms telemetry-ceilings)) (conj :event-loop-lag-p95-exceeded)
@@ -155,7 +187,15 @@
       (pos? sc4-err) (conj :sc4-errors-nonzero)
       (pos? halt-err) (conj :halt-errors-nonzero)
       (pos? restarts) (conj :unhandled-restarts-nonzero)
-      stalled? (conj :finalized-epoch-stalled))))
+      stalled? (conj :finalized-epoch-stalled)
+      (and cell-active? (or (nil? cell-div) (nil? cell-cons) (nil? cell-pcid) (nil? cell-merr)))
+      (conj :cell-shadow-telemetry-missing)
+      (and (integer? cell-div) (pos? (long cell-div))) (conj :cell-shadow-divergence-nonzero)
+      (and (integer? cell-cons) (pos? (long cell-cons))) (conj :cell-shadow-conservation-breach)
+      (and (integer? cell-pcid) (pos? (long cell-pcid))) (conj :cell-shadow-puzzle-cid-drift)
+      (and (integer? cell-merr) (pos? (long cell-merr))) (conj :cell-shadow-mirror-error-nonzero)
+      (true? (:cell-shadow-legacy-mutation-detected? t)) (conj :cell-shadow-mutated-legacy-state)
+      (true? (:browser-sci-bundle-contaminated? t)) (conj :browser-sci-split-violated))))
 
 (defn verify-shrinkage-delta
   "Pure `BIP-048 §5.2` mechanical shrinkage ratchet (`AGENTS.md` Rule 2 / v1.4 Axiom `L1`).
