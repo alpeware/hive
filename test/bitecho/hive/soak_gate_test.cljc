@@ -119,6 +119,33 @@
     (is (some #{:browser-sci-split-violated}
               (sg/check-telemetry-ceilings (assoc healthy-telemetry :browser-sci-bundle-contaminated? true))))))
 
+(deftest bip059-s6-wave4-hubs-and-ishell-diff-mapping-test
+  (testing "BIP-059-S6 Wave 4 pure hubs and IShell shared modules map cleanly to soak scenarios (diff-coverage == 1.0)"
+    (let [wave4-paths ["src/bitecho/hub/common.cljc"
+                       "src/bitecho/hub/storage.cljc"
+                       "src/bitecho/hub/messaging.cljc"
+                       "src/bitecho/hub/sync.cljc"
+                       "src/bitecho/shell/runtime_adapter.cljc"
+                       "src/bitecho/shell/bootstrap_codec.cljc"
+                       "src/bitecho/shell/identity_shared.cljc"
+                       "src/bitecho/light_node/runtime.cljc"]
+          dec (sg/evaluate-soak-gate
+               {:mode :devnet
+                :touched-paths wave4-paths
+                :scenario-results all-passing-results
+                :twin-review {:status :pass :personas 3}
+                :telemetry healthy-telemetry
+                :elapsed-min 20
+                :elapsed-epochs 120})]
+      (is (some #{:s-storage-sync} (sg/required-scenarios-for-paths ["src/bitecho/hub/storage.cljc"])))
+      (is (some #{:s-e2ee-browser} (sg/required-scenarios-for-paths ["src/bitecho/hub/messaging.cljc"])))
+      (is (some #{:s-validator-sc4} (sg/required-scenarios-for-paths ["src/bitecho/hub/sync.cljc"])))
+      (is (some #{:s-validator-sc4} (sg/required-scenarios-for-paths ["src/bitecho/shell/runtime_adapter.cljc"])))
+      (is (some #{:s-storage-sync} (sg/required-scenarios-for-paths ["src/bitecho/shell/bootstrap_codec.cljc"])))
+      (is (some #{:s-validator-sc4} (sg/required-scenarios-for-paths ["src/bitecho/shell/identity_shared.cljc"])))
+      (is (= 1.0 (:diff-coverage dec)))
+      (is (true? (:promote? dec))))))
+
 (deftest prop-telemetry-ceiling-breach-blocks-promotion-and-recommends-rollback-test
   (testing "Any BIP-048 §7.2 telemetry ceiling breach blocks promotion and triggers rollback recommendation"
     (let [res (tc/quick-check
