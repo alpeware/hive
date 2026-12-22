@@ -7,6 +7,7 @@
      and explicit `:soak-probe` labeling (never touches `devnet.bitecho.org`)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config.flags :as flags]
+            [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -834,6 +835,77 @@
         (doseq [f (reverse (file-seq tmp-dir))]
           (io/delete-file f true))))))
 
+(defn run-track-a-faucet-dac
+  "Track A behavioral scenario (`:s-faucet-dac`): exercises Spend-DAC invite redemption,
+   epoch-bound daily issuance bucket drift immunity (`+/- 24h` wall-clock drift), and Rule 5
+   `:faucet-day-bucket-wallclock-fallback` diagnostic on omitted `:epoch`."
+  [{:keys [seed] :or {seed 20261219}}]
+  (try
+    (let [faucet-kp (crypto/generate-keypair (str "hive-faucet-" seed))
+          holder-kp (crypto/generate-keypair (str "hive-holder-" seed))
+          faucet-pk (str/lower-case (basalt/bytes->hex (:public faucet-kp)))
+          holder-pk (str/lower-case (basalt/bytes->hex (:public holder-kp)))
+          net-uri "devnet.bitecho.org"
+          st0 (-> (faucet/init-faucet-state
+                   {:network-uri net-uri
+                    :network-genesis-cid "abcd"
+                    :spend-dac-endpoint-enabled? true
+                    :faucet-vault-id "v-hive-soak"
+                    :treasury-pubkey faucet-pk
+                    :treasury-privkey (:private faucet-kp)})
+                  (faucet/register-faucet-invite {:invite-code "HIVE-EP"})
+                  :state
+                  (faucet/register-faucet-invite {:invite-code "HIVE-NIL"})
+                  :state)
+          ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri} 1000000)
+          n1 (or (get-in ch1 [:challenge :nonce]) (:nonce ch1))
+          b1 (:body (faucet/build-spend-dac-claim-request
+                     {:nonce n1
+                      :network-uri net-uri
+                      :holder-pubkey holder-pk
+                      :holder-privkey (:private holder-kp)
+                      :invite-code "HIVE-EP"}))
+          res-ep (faucet/reduce-faucet-spend-dac-issue
+                  (:state ch1)
+                  {:nonce (get b1 "nonce")
+                   :network-uri (get b1 "network_uri")
+                   :holder-pubkey (get b1 "holder_pubkey")
+                   :holder-pop-sig (get b1 "holder_pop_sig")
+                   :invite-code (get b1 "invite_code")
+                   :epoch 4800}
+                  1001000)
+          ch2 (faucet/issue-faucet-challenge (:state res-ep) {:network-uri net-uri} 1002000)
+          n2 (or (get-in ch2 [:challenge :nonce]) (:nonce ch2))
+          b2 (:body (faucet/build-spend-dac-claim-request
+                     {:nonce n2
+                      :network-uri net-uri
+                      :holder-pubkey holder-pk
+                      :holder-privkey (:private holder-kp)
+                      :invite-code "HIVE-NIL"}))
+          res-nil (faucet/reduce-faucet-spend-dac-issue
+                   (:state ch2)
+                   {:nonce (get b2 "nonce")
+                    :network-uri (get b2 "network_uri")
+                    :holder-pubkey (get b2 "holder_pubkey")
+                    :holder-pop-sig (get b2 "holder_pop_sig")
+                    :invite-code (get b2 "invite_code")}
+                   1003000)
+          b-ok1 (faucet/resolve-faucet-day-bucket 4800 1000000 24)
+          b-ok2 (faucet/resolve-faucet-day-bucket 4800 (+ 1000000 86400000) 24)
+          ok? (boolean
+               (and (true? (:ok? res-ep))
+                    (zero? (long (or (get-in res-ep [:state :diagnostics :faucet-day-bucket-wallclock-fallback]) 0)))
+                    (true? (:ok? res-nil))
+                    (= 1 (get-in res-nil [:state :diagnostics :faucet-day-bucket-wallclock-fallback]))
+                    (= (:bucket b-ok1) (:bucket b-ok2) 200)))]
+      {:status (if ok? :pass :fail)
+       :behavioral? true
+       :checks {:epoch-issue-ok? (boolean (:ok? res-ep))
+                :nil-fallback-diag-count (get-in res-nil [:state :diagnostics :faucet-day-bucket-wallclock-fallback])
+                :drift-bucket-parity? (= (:bucket b-ok1) (:bucket b-ok2) 200)}})
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
 (defn run-soak-suite-v1!
   "Executes Scenario Suite v1.4 (Track A + Behavioral Track B + Fleet Telemetry + optional
    `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
@@ -848,6 +920,7 @@
   (let [s-val (run-track-a-validator-sc4 {:seed seed})
         s-cell (run-track-a-cell-shadow-parity {:seed seed})
         s-env2 (run-track-a-envelope-v2-mixed {:seed seed})
+        s-faucet (run-track-a-faucet-dac {:seed seed})
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
@@ -858,6 +931,7 @@
         scenario-results {:s-validator-sc4 s-val
                           :s-cell-shadow-parity s-cell
                           :s-envelope-v2-mixed s-env2
+                          :s-faucet-dac s-faucet
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
                           :s-onboard-welcome s-onb
