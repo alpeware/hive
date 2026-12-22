@@ -366,3 +366,30 @@
                                     (empty? (:uncovered-paths dec)))))
                :seed 20261222)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-wave7-paths-diff-coverage-test
+  (testing "BIP-059 Wave 7 paths (status/core, hub/federation, streamlet/core, core/mesh) achieve 1.0 diff-coverage"
+    (let [wave7-paths ["src/bitecho/streamlet/core.cljc"
+                       "src/bitecho/core/mesh.cljc"
+                       "src/bitecho/status/core.cljc"
+                       "src/bitecho/full_node_main.cljs"
+                       "src/bitecho/hub/session.cljc"
+                       "src/bitecho/hub/airgap.cljc"
+                       "src/bitecho/hub/federation.cljc"
+                       "src/bitecho/kernel.cljc"]
+          res (tc/quick-check
+               30
+               (prop/for-all [subset (gen/not-empty (gen/vector (gen/elements wave7-paths) 1 8))]
+                             (let [dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths (vec (distinct subset))
+                                         :scenario-results all-passing-results
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry healthy-telemetry
+                                         :elapsed-min 20
+                                         :elapsed-epochs 120})]
+                               (and (= 1.0 (:diff-coverage dec))
+                                    (true? (:promote? dec))
+                                    (empty? (:uncovered-paths dec)))))
+               :seed 20261222)]
+      (is (:pass? res) (pr-str res)))))

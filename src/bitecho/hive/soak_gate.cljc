@@ -39,6 +39,7 @@
                     "src/bitecho/hub/storage.cljc"
                     "src/bitecho/hub/identity.cljc"
                     "src/bitecho/hub/airgap.cljc"
+                    "src/bitecho/hub/federation.cljc"
                     "src/bitecho/node_main.cljs"
                     "src/bitecho/shell/bootstrap_codec.cljc"
                     "src/bitecho/shell/light_node.clj"
@@ -75,6 +76,7 @@
     :path-prefixes ["src/bitecho/light_node/args.cljc"
                     "src/bitecho/light_node/cli.cljc"
                     "src/bitecho/hub/ops.cljc"
+                    "src/bitecho/status/core.cljc"
                     "src/bitecho/schema.cljc"
                     "src/bitecho/main.clj"]}
 
