@@ -40,6 +40,8 @@
                     "src/bitecho/hub/identity.cljc"
                     "src/bitecho/hub/airgap.cljc"
                     "src/bitecho/hub/federation.cljc"
+                    "src/bitecho/hub/persistence.cljc"
+                    "src/bitecho/hub/wire_ingress.cljc"
                     "src/bitecho/node_main.cljs"
                     "src/bitecho/shell/bootstrap_codec.cljc"
                     "src/bitecho/shell/light_node.clj"
