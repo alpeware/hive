@@ -47,7 +47,9 @@
                     "src/bitecho/shell/light_node.clj"
                     "src/bitecho/shell/light_node_shared.cljc"
                     "src/bitecho/core/data.cljc"
+                    "src/bitecho/core/storage.cljc"
                     "src/bitecho/core/record_codec.cljc"
+                    "src/bitecho/index/datalog.cljc"
                     "src/bitecho/shell/acme.clj"
                     "src/bitecho/shell/http.clj"
                     "src/bitecho/shell/infra.clj"]}
@@ -165,7 +167,8 @@
                     "src/bitecho/shell/discovery.clj"
                     "src/bitecho/transport/rpc.cljc"
                     "src/bitecho/transport/peer_rpc.cljc"
-                    "src/bitecho/core/protocol/relay.cljc"]}})
+                    "src/bitecho/core/protocol/relay.cljc"
+                    "src/bitecho/defense/core.cljc"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
