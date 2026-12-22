@@ -6,6 +6,8 @@
      live `ns1..ns3 /statusz` §7.2 telemetry ceilings) using isolated throwaway `--state-dir`
      and explicit `:soak-probe` labeling (never touches `devnet.bitecho.org`)."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.config.flags :as flags]
+            [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -359,7 +361,53 @@
                       (nil? (env2/peer-pin-version st-unpin (:pid ns3)))
                       (nil? (env2/peer-pin-version st-unpin (:pid ns2) alias-reg))
                       (boolean (some #(= :env2-pin-reset (:code %)) unpin-fx)))
-        ok? (and mix1-ok? mix2-ok? mix3-ok? mix4-ok? mix5-ok?)
+        ;; S5-MIX-6: Wave-2 S5-1b dual-read + strict CLI flags + L1 overflow prescan + S5b-2 record_codec
+        f-ok (flags/parse-envelope-v2-flags ["--envelope-v2-read=true" "--envelope-v2-emit=false"])
+        f-bad (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "fasle"])
+        pqc-call-res (env2/sign-envelope-v2
+                      {:v 2 :t :rpc/call :net env2/default-net-uri :id "mix6-pqc"
+                       :to {:kind :validator :id "ns1"} :from (:principal-id (principal/derive-principal-id :mldsa65 (:signer-pk dsa-signer)))
+                       :ts-ms 1797910000000 :body {:id "mix6-pqc" :op :chain-state :payload {}}}
+                      dsa-signer {:dsa-provider dsa-prov})
+        ed-call-res (env2/sign-envelope-v2
+                     {:v 2 :t :rpc/call :net env2/default-net-uri :id "mix6-ed"
+                      :to {:kind :validator :id "ns1"} :from (:pid node1)
+                      :ts-ms 1797910000000 :body {:id "mix6-ed" :op :chain-state :payload {}}}
+                     node1)
+        pqc-in (when (:ok? pqc-call-res)
+                 (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-canonical (:envelope pqc-call-res))
+                                                    {:envelope-v2-read? true :net-uri env2/default-net-uri :dsa-provider dsa-prov}))
+        ed-in (when (:ok? ed-call-res)
+                (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-canonical (:envelope ed-call-res))
+                                                   {:envelope-v2-read? true :net-uri env2/default-net-uri :dsa-provider dsa-prov}))
+        l1-max-i64 (make-bytes [215 248 0x7f 0xff 0xff 0xff 0xff 0xff 0xff 0xff])
+        l1-res (fressian/decode-wire-bounded l1-max-i64 {:class :standard})
+        rc-ptr {:pointer/authority (str/lower-case (basalt/bytes->hex (:signer-pk node1)))
+                :pointer/subnet "bitecho.org/dev"
+                :pointer/path "soak/mix6.edn"
+                :pointer/target (apply str (repeat 64 "a"))
+                :pointer/seq 1
+                :pointer/mode :full
+                :pointer/proof {:proof/type :self}
+                :pointer/retention-policy :retention/archive}
+        rc-signed (rc/sign-record-pointer (:signer-sk node1) rc-ptr {:leader-term 3})
+        rc-put (when (:ok? rc-signed) (rc/pointer->record-put (:pointer rc-signed)))
+        rc-rt (when (:ok? rc-put) (rc/record-put->pointer (:record-put rc-put)))
+        mix6-ok? (and (true? (:ok? f-ok))
+                      (true? (:envelope-v2-read? f-ok))
+                      (false? (:envelope-v2-emit? f-ok))
+                      (false? (:ok? f-bad))
+                      (true? (:ok? pqc-in))
+                      (= 2 (:wire-version pqc-in))
+                      (false? (:ok? ed-in))
+                      (= :env2-pqc-signer-required (:error ed-in))
+                      (false? (:ok? l1-res))
+                      (true? (:ok? rc-signed))
+                      (nil? (get-in rc-signed [:pointer :pointer/retention-policy]))
+                      (= 3 (get-in rc-signed [:pointer :pointer/leader-term]))
+                      (true? (:ok? rc-put))
+                      (true? (:ok? rc-rt)))
+        ok? (and mix1-ok? mix2-ok? mix3-ok? mix4-ok? mix5-ok? mix6-ok?)
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
      :behavioral? true
@@ -370,6 +418,7 @@
                :s5-mix-3-ok? mix3-ok?
                :s5-mix-4-ok? mix4-ok?
                :s5-mix-5-ok? mix5-ok?
+               :s5-mix-6-ok? mix6-ok?
                :golden-vectors-passed (count (filter :ok? gv-results))
                :sybil-evictions sybil-evictions
                :bomb-gauntlet-ms bomb-ms}}))
@@ -672,7 +721,7 @@
               :wait-cursor-rc (when r-cur (:exit r-cur))
               :cursor (when cur-json (get cur-json "cursor"))}}))
 
-(defn- extract-sc4-and-halt-counts
+(defn extract-sc4-and-halt-counts
   "Pure helper (`L1`) extracting real `sc4-*`, `fsync`, and `halt` diagnostic counts
    from a `/statusz` JSON map (matching both kebab-case and snake_case keys across
    top-level `diagnostics` and nested `diagnostics.runtime.diagnostics-counts`)."
@@ -826,7 +875,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.6"
+    {:suite-version "soak-suite-v1.7"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

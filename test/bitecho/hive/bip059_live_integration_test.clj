@@ -1,0 +1,86 @@
+(ns bitecho.hive.bip059-live-integration-test
+  "Deterministic unit tests for the thin `bip059-live-integration` boundary shell
+   using injectable HTTP/exec stubs (zero external network or filesystem dependency)."
+  (:require [bitecho.hive.scenarios.bip059-live-integration :as runner]
+            [clojure.data.json :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]))
+
+(defn- mock-statusz
+  [epoch & [{:keys [emit-on?] :or {emit-on? false}}]]
+  (json/write-str
+   {"finalized_epoch" epoch
+    "version" "0.23.28"
+    "stalled" false
+    "latency" {"state_save_latency_ms" {"p95" 4.0}
+               "event_loop_lag_ms" {"p95" 12.0}}
+    "memory" {"heap-used-bytes" 52428800}
+    "security_flags" {"subnet_id" "bitecho.org/infra"
+                      "require_pqc" true
+                      "require_pqc_validator_qc" true
+                      "validator_pqc_qc_ready" true}
+    "envelope_v2" {"read_enabled" true
+                   "emit_enabled" emit-on?
+                   "pin_enforce" false
+                   "pin_persist" false
+                   "tx_v2" 0}
+    "diagnostics" {"runtime" {"diagnostics-counts" {}}}}))
+
+(deftest live-int-1-fleet-parity-pass-and-hold-fail-test
+  (testing "LIVE-INT-1 passes when 3/3 relays are healthy, skew <= 2, and holds OFF"
+    (let [get-fn (fn [url _]
+                   (cond
+                     (str/ends-with? url "/healthz") {:ok? true :status 200 :body "{\"ok\":true}"}
+                     (str/includes? url "ns1") {:ok? true :status 200 :body (mock-statusz 332300)}
+                     (str/includes? url "ns2") {:ok? true :status 200 :body (mock-statusz 332301)}
+                     :else {:ok? true :status 200 :body (mock-statusz 332300)}))
+          r (runner/run-live-int-1-fleet-parity {:http-get-fn get-fn})]
+      (is (= :pass (:status r)))
+      (is (= 1 (get-in r [:details :epoch-skew])))
+      (is (empty? (get-in r [:details :hard-hold-violations])))))
+  (testing "LIVE-INT-1 fails closed when any relay flips envelope_v2 emit_enabled=true"
+    (let [get-fn (fn [url _]
+                   (cond
+                     (str/ends-with? url "/healthz") {:ok? true :status 200 :body "{\"ok\":true}"}
+                     (str/includes? url "ns1") {:ok? true :status 200 :body (mock-statusz 332300 {:emit-on? true})}
+                     :else {:ok? true :status 200 :body (mock-statusz 332300)}))
+          r (runner/run-live-int-1-fleet-parity {:http-get-fn get-fn})]
+      (is (= :fail (:status r)))
+      (is (= [:envelope-v2-emit-enabled] (get-in r [:details :hard-hold-violations]))))))
+
+(deftest live-int-4-envelope-v2-relay-adversarial-test
+  (testing "LIVE-INT-4 passes when live signed ML-DSA-65 v2 succeeds and all 6 adversarial probes reject (< 500)"
+    (let [calls (atom 0)
+          get-fn (fn [_ _]
+                   (let [n (swap! calls inc)]
+                     {:ok? true :status 200 :body (mock-statusz (+ 332300 n))}))
+          post-calls (atom 0)
+          post-fn (fn [_ _ _ _]
+                    (let [n (swap! post-calls inc)]
+                      (if (= n 1)
+                        {:ok? true :status 200 :body "{\"ok\":true,\"req_id\":\"r1\"}"}
+                        {:ok? false :status 400 :body "{\"ok\":false,\"error\":\"rejected\"}"})))
+          r (runner/run-live-int-4-envelope-v2-relay {:http-get-fn get-fn :http-post-fn post-fn})]
+      (is (= :pass (:status r)))
+      (is (= 7 @post-calls))
+      (is (true? (get-in r [:details :adversarial :ok?]))))))
+
+(deftest live-int-5-cli-and-cursor-test
+  (testing "LIVE-INT-5 passes when all 6 negative CLI cases exit 1, status matches sha, and wait-event exits 0"
+    (let [sha "959dc453351a1888d345c4aad5b4874c958d49b94f839ccf55faf59006e8a704"
+          exec-fn (fn [& args]
+                    (let [av (vec args)]
+                      (cond
+                        (some #{"--require-pqc=0" "--envelope-v2-emit=yes" "fasle" "-5" "--after-cursor" "--autonomous=0"} av)
+                        {:exit 1 :out "invalid-cli-flag" :err ""}
+                        (some #{"status"} av)
+                        {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha}) :err ""}
+                        (some #{"wait-event"} av)
+                        {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
+                        :else {:exit 1 :out "" :err "unexpected"})))
+          r (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
+                                                   :state-dir "/tmp/fake"
+                                                   :expected-binary-sha256 sha
+                                                   :exec-fn exec-fn})]
+      (is (= :pass (:status r)))
+      (is (true? (get-in r [:details :bin-match?]))))))

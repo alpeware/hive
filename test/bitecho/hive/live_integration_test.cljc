@@ -1,0 +1,154 @@
+(ns bitecho.hive.live-integration-test
+  "Strict TDD generative tests (`AGENTS.md` Rules 1, 2, 5) for `bitecho.hive.live-integration`
+   (BIP-059 Live-Network Integration Scenario Suite `LIVE-INT-1..6` pure evaluator & renderer)."
+  (:require [bitecho.hive.live-integration :as li]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [clojure.test.check :as tc]
+            [clojure.test.check.generators :as gen]
+            [clojure.test.check.properties :as prop]))
+
+(def ^:private healthy-relay-base
+  {:ok? true
+   :finalized-epoch 332300
+   :state-save-p95-ms 8.0
+   :event-loop-lag-p95-ms 25.0
+   :heap-used-mib 64.0
+   :sc4-errors 0
+   :halt-errors 0
+   :stalled? false
+   :require-pqc? true
+   :require-pqc-validator-qc? true
+   :validator-pqc-qc-ready? true
+   :cell-shadow-active? false
+   :envelope-v2 {:read-enabled? true
+                 :emit-enabled? false
+                 :pin-enforce? false
+                 :pin-persist? false
+                 :tx-v2 0}})
+
+#?(:clj
+   (deftest sc1-live-integration-purity-test
+     (testing "SC-1: src/bitecho/hive/live_integration.cljc has 0 atoms, 0 wall-clock calls, 0 unseeded rand calls"
+       (let [src (slurp "src/bitecho/hive/live_integration.cljc")]
+         (is (not (re-find #"\(\s*atom\b|\(\s*swap!\b|\(\s*reset!\b" src)))
+         (is (not (re-find #"System/currentTimeMillis|js/Date\.now|\.now\s+js/Date" src)))
+         (is (not (re-find #"\(\s*rand\b|\(\s*rand-int\b|\(\s*rand-nth\b" src)))))))
+
+(deftest prop-fleet-parity-skew-and-hard-hold-test
+  (testing "Any finalized-epoch skew > max-epoch-skew or any flipped hard-hold MUST fail closed"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [base-epoch (gen/choose 1000 500000)
+                              skew (gen/choose 0 10)
+                              max-skew (gen/choose 1 4)
+                              emit-on? gen/boolean
+                              pin-enf? gen/boolean
+                              tx-v2 (gen/choose 0 3)
+                              cell-on? gen/boolean]
+                             (let [s1 (assoc healthy-relay-base :relay "https://ns1.bitecho.org"
+                                             :finalized-epoch base-epoch
+                                             :cell-shadow-active? cell-on?
+                                             :envelope-v2 {:read-enabled? true
+                                                           :emit-enabled? emit-on?
+                                                           :pin-enforce? pin-enf?
+                                                           :pin-persist? false
+                                                           :tx-v2 tx-v2})
+                                   s2 (assoc healthy-relay-base :relay "https://ns2.bitecho.org"
+                                             :finalized-epoch (+ base-epoch skew))
+                                   s3 (assoc healthy-relay-base :relay "https://ns3.bitecho.org"
+                                             :finalized-epoch base-epoch)
+                                   ev (li/evaluate-fleet-parity [s1 s2 s3] {:max-epoch-skew max-skew})
+                                   expected-ok? (and (<= skew max-skew)
+                                                     (not emit-on?)
+                                                     (not pin-enf?)
+                                                     (zero? tx-v2)
+                                                     (not cell-on?))]
+                               (and (= expected-ok? (:ok? ev))
+                                    (= skew (:epoch-skew ev))
+                                    (if (or emit-on? pin-enf? (pos? tx-v2) cell-on?)
+                                      (boolean (seq (:hard-hold-violations ev)))
+                                      (empty? (:hard-hold-violations ev))))))
+               :seed 20261221)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-sri-matrix-split-brain-and-tamper-test
+  (testing "Any SRI mismatch or cross-endpoint bundle hash divergence MUST fail closed"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [tamper-sri? gen/boolean
+                              split-brain? gen/boolean
+                              missing-sci? gen/boolean]
+                             (let [h-chat "sha384-chatAAA"
+                                   h-br "sha384-brBBB"
+                                   h-sci "sha384-sciCCC"
+                                   good-ep (fn [ep]
+                                             {:endpoint ep
+                                              :index-ok? true
+                                              :bundles {"chat.js" {:ok? true :declared-sri h-chat :computed-sri h-chat}
+                                                        "bitecho-browser.js" {:ok? true :declared-sri h-br :computed-sri h-br}
+                                                        "bitecho-sci.js" {:ok? true :declared-sri h-sci :computed-sri h-sci}}})
+                                   ep1 (good-ep "https://ns1.bitecho.org")
+                                   ep2 (cond-> (good-ep "https://ns2.bitecho.org")
+                                         tamper-sri? (assoc-in [:bundles "chat.js" :computed-sri] "sha384-TAMPERED")
+                                         split-brain? (assoc-in [:bundles "bitecho-browser.js"]
+                                                                {:ok? true :declared-sri "sha384-ALT" :computed-sri "sha384-ALT"})
+                                         missing-sci? (assoc-in [:bundles "bitecho-sci.js" :ok?] false))
+                                   ev (li/evaluate-sri-matrix [ep1 ep2] {:required-bundles ["chat.js" "bitecho-browser.js" "bitecho-sci.js"]})
+                                   expected-ok? (and (not tamper-sri?) (not split-brain?) (not missing-sci?))]
+                               (= expected-ok? (:ok? ev))))
+               :seed 20261222)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-adversarial-probes-fail-closed-test
+  (testing "Any accepted adversarial probe, HTTP 5xx, or stalled/regressed epoch MUST fail closed"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [accepted? gen/boolean
+                              http-5xx? gen/boolean
+                              epoch-before (gen/choose 100 500000)
+                              epoch-delta (gen/choose -2 5)]
+                             (let [probes [{:id :tampered-sig :rejected? (not accepted?) :http-status (if http-5xx? 500 400)}
+                                           {:id :wrong-net :rejected? true :http-status 400}
+                                           {:id :polyglot-v2 :rejected? true :http-status 400}
+                                           {:id :classical-ed25519 :rejected? true :http-status 400}
+                                           {:id :sci-eval-http :rejected? true :http-status 403}
+                                           {:id :billion-laughs :rejected? true :http-status 400}]
+                                   ev (li/evaluate-adversarial-probes
+                                       {:probes probes
+                                        :required-probe-ids [:tampered-sig :wrong-net :polyglot-v2
+                                                             :classical-ed25519 :sci-eval-http :billion-laughs]
+                                        :epoch-before epoch-before
+                                        :epoch-after (+ epoch-before epoch-delta)})
+                                   expected-ok? (and (not accepted?)
+                                                     (not http-5xx?)
+                                                     (>= epoch-delta 0))]
+                               (= expected-ok? (:ok? ev))))
+               :seed 20261223)]
+      (is (:pass? res) (pr-str res)))))
+
+(deftest prop-suite-verdict-completeness-and-report-test
+  (testing "Suite passes iff all 6 LIVE-INT scenarios pass with zero hard-hold violations"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [drop-one? gen/boolean
+                              fail-one? gen/boolean
+                              hold-violation? gen/boolean]
+                             (let [base (into {} (map (fn [sid] [sid {:status :pass :duration-ms 42 :details {}}])
+                                                      li/scenario-ids))
+                                   results (cond-> base
+                                             drop-one? (dissoc :live-int-6-tracker-fold)
+                                             fail-one? (assoc-in [:live-int-4-envelope-v2-relay :status] :fail))
+                                   holds (if hold-violation? [:envelope-v2-emit-enabled] [])
+                                   verdict (li/evaluate-live-integration-suite
+                                            {:wave-sha "99195f1"
+                                             :hard-hold-violations holds
+                                             :scenario-results results})
+                                   md (li/render-markdown-report verdict)
+                                   expected-ok? (and (not drop-one?) (not fail-one?) (not hold-violation?))]
+                               (and (= expected-ok? (:ok? verdict))
+                                    (= "bip059-live-int-v1" (:suite-version verdict))
+                                    (str/includes? md "99195f1")
+                                    (str/includes? md (if expected-ok? "PASS" "FAIL")))))
+               :seed 20261224)]
+      (is (:pass? res) (pr-str res)))))

@@ -37,7 +37,11 @@
                     "src/bitecho/node_main.cljs"
                     "src/bitecho/shell/light_node.clj"
                     "src/bitecho/shell/light_node_shared.cljc"
-                    "src/bitecho/core/data.cljc"]}
+                    "src/bitecho/core/data.cljc"
+                    "src/bitecho/core/record_codec.cljc"
+                    "src/bitecho/shell/acme.clj"
+                    "src/bitecho/shell/http.clj"
+                    "src/bitecho/shell/infra.clj"]}
 
    :s-canary-acl
    {:id :s-canary-acl
@@ -137,6 +141,11 @@
     :ratchet-ref "BIP-059-S5"
     :path-prefixes ["src/bitecho/rpc/envelope_v2.cljc"
                     "src/bitecho/fressian.cljc"
+                    "src/bitecho/config/flags.cljc"
+                    "src/bitecho/core/mesh.cljc"
+                    "src/bitecho/shell/mesh.clj"
+                    "src/bitecho/shell/mesh_shared.cljc"
+                    "src/bitecho/shell/discovery.clj"
                     "src/bitecho/transport/rpc.cljc"
                     "src/bitecho/transport/peer_rpc.cljc"
                     "src/bitecho/core/protocol/relay.cljc"]}})

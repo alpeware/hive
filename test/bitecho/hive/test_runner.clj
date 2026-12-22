@@ -2,6 +2,7 @@
   "Test runner for Bitecho Hive (`alpeware/hive`)."
   (:require [bitecho.hive.agent-runner-test]
             [bitecho.hive.arena-bounty-test]
+            [bitecho.hive.bip059-live-integration-test]
             [bitecho.hive.bounty-market-test]
             [bitecho.hive.caretaker-test]
             [bitecho.hive.cli-test]
@@ -13,6 +14,7 @@
             [bitecho.hive.genesis-test]
             [bitecho.hive.harness-bench-test]
             [bitecho.hive.headless-invite-test]
+            [bitecho.hive.live-integration-test]
             [bitecho.hive.manifest-test]
             [bitecho.hive.mealy-bip002-hive-test]
             [bitecho.hive.onboarding-bounty-e2e-test]
@@ -78,6 +80,8 @@
    'bitecho.hive.sim-utility-test
    'bitecho.hive.soak-gate-test
    'bitecho.hive.soak-suite-v1-test
+   'bitecho.hive.live-integration-test
+   'bitecho.hive.bip059-live-integration-test
    'bitecho.hive.trace-viz-test
    'bitecho.hive.turn-delta-amendment-test
    'bitecho.hive.twin-coordinator-test
