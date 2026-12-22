@@ -418,3 +418,60 @@
                                     (empty? (:uncovered-paths dec)))))
                :seed 20261222)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-wave15b-two-sample-lag-gate-suppresses-blip-but-fails-sustained-breach-test
+  (testing "Wave 15B 2-sample lag gate suppresses isolated single-tick blips while ALWAYS failing sustained breaches and missing rechecks (Axiom 2971)"
+    (let [ceiling (:max-event-loop-lag-p95-ms sg/telemetry-ceilings)
+          res (tc/quick-check
+               80
+               (prop/for-all [s1 (gen/choose 0 600)
+                              s2 (gen/one-of [(gen/return nil) (gen/choose 0 600)])]
+                             (let [r (sg/resolve-two-sample-lag-ms s1 s2 ceiling)
+                                   s1-breach? (> (double s1) ceiling)
+                                   s2-breach? (and (some? s2) (> (double s2) ceiling))
+                                   dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths ["src/bitecho/full_node_main.cljs"]
+                                         :scenario-results all-passing-results
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry (assoc healthy-telemetry
+                                                           :event-loop-lag-p95-ms (:effective-lag-ms r))
+                                         :elapsed-min 20
+                                         :elapsed-epochs 120})]
+                               (cond
+                                 ;; Nominal first sample: no recheck needed, passes gate
+                                 (not s1-breach?)
+                                 (and (false? (:recheck-needed? r))
+                                      (false? (:sustained-breach? r))
+                                      (false? (:blip-suppressed? r))
+                                      (= (double s1) (:effective-lag-ms r))
+                                      (true? (:promote? dec)))
+
+                                 ;; Breach without recheck sample: MUST fail closed
+                                 (nil? s2)
+                                 (and (true? (:recheck-needed? r))
+                                      (true? (:sustained-breach? r))
+                                      (false? (:blip-suppressed? r))
+                                      (= (double s1) (:effective-lag-ms r))
+                                      (false? (:promote? dec))
+                                      (some #{:event-loop-lag-p95-exceeded} (:ceiling-breaches dec)))
+
+                                 ;; Sustained breach (both > ceiling): MUST NEVER mask stall
+                                 s2-breach?
+                                 (and (false? (:recheck-needed? r))
+                                      (true? (:sustained-breach? r))
+                                      (false? (:blip-suppressed? r))
+                                      (= (double (max s1 s2)) (:effective-lag-ms r))
+                                      (false? (:promote? dec))
+                                      (some #{:event-loop-lag-p95-exceeded} (:ceiling-breaches dec)))
+
+                                 ;; Single-tick blip cleared on confirmation poll: suppressed & counted
+                                 :else
+                                 (and (false? (:recheck-needed? r))
+                                      (false? (:sustained-breach? r))
+                                      (true? (:blip-suppressed? r))
+                                      (= (double s1) (:initial-blip-ms r))
+                                      (= (double s2) (:effective-lag-ms r))
+                                      (true? (:promote? dec))))))
+               :seed 20261222)]
+      (is (:pass? res) (pr-str res)))))

@@ -748,37 +748,64 @@
                                     (str/includes? % "double_vote")))
      :halt-errors (sum-matching #(str/includes? % "halt"))}))
 
+(defn- parse-fleet-statusz
+  [base r]
+  (if (:ok? r)
+    (try
+      (let [d (json/read-str (:body r))
+            {:keys [sc4-errors halt-errors]} (extract-sc4-and-halt-counts d)]
+        {:ok? true
+         :relay base
+         :epoch (long (or (get d "finalized_epoch") 0))
+         :state-save-p95-ms (double (or (get-in d ["latency" "state_save_latency_ms" "p95"]) 0.0))
+         :event-loop-lag-p95-ms (double (or (get-in d ["latency" "event_loop_lag_ms" "p95"]) 0.0))
+         :heap-used-mib (/ (double (or (get-in d ["memory" "heap-used-bytes"])
+                                       (get-in d ["memory" "heap_used_bytes"])
+                                       0.0))
+                           1048576.0)
+         :sc4-errors sc4-errors
+         :halt-errors halt-errors
+         :stalled? (boolean (get d "stalled"))})
+      (catch Exception e
+        {:ok? false :relay base :error (.getMessage e)}))
+    {:ok? false :relay base :status (:status r)}))
+
 (defn poll-fleet-telemetry
   "Polls `/statusz` across `relays` and aggregates worst-case BIP-048 §7.2 metrics
-   including real `SC-4`, `fsync`, and `halt` diagnostic counts."
-  [{:keys [relays http-get-fn timeout-ms]
-    :or {relays default-relays timeout-ms 10000}}]
+   including real `SC-4`, `fsync`, and `halt` diagnostic counts.
+   Wave 15B 2-sample lag gate (`Axiom 2971`): when a relay's first sample exceeds
+   `:max-event-loop-lag-p95-ms`, performs one confirmation poll after `recheck-delay-ms`
+   and resolves via `sg/resolve-two-sample-lag-ms` (suppressing cleared single-tick blips
+   with counted diagnostics while still failing closed on sustained breaches or failed rechecks)."
+  [{:keys [relays http-get-fn timeout-ms recheck-delay-ms sleep-fn]
+    :or {relays default-relays timeout-ms 10000 recheck-delay-ms 2000}}]
   (let [get! (or http-get-fn http-get-string)
+        sleep! (or sleep-fn #(Thread/sleep (long %)))
+        lag-ceil (:max-event-loop-lag-p95-ms sg/telemetry-ceilings)
         samples (mapv (fn [base]
-                        (let [r (get! (str base "/statusz") timeout-ms)]
-                          (if (:ok? r)
-                            (try
-                              (let [d (json/read-str (:body r))
-                                    {:keys [sc4-errors halt-errors]} (extract-sc4-and-halt-counts d)]
-                                {:ok? true
-                                 :relay base
-                                 :epoch (long (or (get d "finalized_epoch") 0))
-                                 :state-save-p95-ms (double (or (get-in d ["latency" "state_save_latency_ms" "p95"]) 0.0))
-                                 :event-loop-lag-p95-ms (double (or (get-in d ["latency" "event_loop_lag_ms" "p95"]) 0.0))
-                                 :heap-used-mib (/ (double (or (get-in d ["memory" "heap-used-bytes"])
-                                                               (get-in d ["memory" "heap_used_bytes"])
-                                                               0.0))
-                                                   1048576.0)
-                                 :sc4-errors sc4-errors
-                                 :halt-errors halt-errors
-                                 :stalled? (boolean (get d "stalled"))})
-                              (catch Exception e
-                                {:ok? false :relay base :error (.getMessage e)}))
-                            {:ok? false :relay base :status (:status r)})))
+                        (let [s1 (parse-fleet-statusz base (get! (str base "/statusz") timeout-ms))]
+                          (if (and (:ok? s1)
+                                   (> (double (:event-loop-lag-p95-ms s1)) lag-ceil))
+                            (do
+                              (when (pos? (long recheck-delay-ms))
+                                (sleep! recheck-delay-ms))
+                              (let [s2 (parse-fleet-statusz base (get! (str base "/statusz") timeout-ms))
+                                    s2-lag (when (:ok? s2) (:event-loop-lag-p95-ms s2))
+                                    resolved (sg/resolve-two-sample-lag-ms
+                                              (:event-loop-lag-p95-ms s1) s2-lag lag-ceil)]
+                                (cond-> (assoc (if (:ok? s2) s2 s1)
+                                               :event-loop-lag-p95-ms (:effective-lag-ms resolved)
+                                               :lag-rechecked? true
+                                               :lag-blip-suppressed? (boolean (:blip-suppressed? resolved)))
+                                  (:blip-suppressed? resolved)
+                                  (assoc :initial-lag-blip-ms (:initial-blip-ms resolved)))))
+                            s1)))
                       relays)
-        ok-samples (filter :ok? samples)]
+        ok-samples (filter :ok? samples)
+        suppressed-relays (vec (keep #(when (:lag-blip-suppressed? %) (:relay %)) samples))]
     {:samples samples
      :all-ok? (= (count ok-samples) (count relays))
+     :lag-blip-suppressed-relays suppressed-relays
      :telemetry (if (seq ok-samples)
                   {:state-save-p95-ms (apply max (map :state-save-p95-ms ok-samples))
                    :event-loop-lag-p95-ms (apply max (map :event-loop-lag-p95-ms ok-samples))

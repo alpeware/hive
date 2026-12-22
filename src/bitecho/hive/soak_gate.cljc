@@ -214,6 +214,43 @@
        sort
        vec))
 
+(defn resolve-two-sample-lag-ms
+  "Pure Wave 15B 2-sample event-loop lag hysteresis helper (Sans-IO, `Axiom 2971`).
+   Suppresses isolated single-tick snapshot-encode lag blips that clear on a second
+   confirmation sample, while ALWAYS failing closed on sustained breaches (both samples
+   `> ceiling-ms`) or missing/failed confirmation samples (`s2-ms == nil`)."
+  ([s1-ms s2-ms]
+   (resolve-two-sample-lag-ms s1-ms s2-ms (:max-event-loop-lag-p95-ms telemetry-ceilings)))
+  ([s1-ms s2-ms ceiling-ms]
+   (let [s1 (double (or s1-ms 0.0))
+         ceil (double (or ceiling-ms (:max-event-loop-lag-p95-ms telemetry-ceilings)))
+         s1-breach? (> s1 ceil)]
+     (cond
+       (not s1-breach?)
+       {:effective-lag-ms s1
+        :recheck-needed? false
+        :sustained-breach? false
+        :blip-suppressed? false}
+
+       (nil? s2-ms)
+       {:effective-lag-ms s1
+        :recheck-needed? true
+        :sustained-breach? true
+        :blip-suppressed? false}
+
+       (> (double s2-ms) ceil)
+       {:effective-lag-ms (max s1 (double s2-ms))
+        :recheck-needed? false
+        :sustained-breach? true
+        :blip-suppressed? false}
+
+       :else
+       {:effective-lag-ms (double s2-ms)
+        :recheck-needed? false
+        :sustained-breach? false
+        :blip-suppressed? true
+        :initial-blip-ms s1}))))
+
 (defn check-telemetry-ceilings
   "Evaluates `telemetry` against BIP-048 §7.2 ceilings. Returns vector of breach keywords."
   [telemetry]

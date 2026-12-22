@@ -14,6 +14,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hive.live-integration :as li]
             [bitecho.hive.scenarios.soak-suite-v1 :as soak]
+            [bitecho.hive.soak-gate :as sg]
             [bitecho.index.tracker :as tracker]
             [bitecho.rpc.envelope-v2 :as env2]
             [clojure.data.json :as json]
@@ -183,13 +184,33 @@
 
 (defn run-live-int-1-fleet-parity
   "LIVE-INT-1: Polls `/statusz` and `/healthz` across `relays` and evaluates parity,
-   §7.2 ceilings, PQC enforcement, and overnight hard holds via `li/evaluate-fleet-parity`."
-  [{:keys [relays http-get-fn timeout-ms max-epoch-skew]
-    :or {relays default-relays timeout-ms 10000 max-epoch-skew 2}}]
+   §7.2 ceilings, PQC enforcement, and overnight hard holds via `li/evaluate-fleet-parity`.
+   Wave 15B 2-sample lag gate (`Axiom 2971`): rechecks any relay with first-sample lag
+   exceeding `:max-event-loop-lag-p95-ms` after `recheck-delay-ms` via `sg/resolve-two-sample-lag-ms`."
+  [{:keys [relays http-get-fn timeout-ms max-epoch-skew recheck-delay-ms sleep-fn]
+    :or {relays default-relays timeout-ms 10000 max-epoch-skew 2 recheck-delay-ms 2000}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn http-get-string)
+        sleep! (or sleep-fn #(Thread/sleep (long %)))
+        lag-ceil (:max-event-loop-lag-p95-ms sg/telemetry-ceilings)
         samples (mapv (fn [base]
-                        (let [sz (parse-statusz-sample base (get! (str base "/statusz") timeout-ms))
+                        (let [sz1 (parse-statusz-sample base (get! (str base "/statusz") timeout-ms))
+                              sz (if (and (:ok? sz1)
+                                          (> (double (:event-loop-lag-p95-ms sz1)) lag-ceil))
+                                   (do
+                                     (when (pos? (long recheck-delay-ms))
+                                       (sleep! recheck-delay-ms))
+                                     (let [sz2 (parse-statusz-sample base (get! (str base "/statusz") timeout-ms))
+                                           s2-lag (when (:ok? sz2) (:event-loop-lag-p95-ms sz2))
+                                           resolved (sg/resolve-two-sample-lag-ms
+                                                     (:event-loop-lag-p95-ms sz1) s2-lag lag-ceil)]
+                                       (cond-> (assoc (if (:ok? sz2) sz2 sz1)
+                                                      :event-loop-lag-p95-ms (:effective-lag-ms resolved)
+                                                      :lag-rechecked? true
+                                                      :lag-blip-suppressed? (boolean (:blip-suppressed? resolved)))
+                                         (:blip-suppressed? resolved)
+                                         (assoc :initial-lag-blip-ms (:initial-blip-ms resolved)))))
+                                   sz1)
                               hz (get! (str base "/healthz") timeout-ms)]
                           (assoc sz :healthz-ok? (boolean (:ok? hz)))))
                       relays)

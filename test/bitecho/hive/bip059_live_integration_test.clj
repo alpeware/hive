@@ -7,13 +7,13 @@
             [clojure.test :refer [deftest is testing]]))
 
 (defn- mock-statusz
-  [epoch & [{:keys [emit-on?] :or {emit-on? false}}]]
+  [epoch & [{:keys [emit-on? lag-p95-ms] :or {emit-on? false lag-p95-ms 12.0}}]]
   (json/write-str
    {"finalized_epoch" epoch
     "version" "0.23.28"
     "stalled" false
     "latency" {"state_save_latency_ms" {"p95" 4.0}
-               "event_loop_lag_ms" {"p95" 12.0}}
+               "event_loop_lag_ms" {"p95" lag-p95-ms}}
     "memory" {"heap-used-bytes" 52428800}
     "security_flags" {"subnet_id" "bitecho.org/infra"
                       "require_pqc" true
@@ -46,7 +46,29 @@
                      :else {:ok? true :status 200 :body (mock-statusz 332300)}))
           r (runner/run-live-int-1-fleet-parity {:http-get-fn get-fn})]
       (is (= :fail (:status r)))
-      (is (= [:envelope-v2-emit-enabled] (get-in r [:details :hard-hold-violations]))))))
+      (is (= [:envelope-v2-emit-enabled] (get-in r [:details :hard-hold-violations])))))
+  (testing "Wave 15B 2-sample lag gate: isolated 1-tick blip passes with counted suppression; sustained breach fails closed (Axiom 2971)"
+    (let [ns3-calls (atom 0)
+          blip-get (fn [url _]
+                     (cond
+                       (str/ends-with? url "/healthz") {:ok? true :status 200 :body "{\"ok\":true}"}
+                       (str/includes? url "ns3")
+                       (let [n (swap! ns3-calls inc)]
+                         {:ok? true :status 200 :body (mock-statusz 332300 {:lag-p95-ms (if (= 1 n) 135.0 18.0)})})
+                       :else {:ok? true :status 200 :body (mock-statusz 332300)}))
+          r-blip (runner/run-live-int-1-fleet-parity {:http-get-fn blip-get :sleep-fn (fn [_] nil)})
+          sustained-get (fn [url _]
+                          (cond
+                            (str/ends-with? url "/healthz") {:ok? true :status 200 :body "{\"ok\":true}"}
+                            (str/includes? url "ns3")
+                            {:ok? true :status 200 :body (mock-statusz 332300 {:lag-p95-ms 142.0})}
+                            :else {:ok? true :status 200 :body (mock-statusz 332300)}))
+          r-sustained (runner/run-live-int-1-fleet-parity {:http-get-fn sustained-get :sleep-fn (fn [_] nil)})]
+      (is (= 2 @ns3-calls))
+      (is (= :pass (:status r-blip)))
+      (is (= 1 (count (filter :lag-blip-suppressed? (get-in r-blip [:details :samples])))))
+      (is (= :fail (:status r-sustained)))
+      (is (some #{:event-loop-lag-p95-exceeded} (get-in r-sustained [:details :telemetry-breaches]))))))
 
 (deftest live-int-4-envelope-v2-relay-adversarial-test
   (testing "LIVE-INT-4 passes when live signed ML-DSA-65 v2 succeeds and all 6 adversarial probes reject (< 500)"

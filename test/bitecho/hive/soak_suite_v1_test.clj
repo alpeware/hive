@@ -264,3 +264,38 @@
       (is (true? (get-in res [:checks :http-read-blob-dual-accept-ok?])))
       (is (true? (get-in res [:checks :behind-head-nonce-ok?])))
       (is (true? (get-in res [:checks :relay-poll-dual-accept-ok?]))))))
+
+(deftest test-wave15b-poll-fleet-telemetry-two-sample-lag-gate-test
+  (testing "poll-fleet-telemetry rechecks single-tick >100ms lag blips, suppresses cleared blip with counted diagnostic, and FAILS sustained breaches or failed rechecks (Axiom 2971)"
+    (let [mk-body (fn [lag]
+                    (str "{\"finalized_epoch\":332300,\"stalled\":false,\"latency\":{\"state_save_latency_ms\":{\"p95\":4},\"event_loop_lag_ms\":{\"p95\":" lag "}},\"memory\":{\"heap_used_bytes\":44000000}}"))
+          blip-calls (atom 0)
+          blip-res (suite/poll-fleet-telemetry
+                    {:relays ["https://ns1.bitecho.org" "https://ns3.bitecho.org"]
+                     :sleep-fn (fn [_] nil)
+                     :http-get-fn (fn [url _]
+                                    (if (str/includes? url "ns3")
+                                      (let [n (swap! blip-calls inc)]
+                                        {:ok? true :status 200 :body (mk-body (if (= 1 n) 138.0 21.0))})
+                                      {:ok? true :status 200 :body (mk-body 12.0)}))})
+          sustained-res (suite/poll-fleet-telemetry
+                         {:relays ["https://ns1.bitecho.org" "https://ns3.bitecho.org"]
+                          :sleep-fn (fn [_] nil)
+                          :http-get-fn (fn [url _]
+                                         (if (str/includes? url "ns3")
+                                           {:ok? true :status 200 :body (mk-body 145.0)}
+                                           {:ok? true :status 200 :body (mk-body 12.0)}))})
+          fail-recheck-calls (atom 0)
+          fail-recheck-res (suite/poll-fleet-telemetry
+                            {:relays ["https://ns3.bitecho.org"]
+                             :sleep-fn (fn [_] nil)
+                             :http-get-fn (fn [_ _]
+                                            (if (= 1 (swap! fail-recheck-calls inc))
+                                              {:ok? true :status 200 :body (mk-body 140.0)}
+                                              {:ok? false :status 503 :error "recheck-failed"}))})]
+      (is (= 2 @blip-calls))
+      (is (= 21.0 (get-in blip-res [:telemetry :event-loop-lag-p95-ms])))
+      (is (= ["https://ns3.bitecho.org"] (:lag-blip-suppressed-relays blip-res)))
+      (is (= 145.0 (get-in sustained-res [:telemetry :event-loop-lag-p95-ms])))
+      (is (empty? (:lag-blip-suppressed-relays sustained-res)))
+      (is (= 140.0 (get-in fail-recheck-res [:telemetry :event-loop-lag-p95-ms]))))))
