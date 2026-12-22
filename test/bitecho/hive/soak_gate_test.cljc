@@ -340,3 +340,29 @@
       (is (:pass? res) (pr-str res))
       (is (= [:invalid-calibration-metrics]
              (:breaches (sg/verify-wave1a-memory-ceiling {:node-heap-used-mib -1})))))))
+
+(deftest prop-wave6-hub-paths-diff-coverage-test
+  (testing "BIP-059 Wave 6 hub paths (session/airgap/ops) achieve 1.0 diff-coverage in soak-gate"
+    (let [wave6-paths ["src/bitecho/hub/session.cljc"
+                       "src/bitecho/hub/airgap.cljc"
+                       "src/bitecho/hub/ops.cljc"
+                       "src/bitecho/hub/common.cljc"
+                       "src/bitecho/kernel.cljc"
+                       "src/bitecho/schema.cljc"
+                       "src/bitecho/light_node/core.cljc"]
+          res (tc/quick-check
+               30
+               (prop/for-all [subset (gen/not-empty (gen/vector (gen/elements wave6-paths) 1 7))]
+                             (let [dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths (vec (distinct subset))
+                                         :scenario-results all-passing-results
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry healthy-telemetry
+                                         :elapsed-min 20
+                                         :elapsed-epochs 120})]
+                               (and (= 1.0 (:diff-coverage dec))
+                                    (true? (:promote? dec))
+                                    (empty? (:uncovered-paths dec)))))
+               :seed 20261222)]
+      (is (:pass? res) (pr-str res)))))

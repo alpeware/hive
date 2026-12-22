@@ -38,6 +38,7 @@
                     "src/bitecho/hub/common.cljc"
                     "src/bitecho/hub/storage.cljc"
                     "src/bitecho/hub/identity.cljc"
+                    "src/bitecho/hub/airgap.cljc"
                     "src/bitecho/node_main.cljs"
                     "src/bitecho/shell/bootstrap_codec.cljc"
                     "src/bitecho/shell/light_node.clj"
@@ -116,6 +117,7 @@
     :ratchet-ref "lumen-0194"
     :path-prefixes ["src/bitecho/browser_main.cljs"
                     "src/bitecho/hub/messaging.cljc"
+                    "src/bitecho/hub/session.cljc"
                     "src/bitecho/crypto/subnet_broadcast.cljc"
                     "resources/public/chat.js"]}
 
