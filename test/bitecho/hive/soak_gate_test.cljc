@@ -146,6 +146,25 @@
       (is (= 1.0 (:diff-coverage dec)))
       (is (true? (:promote? dec))))))
 
+(deftest bip059-s6-wave5-hubs-diff-mapping-test
+  (testing "BIP-059-S6-5 Wave 5 pure hubs (economy, identity, ops) map cleanly to soak scenarios (diff-coverage == 1.0)"
+    (let [wave5-paths ["src/bitecho/hub/economy.cljc"
+                       "src/bitecho/hub/identity.cljc"
+                       "src/bitecho/hub/ops.cljc"]
+          dec (sg/evaluate-soak-gate
+               {:mode :devnet
+                :touched-paths wave5-paths
+                :scenario-results all-passing-results
+                :twin-review {:status :pass :personas 3}
+                :telemetry healthy-telemetry
+                :elapsed-min 20
+                :elapsed-epochs 120})]
+      (is (some #{:s-cell-shadow-parity} (sg/required-scenarios-for-paths ["src/bitecho/hub/economy.cljc"])))
+      (is (some #{:s-storage-sync} (sg/required-scenarios-for-paths ["src/bitecho/hub/identity.cljc"])))
+      (is (some #{:s-cli-strict} (sg/required-scenarios-for-paths ["src/bitecho/hub/ops.cljc"])))
+      (is (= 1.0 (:diff-coverage dec)))
+      (is (true? (:promote? dec))))))
+
 (deftest prop-telemetry-ceiling-breach-blocks-promotion-and-recommends-rollback-test
   (testing "Any BIP-048 §7.2 telemetry ceiling breach blocks promotion and triggers rollback recommendation"
     (let [res (tc/quick-check

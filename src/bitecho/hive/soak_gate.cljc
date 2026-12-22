@@ -37,6 +37,7 @@
                     "src/bitecho/light_node/runtime.cljc"
                     "src/bitecho/hub/common.cljc"
                     "src/bitecho/hub/storage.cljc"
+                    "src/bitecho/hub/identity.cljc"
                     "src/bitecho/node_main.cljs"
                     "src/bitecho/shell/bootstrap_codec.cljc"
                     "src/bitecho/shell/light_node.clj"
@@ -72,6 +73,7 @@
     :ratchet-ref "BIP-048-W2-P10"
     :path-prefixes ["src/bitecho/light_node/args.cljc"
                     "src/bitecho/light_node/cli.cljc"
+                    "src/bitecho/hub/ops.cljc"
                     "src/bitecho/schema.cljc"
                     "src/bitecho/main.clj"]}
 
@@ -132,6 +134,7 @@
     :title "Cell-Shadow 5-ledger parity, 8-bucket conservation, Puzzle-CID strict determinism & Snapshot v2"
     :ratchet-ref "BIP-059-CELL-SHADOW"
     :path-prefixes ["src/bitecho/economy/cell_shadow.cljc"
+                    "src/bitecho/hub/economy.cljc"
                     "src/bitecho/economy/puzzle.cljc"
                     "src/bitecho/economy/puzzle_ops.cljc"
                     "src/bitecho/economy/escrow.cljc"
