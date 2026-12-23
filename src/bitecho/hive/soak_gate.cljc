@@ -234,7 +234,38 @@
     :title "S6-final single-authority ceiling: full_node_main.cljs <= 5 atoms and light_node/core.cljc 0 defns (thin pure-def shim or deleted)"
     :ratchet-ref "BIP-059-S6-FINAL"
     :path-prefixes ["src/bitecho/full_node_main.cljs"
-                    "src/bitecho/light_node/core.cljc"]}})
+                    "src/bitecho/light_node/core.cljc"]}
+
+   :s-dtls-drop-no-zombie
+   {:id :s-dtls-drop-no-zombie
+    :track :track-a
+    :title "DTLS ingress connect/frame defense: no silent :drop zombie deadlock at strikes 6..9, auth-before-drop & zero raw IP leak"
+    :ratchet-ref "BUG-DTLS-DROP-ZOMBIE-DEADLOCK-AND-BROWSER-RPC-STALL"
+    :path-prefixes ["src/bitecho/defense/core.cljc"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/browser_main.cljs"
+                    "src/bitecho/shell/browser.cljc"
+                    "src/bitecho/status/core.cljc"
+                    "resources/public/chat.js"]}
+
+   :s-light-core-deleted
+   {:id :s-light-core-deleted
+    :track :track-a
+    :title "S6-final Wave 18 cleanup: src/bitecho/light_node/core.cljc deleted and 0 dangling bitecho.light-node.core requires"
+    :ratchet-ref "CHORE-WAVE18-DELETE-LIGHT-CORE-SHIM-AND-ENV2-L1"
+    :path-prefixes ["src/bitecho/light_node/core.cljc"
+                    "src/bitecho/shell/light_node_shared.cljc"]}
+
+   :s-env2-all-shells-wire
+   {:id :s-env2-all-shells-wire
+    :track :track-a
+    :title "All outbound shells (Node, JVM light, JVM HTTP, shared) route Envelope v2 frames via zero-backref encode-agent-envelope-wire"
+    :ratchet-ref "FEAT-WAVE18-ENV2-ALL-SHELLS-WIRE"
+    :path-prefixes ["src/bitecho/node_main.cljs"
+                    "src/bitecho/shell/http.clj"
+                    "src/bitecho/shell/light_node.clj"
+                    "src/bitecho/shell/light_node_shared.cljc"
+                    "src/bitecho/light_node/cli.cljc"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
@@ -585,3 +616,60 @@
        :max-light-node-core-defns (long max-light-node-core-defns)
        :light-node-core-deleted? deleted?
        :defns-ok? defns-ok?})))
+
+(defn evaluate-dtls-no-zombie-invariant
+  "Pure Wave 18B evaluator (`BUG-DTLS-DROP-ZOMBIE-DEADLOCK-AND-BROWSER-RPC-STALL`):
+   A DTLS connection admitted into open state at strikes `s` MUST NOT enter a silent
+   pre-auth `:drop` zombie deadlock where authenticated first-frame unwrap is blocked
+   without closing the connection.
+   Passes iff:
+   - Either connect was rejected/closed (`connect-action != :allow`) OR
+   - Authenticated first-frame unwrap runs before unauth `:drop` (`auth-before-drop? true`) OR
+   - Frame action on unauth peer is `:allow` (not silent `:drop`)."
+  [{:keys [connect-action frame-action auth-before-drop? closed-on-drop?]}]
+  (let [connect-open? (= :allow connect-action)
+        silent-drop? (and (= :drop frame-action) (not (true? closed-on-drop?)))
+        zombie-deadlock? (and connect-open? silent-drop? (not (true? auth-before-drop?)))]
+    {:ok? (not zombie-deadlock?)
+     :zombie-deadlock? zombie-deadlock?
+     :connect-action connect-action
+     :frame-action frame-action
+     :auth-before-drop? (boolean auth-before-drop?)
+     :closed-on-drop? (boolean closed-on-drop?)}))
+
+(defn evaluate-light-core-deleted
+  "Pure Wave 18B evaluator (`CHORE-WAVE18-DELETE-LIGHT-CORE-SHIM-AND-ENV2-L1`):
+   Passes iff `src/bitecho/light_node/core.cljc` is deleted (`light-node-core-exists? false`)
+   and both `src/` and `test/` have `0` remaining `[bitecho.light-node.core ...]` requires."
+  [{:keys [light-node-core-exists? src-light-core-requires test-light-core-requires]}]
+  (let [deleted? (false? light-node-core-exists?)
+        src-n (long (or src-light-core-requires 0))
+        test-n (long (or test-light-core-requires 0))
+        ok? (and deleted? (zero? src-n) (zero? test-n))]
+    {:ok? ok?
+     :light-node-core-deleted? deleted?
+     :src-light-core-requires src-n
+     :test-light-core-requires test-n}))
+
+(defn evaluate-env2-all-shells-wire
+  "Pure Wave 18B evaluator (`FEAT-WAVE18-ENV2-ALL-SHELLS-WIRE`):
+   Verifies every supplied shell source map (`{shell-name source-str}`) references
+   `encode-agent-envelope-wire` (zero-backref canonical Fressian for `:v 2`) and
+   contains `0` raw `(fressian/encode-wire ...)` calls."
+  [{:keys [shell-sources]}]
+  (if-not (and (map? shell-sources) (seq shell-sources))
+    {:ok? false :error :missing-shell-sources :per-shell {}}
+    (let [per-shell
+          (into {}
+                (map (fn [[k src]]
+                       (let [s (str (or src ""))
+                             has-canon? (boolean (re-find #"encode-agent-envelope-wire" s))
+                             raw-count (count (re-seq #"\(fressian/encode-wire\s" s))]
+                         [k {:has-canonical-encoder? has-canon?
+                             :raw-encode-wire-count raw-count
+                             :ok? (and has-canon? (zero? raw-count))}]))
+                     shell-sources))
+          all-ok? (every? :ok? (vals per-shell))]
+      {:ok? all-ok?
+       :shells-checked (count per-shell)
+       :per-shell per-shell})))

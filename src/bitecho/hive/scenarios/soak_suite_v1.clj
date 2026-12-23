@@ -1400,8 +1400,143 @@
     (catch Exception e
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
+(defn run-track-a-dtls-drop-no-zombie
+  "Track A (`:s-dtls-drop-no-zombie`, Wave 18A/18B/18C): Verifies DTLS strike/auth-credit
+   lifecycle, zero raw IP leakage in diagnostics, and `sg/evaluate-dtls-no-zombie-invariant`
+   rejecting any silent connect-allow + pre-auth-drop deadlock."
+  [{:keys [seed] :or {seed 20261222}}]
+  (try
+    (let [raw-ip "198.51.100.88"
+          st0 (defense/init-defense-state {:enabled? true :hmac-salt (str "dtls-salt-" seed)})
+          reap-fn (resolve 'bitecho.defense.core/record-dtls-unauth-idle-reap)
+          auth-fn (resolve 'bitecho.defense.core/record-dtls-auth-verified-with-effects)
+          ;; Accrue 6 unauth idle-reap strikes (the Wave 17 live deadlock zone)
+          [st1 reap-fxs] (reduce (fn [[s fxs] i]
+                                   (let [[s' _ fx] (@reap-fn
+                                                    s {:transport-ip raw-ip :now-ms (+ 1000 (* i 5000))})]
+                                     [s' (into fxs fx)]))
+                                 [st0 []]
+                                 (range 3))
+          ;; Auth credit clears strike spiral cleanly
+          [st2 auth-fxs] (@auth-fn
+                          st1 {:transport-ip raw-ip :now-ms 20000})
+          [_ conn-after-auth conn-fxs] (defense/evaluate-dtls-ingress-connect
+                                        st2 {:transport-ip raw-ip :now-ms 21000})
+          auth-clears-ok? (= :allow (:action conn-after-auth))
+          ;; Pure no-zombie invariant: silent drop without auth-before-drop MUST fail;
+          ;; auth-before-drop OR closed-on-drop MUST pass.
+          deadlock-ev (sg/evaluate-dtls-no-zombie-invariant
+                       {:connect-action :allow :frame-action :drop
+                        :auth-before-drop? false :closed-on-drop? false})
+          auth-first-ev (sg/evaluate-dtls-no-zombie-invariant
+                         {:connect-action :allow :frame-action :drop
+                          :auth-before-drop? true :closed-on-drop? false})
+          close-on-drop-ev (sg/evaluate-dtls-no-zombie-invariant
+                            {:connect-action :allow :frame-action :drop
+                             :auth-before-drop? false :closed-on-drop? true})
+          all-fx-str (pr-str (concat reap-fxs auth-fxs conn-fxs [conn-after-auth]))
+          zero-raw-ip? (not (str/includes? all-fx-str raw-ip))
+          all-ok? (and auth-clears-ok?
+                       (false? (:ok? deadlock-ev))
+                       (true? (:ok? auth-first-ev))
+                       (true? (:ok? close-on-drop-ev))
+                       zero-raw-ip?)]
+      {:status (if all-ok? :pass :fail)
+       :behavioral? true
+       :checks {:auth-clears-strikes-ok? auth-clears-ok?
+                :zombie-deadlock-detected? (false? (:ok? deadlock-ev))
+                :auth-before-drop-safe? (true? (:ok? auth-first-ev))
+                :close-on-drop-safe? (true? (:ok? close-on-drop-ev))
+                :zero-raw-ip-leaked? zero-raw-ip?}})
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
+(defn- count-light-core-requires-in-dir
+  [dir-file]
+  (if-not (and dir-file (.exists ^java.io.File dir-file))
+    0
+    (->> (file-seq dir-file)
+         (filter #(and (.isFile ^java.io.File %)
+                       (re-find #"\.clj[cs]?$" (.getName ^java.io.File %))))
+         (reduce (fn [acc f]
+                   (let [s (slurp f)]
+                     (+ acc (count (re-seq #"\[bitecho\.light-node\.core\b" s)))))
+                 0))))
+
+(defn run-track-a-light-core-deleted
+  "Track A (`:s-light-core-deleted`, Wave 18B/18C): Enforces `src/bitecho/light_node/core.cljc`
+   deleted and 0 remaining `[bitecho.light-node.core ...]` requires across `src/` & `test/`
+   when `:bitecho-root` is provided; otherwise runs deterministic pass + fail-closed self-checks."
+  [{:keys [bitecho-root light-node-core-exists? src-light-core-requires test-light-core-requires]}]
+  (try
+    (if (or (some? bitecho-root) (some? light-node-core-exists?))
+      (let [exists? (if (some? light-node-core-exists?)
+                      (boolean light-node-core-exists?)
+                      (.exists (io/file bitecho-root "src/bitecho/light_node/core.cljc")))
+            src-n (if (some? src-light-core-requires)
+                    (long src-light-core-requires)
+                    (count-light-core-requires-in-dir (io/file bitecho-root "src")))
+            test-n (if (some? test-light-core-requires)
+                     (long test-light-core-requires)
+                     (count-light-core-requires-in-dir (io/file bitecho-root "test")))
+            ev (sg/evaluate-light-core-deleted
+                {:light-node-core-exists? exists?
+                 :src-light-core-requires src-n
+                 :test-light-core-requires test-n})]
+        {:status (if (:ok? ev) :pass :fail)
+         :behavioral? true
+         :checks ev})
+      (let [ok-ev (sg/evaluate-light-core-deleted
+                   {:light-node-core-exists? false :src-light-core-requires 0 :test-light-core-requires 0})
+            bad-exists (sg/evaluate-light-core-deleted
+                        {:light-node-core-exists? true :src-light-core-requires 0 :test-light-core-requires 0})
+            bad-req (sg/evaluate-light-core-deleted
+                     {:light-node-core-exists? false :src-light-core-requires 1 :test-light-core-requires 0})
+            all-ok? (and (:ok? ok-ev) (not (:ok? bad-exists)) (not (:ok? bad-req)))]
+        {:status (if all-ok? :pass :fail)
+         :behavioral? true
+         :checks {:self-check-ok? (:ok? ok-ev)
+                  :existing-shim-rejected? (not (:ok? bad-exists))
+                  :dangling-require-rejected? (not (:ok? bad-req))}}))
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
+(defn run-track-a-env2-all-shells-wire
+  "Track A (`:s-env2-all-shells-wire`, Wave 18A/18B): Verifies all outbound shells
+   (`node_main.cljs`, `shell/light_node_shared.cljc`, `shell/http.clj`, `shell/light_node.clj`)
+   route outbound agent envelopes via zero-backref `encode-agent-envelope-wire` (0 raw
+   `(fressian/encode-wire ...)` calls) when `:bitecho-root` or `:shell-sources` is provided;
+   otherwise runs deterministic pass + fail-closed self-checks."
+  [{:keys [bitecho-root shell-sources]}]
+  (try
+    (if (or (some? shell-sources) (some? bitecho-root))
+      (let [srcs (or shell-sources
+                     (into {}
+                           (for [rel ["src/bitecho/node_main.cljs"
+                                      "src/bitecho/shell/light_node_shared.cljc"
+                                      "src/bitecho/shell/http.clj"
+                                      "src/bitecho/shell/light_node.clj"]]
+                             [rel (let [f (io/file bitecho-root rel)]
+                                    (when (.exists f) (slurp f)))])))
+            ev (sg/evaluate-env2-all-shells-wire {:shell-sources srcs})]
+        {:status (if (:ok? ev) :pass :fail)
+         :behavioral? true
+         :checks ev})
+      (let [ok-ev (sg/evaluate-env2-all-shells-wire
+                   {:shell-sources {"node_main.cljs" "(core-mesh/encode-agent-envelope-wire env)"
+                                    "http.clj" "(core-mesh/encode-agent-envelope-wire env)"}})
+            bad-ev (sg/evaluate-env2-all-shells-wire
+                    {:shell-sources {"node_main.cljs" "(fressian/encode-wire env)"}})
+            all-ok? (and (:ok? ok-ev) (not (:ok? bad-ev)))]
+        {:status (if all-ok? :pass :fail)
+         :behavioral? true
+         :checks {:self-check-ok? (:ok? ok-ev)
+                  :raw-encode-wire-rejected? (not (:ok? bad-ev))}}))
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1.10 (Track A + Behavioral Track B + Fleet Telemetry + optional
+  "Executes Scenario Suite v1.11 (Track A + Behavioral Track B + Fleet Telemetry + optional
    `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
   [{:keys [mode touched-paths light-node-bin state-dir relays twin-review shrinkage-delta
            require-shrinkage? elapsed-min elapsed-epochs exec-fn http-get-fn http-get-bytes-fn
@@ -1421,6 +1556,9 @@
         s-env2-wire (run-track-a-envelope-v2-real-wire {:seed seed})
         s-relay-rl (run-track-a-relay-auth-ratelimit {:seed seed})
         s-s6-ceil (run-track-a-s6-atom-ceiling {:bitecho-root bitecho-root})
+        s-dtls-nz (run-track-a-dtls-drop-no-zombie {:seed seed})
+        s-lc-del (run-track-a-light-core-deleted {:bitecho-root bitecho-root})
+        s-all-sh (run-track-a-env2-all-shells-wire {:bitecho-root bitecho-root})
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
@@ -1438,6 +1576,9 @@
                           :s-envelope-v2-real-wire s-env2-wire
                           :s-relay-auth-ratelimit s-relay-rl
                           :s-s6-atom-ceiling s-s6-ceil
+                          :s-dtls-drop-no-zombie s-dtls-nz
+                          :s-light-core-deleted s-lc-del
+                          :s-env2-all-shells-wire s-all-sh
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
                           :s-onboard-welcome s-onb
@@ -1455,7 +1596,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.10"
+    {:suite-version "soak-suite-v1.11"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

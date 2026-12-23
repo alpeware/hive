@@ -545,3 +545,34 @@
     (is (contains? sg/scenario-registry :s-envelope-v2-real-wire))
     (is (contains? sg/scenario-registry :s-relay-auth-ratelimit))
     (is (contains? sg/scenario-registry :s-s6-atom-ceiling))))
+
+(deftest prop-wave18b-dtls-no-zombie-and-light-core-deleted-test
+  (testing "Wave 18B pure DTLS no-zombie invariant fails iff connect is open + silent drop without auth-before-drop"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [conn-act (gen/elements [:allow :drop :ban])
+                              frame-act (gen/elements [:allow :drop :ban])
+                              auth-first? gen/boolean
+                              close-on-drop? gen/boolean]
+                             (let [ev (sg/evaluate-dtls-no-zombie-invariant
+                                       {:connect-action conn-act
+                                        :frame-action frame-act
+                                        :auth-before-drop? auth-first?
+                                        :closed-on-drop? close-on-drop?})
+                                   deadlock? (and (= :allow conn-act)
+                                                  (= :drop frame-act)
+                                                  (not close-on-drop?)
+                                                  (not auth-first?))]
+                               (and (= (not deadlock?) (:ok? ev))
+                                    (= deadlock? (:zombie-deadlock? ev)))))
+               :seed 20261222)]
+      (is (:pass? res) (pr-str res))))
+  (testing "Wave 18B light-core-deleted & env2-all-shells-wire evaluators fail closed"
+    (is (true? (:ok? (sg/evaluate-light-core-deleted {:light-node-core-exists? false :src-light-core-requires 0 :test-light-core-requires 0}))))
+    (is (false? (:ok? (sg/evaluate-light-core-deleted {:light-node-core-exists? true :src-light-core-requires 0 :test-light-core-requires 0}))))
+    (is (false? (:ok? (sg/evaluate-light-core-deleted {:light-node-core-exists? false :src-light-core-requires 1 :test-light-core-requires 0}))))
+    (is (true? (:ok? (sg/evaluate-env2-all-shells-wire {:shell-sources {"a" "(core-mesh/encode-agent-envelope-wire e)"}}))))
+    (is (false? (:ok? (sg/evaluate-env2-all-shells-wire {:shell-sources {"a" "(fressian/encode-wire e)"}}))))
+    (is (contains? sg/scenario-registry :s-dtls-drop-no-zombie))
+    (is (contains? sg/scenario-registry :s-light-core-deleted))
+    (is (contains? sg/scenario-registry :s-env2-all-shells-wire))))

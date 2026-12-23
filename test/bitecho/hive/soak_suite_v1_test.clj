@@ -358,3 +358,23 @@
       (is (= :pass (:status ok-res)) (pr-str ok-res))
       (is (= :fail (:status bad-atoms)))
       (is (= :fail (:status bad-defns))))))
+
+(deftest test-wave18b-soak-suite-v1-11-scenarios-test
+  (testing "Track A :s-dtls-drop-no-zombie verifies auth credit clears strike spiral, deadlock fails closed, zero raw IP leak"
+    (let [res (suite/run-track-a-dtls-drop-no-zombie {:seed 20261222})]
+      (is (= :pass (:status res)) (pr-str res))
+      (is (true? (:behavioral? res)))
+      (is (true? (get-in res [:checks :auth-clears-strikes-ok?])))
+      (is (true? (get-in res [:checks :zombie-deadlock-detected?])))
+      (is (true? (get-in res [:checks :auth-before-drop-safe?])))
+      (is (true? (get-in res [:checks :zero-raw-ip-leaked?])))))
+
+  (testing "Track A :s-light-core-deleted & :s-env2-all-shells-wire pass clean inputs and fail closed on regressions"
+    (let [lc-ok (suite/run-track-a-light-core-deleted {:light-node-core-exists? false :src-light-core-requires 0 :test-light-core-requires 0})
+          lc-bad (suite/run-track-a-light-core-deleted {:light-node-core-exists? true :src-light-core-requires 0 :test-light-core-requires 0})
+          sh-ok (suite/run-track-a-env2-all-shells-wire {:shell-sources {"node_main.cljs" "(core-mesh/encode-agent-envelope-wire env)"}})
+          sh-bad (suite/run-track-a-env2-all-shells-wire {:shell-sources {"node_main.cljs" "(fressian/encode-wire env)"}})]
+      (is (= :pass (:status lc-ok)))
+      (is (= :fail (:status lc-bad)))
+      (is (= :pass (:status sh-ok)))
+      (is (= :fail (:status sh-bad))))))
