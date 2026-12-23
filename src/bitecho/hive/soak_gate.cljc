@@ -288,7 +288,12 @@
                     "src/bitecho/shell/server_shared.cljc"
                     "src/bitecho/shell/mesh.clj"
                     "src/bitecho/shell/infra.clj"
-                    "src/bitecho/shell/identity.clj"]}})
+                    "src/bitecho/shell/identity.clj"
+                    "src/bitecho/shell/updater.clj"
+                    "src/bitecho/shell/smtp.clj"
+                    "src/bitecho/shell/dns.clj"
+                    "src/bitecho/shell/persistence.clj"
+                    "src/bitecho/shell/upnp.clj"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
