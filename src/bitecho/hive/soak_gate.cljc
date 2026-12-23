@@ -652,10 +652,12 @@
      :test-light-core-requires test-n}))
 
 (defn evaluate-env2-all-shells-wire
-  "Pure Wave 18B evaluator (`FEAT-WAVE18-ENV2-ALL-SHELLS-WIRE`):
+  "Pure Wave 18B/18D evaluator (`FEAT-WAVE18-ENV2-ALL-SHELLS-WIRE`):
    Verifies every supplied shell source map (`{shell-name source-str}`) references
    `encode-agent-envelope-wire` (zero-backref canonical Fressian for `:v 2`) and
-   contains `0` raw `(fressian/encode-wire ...)` calls."
+   contains `0` raw `(fressian/encode-wire env|envelope|payload|wrapped)` outbound
+   agent-envelope calls (without false-positiving on non-envelope structs like
+   `query-env`, directory descriptors, or internal `:receive-gossip` wrappers)."
   [{:keys [shell-sources]}]
   (if-not (and (map? shell-sources) (seq shell-sources))
     {:ok? false :error :missing-shell-sources :per-shell {}}
@@ -664,7 +666,7 @@
                 (map (fn [[k src]]
                        (let [s (str (or src ""))
                              has-canon? (boolean (re-find #"encode-agent-envelope-wire" s))
-                             raw-count (count (re-seq #"\(fressian/encode-wire\s" s))]
+                             raw-count (count (re-seq #"\(fressian/encode-wire\s+(?:env|envelope|payload|wrapped|msg)\b" s))]
                          [k {:has-canonical-encoder? has-canon?
                              :raw-encode-wire-count raw-count
                              :ok? (and has-canon? (zero? raw-count))}]))
