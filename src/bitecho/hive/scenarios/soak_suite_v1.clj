@@ -1460,7 +1460,7 @@
                        (re-find #"\.clj[cs]?$" (.getName ^java.io.File %))))
          (reduce (fn [acc f]
                    (let [s (slurp f)]
-                     (+ acc (count (re-seq #"\[bitecho\.light-node\.core\b" s)))))
+                     (+ acc (count (re-seq #"\[bitecho\.light-node\.core(?:\s|\])" s)))))
                  0))))
 
 (defn run-track-a-light-core-deleted
