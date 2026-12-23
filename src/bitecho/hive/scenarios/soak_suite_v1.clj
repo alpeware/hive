@@ -1547,6 +1547,7 @@
    "src/bitecho/shell/light_node_shared.cljc"
    "src/bitecho/shell/http.clj"
    "src/bitecho/shell/browser.cljc"
+   "src/bitecho/shell/server_shared.cljc"
    "src/bitecho/shell/mesh.clj"
    "src/bitecho/shell/infra.clj"
    "src/bitecho/shell/identity.clj"])
@@ -1558,7 +1559,8 @@
    "src/bitecho/shell/light_node.clj"
    "src/bitecho/shell/light_node_shared.cljc"
    "src/bitecho/shell/http.clj"
-   "src/bitecho/shell/browser.cljc"])
+   "src/bitecho/shell/browser.cljc"
+   "src/bitecho/shell/server_shared.cljc"])
 
 (defn- scan-northstar-scorecard-dir
   [bitecho-root]
@@ -1627,11 +1629,11 @@
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1.11 (Track A + Behavioral Track B + Fleet Telemetry + optional
+  "Executes Scenario Suite v1.13 (Track A + Behavioral Track B + Fleet Telemetry + optional
    `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
   [{:keys [mode touched-paths light-node-bin state-dir relays twin-review shrinkage-delta
            require-shrinkage? elapsed-min elapsed-epochs exec-fn http-get-fn http-get-bytes-fn
-           http-head-fn seed bitecho-root]
+           http-head-fn seed bitecho-root northstar-allow-net-increase?]
     :or {mode :devnet
          relays default-relays
          seed 20261219
@@ -1650,7 +1652,8 @@
         s-dtls-nz (run-track-a-dtls-drop-no-zombie {:seed seed})
         s-lc-del (run-track-a-light-core-deleted {:bitecho-root bitecho-root})
         s-all-sh (run-track-a-env2-all-shells-wire {:bitecho-root bitecho-root})
-        s-ns-sc (run-track-a-northstar-scorecard {:bitecho-root bitecho-root})
+        s-ns-sc (run-track-a-northstar-scorecard {:bitecho-root bitecho-root
+                                                  :allow-net-increase? northstar-allow-net-increase?})
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
