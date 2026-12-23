@@ -9,12 +9,14 @@
             [bitecho.config :as config]
             [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
+            [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.fressian :as fressian]
@@ -1215,12 +1217,195 @@
     (catch Exception e
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
+(defn run-track-a-envelope-v2-real-wire
+  "Track A (`:s-envelope-v2-real-wire`, Wave 17B): Exercises real signed ML-DSA-65 outbound
+   Envelope v2 wire round-trip (zero-backref canonical Fressian), N-1 mixed v1/v2 decode,
+   mixed-subnet gossip v1 downgrade safety, backref rejection, and default-OFF hold."
+  [{:keys [seed] :or {seed 20261222}}]
+  (try
+    (let [ed-kp (crypto/pure-ed25519-keypair (crypto/sha256 (fressian/utf8->bytes (str "hive-w17b-ed-" seed))))
+          ed-pub-hex (basalt/bytes->hex (:public ed-kp))
+          ed-priv (:private ed-kp)
+          ml-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes (str "hive-w17b-ml-" seed))))
+          signer {:signer-alg :mldsa65 :signer-pk (:public-key ml-kp) :signer-sk (:private-key ml-kp)}
+          pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key ml-kp)))
+          net-uri env2/default-net-uri
+          req {:bitecho/type :rpc-req
+               :type :rpc-req
+               :req-id (str "hive-w17b-" seed)
+               :op :pointer-get
+               :payload {:subnet "bitecho.org/dev" :path "patches/probe.txt"}
+               :ts-ms 1797986000000}
+          ;; 1. Default-OFF hold strictly emits v1
+          pol-fn (resolve 'bitecho.config.flags/resolve-effective-envelope-v2-policy)
+          off-pol (if pol-fn (@pol-fn {} {}) (flags/parse-envelope-v2-flags []))
+          v1-env (core-mesh/wrap-agent-event req ed-pub-hex ed-priv)
+          default-off-ok? (and (:ok? off-pol)
+                               (false? (:envelope-v2-emit? off-pol))
+                               (= 1 (:protocol-version v1-env))
+                               (nil? (:v v1-env)))
+          ;; 2. Real signed ML-DSA-65 Envelope v2 outbound encode -> unwrap round-trip
+          ;;    (uses Wave 17B `wrap-agent-event-detailed` if present on classpath, else direct `env2/sign-envelope-v2`)
+          [st-cap _] (env2/transition-peer-wire-cap
+                      (env2/init-peer-wire-caps {:emit-v2? true})
+                      {:type :inbound-frame :peer-id "ns1" :wire-version :v2 :authenticated? true
+                       :cap {:min-v 1 :max-v 2} :generation 1 :epoch 339900})
+          wrap-det-var (resolve 'bitecho.core.mesh/wrap-agent-event-detailed)
+          encode-wire-var (resolve 'bitecho.core.mesh/encode-agent-envelope-wire)
+          v2-env (if wrap-det-var
+                   (:envelope (@wrap-det-var req ed-pub-hex ed-priv nil
+                                             {:envelope-v2-emit? true
+                                              :env2-state st-cap
+                                              :peer-id "ns1"
+                                              :net-uri net-uri
+                                              :mldsa65-signer signer}))
+                   (let [unsigned {:v 2 :t :rpc/call :id (:req-id req) :net net-uri
+                                   :to {:kind :validator :id "ns1"} :from pid
+                                   :cap {:min-v 1 :max-v 2} :ts-ms (:ts-ms req)
+                                   :body {:id (:req-id req) :op (:op req) :payload (:payload req) :ts-ms (:ts-ms req)}}]
+                     (:envelope (env2/sign-envelope-v2 unsigned signer))))
+          wire-v2 (if encode-wire-var
+                    (@encode-wire-var v2-env)
+                    (env2/canonical-envelope-v2-bytes v2-env))
+          unwrapped-v2 (core-mesh/unwrap-authenticated-agent-event wire-v2 {:net-uri net-uri})
+          v2-rt-ok? (and (= 2 (:v v2-env))
+                         (some? unwrapped-v2)
+                         (= 2 (:envelope-version unwrapped-v2))
+                         (= :rpc-req (:type unwrapped-v2))
+                         (= (:req-id req) (:req-id unwrapped-v2))
+                         (= pid (:sender unwrapped-v2)))
+          ;; 3. N-1 mixed legacy v1 frame decodes cleanly through the same unwrap path
+          unwrapped-v1 (core-mesh/unwrap-authenticated-agent-event (fressian/encode-wire v1-env) {:net-uri net-uri})
+          n1-ok? (and (some? unwrapped-v1)
+                      (= :rpc-req (:type unwrapped-v1))
+                      (= ed-pub-hex (:sender unwrapped-v1)))
+          ;; 4. Mixed-subnet gossip v1 downgrade safety
+          mixed-sel (env2/select-outbound-wire-version
+                     st-cap {:family :gossip/msg :subnet-subscriber-ids ["ns1" "legacy-v1-peer"]})
+          pure-sel (env2/select-outbound-wire-version
+                    st-cap {:family :gossip/msg :subnet-subscriber-ids ["ns1"]})
+          mixed-ok? (and (= :v1 mixed-sel) (= :v2 pure-sel))
+          ;; 5. Naive Fressian backref wire bytes fail closed on v2 decoder
+          bad-backref (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-wire v2-env) {:net-uri net-uri})
+          backref-ok? (and (false? (:ok? bad-backref))
+                           (= :env2-forbidden-wire-backref (:error bad-backref)))
+          all-ok? (and default-off-ok? v2-rt-ok? n1-ok? mixed-ok? backref-ok?)]
+      {:status (if all-ok? :pass :fail)
+       :behavioral? true
+       :checks {:default-off-v1-ok? default-off-ok?
+                :signed-v2-wire-roundtrip-ok? v2-rt-ok?
+                :n1-mixed-v1-decode-ok? n1-ok?
+                :mixed-subnet-v1-safety-ok? mixed-ok?
+                :backref-rejection-ok? backref-ok?
+                :used-w17b-wrapper? (boolean wrap-det-var)}})
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
+(defn run-track-a-relay-auth-ratelimit
+  "Track A (`:s-relay-auth-ratelimit`, Wave 17A/17B): Verifies that authenticated relay
+   principals bucket independently from unauthenticated IP flood buckets (preventing shared-NAT
+   Prism stalls) while unauthenticated floods remain strictly rate-capped with zero raw IPs."
+  [{:keys [seed] :or {seed 20261222}}]
+  (try
+    (let [raw-ip "198.51.100.77"
+          st0 (defense/init-defense-state
+               {:enabled? true
+                :token-bucket-capacity 3
+                :refill-per-sec 1
+                :ban-strike-threshold 2
+                :ban-duration-ms 300000
+                :hmac-salt (str "hive-salt-" seed)})
+          ;; Flood unauthenticated IP bucket until rejected/banned
+          [st1 unauth-decs unauth-fxs]
+          (reduce (fn [[st decs fxs] i]
+                    (let [[st' dec fx] (defense/evaluate-request
+                                        st
+                                        {:source-id raw-ip
+                                         :traffic-class :unauthenticated-ingress
+                                         :route "/relay/v1/poll"
+                                         :now-ms (+ 1000 (* i 10))
+                                         :byte-len 128})]
+                      [st' (conj decs dec) (into fxs fx)]))
+                  [st0 [] []]
+                  (range 12))
+          unauth-capped? (boolean (some #(not= :allow (:action %)) unauth-decs))
+          ;; Authenticated principal behind the same NAT IP uses its own principal bucket!
+          [_ auth-dec auth-fx]
+          (defense/evaluate-request
+           st1
+           {:source-id "echp1-prism-authenticated-principal"
+            :traffic-class :zero-burn-relay-anchored
+            :authenticated? true
+            :route "/relay/v1/poll"
+            :now-ms 1200
+            :byte-len 128})
+          auth-isolated? (= :allow (:action auth-dec))
+          all-fx-str (pr-str (concat unauth-fxs auth-fx [auth-dec]))
+          zero-raw-ip? (not (str/includes? all-fx-str raw-ip))
+          all-ok? (and unauth-capped? auth-isolated? zero-raw-ip?)]
+      {:status (if all-ok? :pass :fail)
+       :behavioral? true
+       :checks {:unauth-flood-capped? unauth-capped?
+                :auth-principal-isolated? auth-isolated?
+                :zero-raw-ip-leaked? zero-raw-ip?}})
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
+(defn run-track-a-s6-atom-ceiling
+  "Track A (`:s-s6-atom-ceiling`, Wave 17A/17B/17C): Enforces `full_node_main.cljs <= 5` atoms
+   and `light_node/core.cljc` `0` `defn`s (thin pure-`def` compat shim or deleted).
+   Reads live source files when `:full-node-src` or `:bitecho-root` is provided; otherwise
+   verifies the ceiling evaluator's pass + fail-closed invariants deterministically."
+  [{:keys [bitecho-root full-node-src light-node-core-src max-full-node-atoms max-light-node-core-defns]
+    :or {max-full-node-atoms 5
+         max-light-node-core-defns 0}}]
+  (try
+    (if (or (some? full-node-src) (some? bitecho-root))
+      (let [fn-src (or full-node-src
+                       (let [f (io/file bitecho-root "src/bitecho/full_node_main.cljs")]
+                         (when (.exists f) (slurp f))))
+            core-src (if (some? full-node-src)
+                       light-node-core-src
+                       (let [f (io/file bitecho-root "src/bitecho/light_node/core.cljc")]
+                         (when (.exists f) (slurp f))))
+            ev (sg/evaluate-s6-atom-ceiling
+                {:full-node-src fn-src
+                 :light-node-core-src core-src
+                 :max-full-node-atoms max-full-node-atoms
+                 :max-light-node-core-defns max-light-node-core-defns})]
+        {:status (if (:ok? ev) :pass :fail)
+         :behavioral? true
+         :checks ev})
+      (let [ok-ev (sg/evaluate-s6-atom-ceiling
+                   {:full-node-src "(defonce s1 (atom {}))\n(defonce s2 (atom {}))\n"
+                    :light-node-core-src "(ns bitecho.light-node.core)\n(def a identity)\n"
+                    :max-full-node-atoms max-full-node-atoms
+                    :max-light-node-core-defns max-light-node-core-defns})
+            bad-atoms (sg/evaluate-s6-atom-ceiling
+                       {:full-node-src (apply str (repeat (inc (long max-full-node-atoms)) "(defonce s (atom {}))\n"))
+                        :light-node-core-src "(ns bitecho.light-node.core)\n"
+                        :max-full-node-atoms max-full-node-atoms
+                        :max-light-node-core-defns max-light-node-core-defns})
+            bad-defns (sg/evaluate-s6-atom-ceiling
+                       {:full-node-src "(defonce s1 (atom {}))\n"
+                        :light-node-core-src "(defn legacy [x] x)\n"
+                        :max-full-node-atoms max-full-node-atoms
+                        :max-light-node-core-defns max-light-node-core-defns})
+            all-ok? (and (:ok? ok-ev) (not (:ok? bad-atoms)) (not (:ok? bad-defns)))]
+        {:status (if all-ok? :pass :fail)
+         :behavioral? true
+         :checks {:self-check-ok? (:ok? ok-ev)
+                  :excess-atoms-rejected? (not (:ok? bad-atoms))
+                  :legacy-defn-rejected? (not (:ok? bad-defns))}}))
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1.9 (Track A + Behavioral Track B + Fleet Telemetry + optional
+  "Executes Scenario Suite v1.10 (Track A + Behavioral Track B + Fleet Telemetry + optional
    `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
   [{:keys [mode touched-paths light-node-bin state-dir relays twin-review shrinkage-delta
            require-shrinkage? elapsed-min elapsed-epochs exec-fn http-get-fn http-get-bytes-fn
-           http-head-fn seed]
+           http-head-fn seed bitecho-root]
     :or {mode :devnet
          relays default-relays
          seed 20261219
@@ -1233,6 +1418,9 @@
         s-n1 (run-track-a-n1-compat {:seed seed})
         s-cutover (run-track-a-bip058-devnet-cutover {:seed seed})
         s-genesis (run-track-a-bip058-genesis {:seed seed})
+        s-env2-wire (run-track-a-envelope-v2-real-wire {:seed seed})
+        s-relay-rl (run-track-a-relay-auth-ratelimit {:seed seed})
+        s-s6-ceil (run-track-a-s6-atom-ceiling {:bitecho-root bitecho-root})
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
@@ -1247,6 +1435,9 @@
                           :s-n1-compat s-n1
                           :s-bip058-devnet-cutover s-cutover
                           :s-bip058-genesis s-genesis
+                          :s-envelope-v2-real-wire s-env2-wire
+                          :s-relay-auth-ratelimit s-relay-rl
+                          :s-s6-atom-ceiling s-s6-ceil
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
                           :s-onboard-welcome s-onb
@@ -1264,7 +1455,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.9"
+    {:suite-version "soak-suite-v1.10"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

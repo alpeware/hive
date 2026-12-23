@@ -325,3 +325,36 @@
       (is (true? (get-in res [:checks :faucet-valid-policy-ok?])))
       (is (true? (get-in res [:checks :faucet-out-of-bounds-claim-rejected?])))
       (is (true? (get-in res [:checks :faucet-daily-cap-breach-rejected?]))))))
+
+(deftest test-wave17b-soak-suite-v1-10-scenarios-test
+  (testing "Track A :s-envelope-v2-real-wire verifies signed ML-DSA-65 outbound v2 wire round-trip, N-1 mixed v1/v2 decode, and default-OFF hold"
+    (let [res (suite/run-track-a-envelope-v2-real-wire {:seed 20261222})]
+      (is (= :pass (:status res)) (pr-str res))
+      (is (true? (:behavioral? res)))
+      (is (true? (get-in res [:checks :default-off-v1-ok?])))
+      (is (true? (get-in res [:checks :signed-v2-wire-roundtrip-ok?])))
+      (is (true? (get-in res [:checks :n1-mixed-v1-decode-ok?])))
+      (is (true? (get-in res [:checks :mixed-subnet-v1-safety-ok?])))
+      (is (true? (get-in res [:checks :backref-rejection-ok?])))))
+
+  (testing "Track A :s-relay-auth-ratelimit verifies authenticated principal isolation vs unauthenticated IP flood capping with zero raw IPs"
+    (let [res (suite/run-track-a-relay-auth-ratelimit {:seed 20261222})]
+      (is (= :pass (:status res)) (pr-str res))
+      (is (true? (:behavioral? res)))
+      (is (true? (get-in res [:checks :unauth-flood-capped?])))
+      (is (true? (get-in res [:checks :auth-principal-isolated?])))
+      (is (true? (get-in res [:checks :zero-raw-ip-leaked?])))))
+
+  (testing "Track A :s-s6-atom-ceiling enforces full_node_main <= 5 atoms and light_node/core 0 defns (and fails closed on violation)"
+    (let [ok-res (suite/run-track-a-s6-atom-ceiling
+                  {:full-node-src "(defonce s1 (atom {}))\n(defonce s2 (atom {}))\n"
+                   :light-node-core-src "(ns bitecho.light-node.core)\n(def a identity)\n"})
+          bad-atoms (suite/run-track-a-s6-atom-ceiling
+                     {:full-node-src (apply str (repeat 6 "(defonce s (atom {}))\n"))
+                      :light-node-core-src "(ns bitecho.light-node.core)\n"})
+          bad-defns (suite/run-track-a-s6-atom-ceiling
+                     {:full-node-src "(defonce s1 (atom {}))\n"
+                      :light-node-core-src "(defn legacy [x] x)\n"})]
+      (is (= :pass (:status ok-res)) (pr-str ok-res))
+      (is (= :fail (:status bad-atoms)))
+      (is (= :fail (:status bad-defns))))))

@@ -513,3 +513,35 @@
                                     (= (not skew?) (:zero-multi-node-skew? ev)))))
                :seed 20261222)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-wave17b-s6-atom-ceiling-evaluator-test
+  (testing "Wave 17B pure S6 atom & thin-shim ceiling evaluator passes iff full_node_main atoms <= 5 and light_node/core defns == 0 (or file deleted)"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [n-atoms (gen/choose 0 12)
+                              n-defns (gen/choose 0 5)
+                              deleted? gen/boolean]
+                             (let [fn-src (apply str
+                                                 ";; comment (atom 0) should be ignored\n"
+                                                 (repeat n-atoms "(defonce s (atom {}))\n"))
+                                   core-src (when-not deleted?
+                                              (str "(ns bitecho.light-node.core)\n"
+                                                   "(def alias-a identity)\n"
+                                                   (apply str (repeat n-defns "(defn f [x] x)\n"))))
+                                   ev (sg/evaluate-s6-atom-ceiling
+                                       {:full-node-src fn-src
+                                        :light-node-core-src core-src
+                                        :max-full-node-atoms 5
+                                        :max-light-node-core-defns 0})
+                                   eff-defns (if deleted? 0 n-defns)
+                                   expect-ok? (and (<= n-atoms 5) (zero? eff-defns))]
+                               (and (= expect-ok? (:ok? ev))
+                                    (= n-atoms (:full-node-atoms ev))
+                                    (= eff-defns (:light-node-core-defns ev))
+                                    (= deleted? (:light-node-core-deleted? ev)))))
+               :seed 20261222)]
+      (is (:pass? res) (pr-str res))))
+  (testing "Wave 17B scenario-registry includes :s-envelope-v2-real-wire, :s-relay-auth-ratelimit, and :s-s6-atom-ceiling"
+    (is (contains? sg/scenario-registry :s-envelope-v2-real-wire))
+    (is (contains? sg/scenario-registry :s-relay-auth-ratelimit))
+    (is (contains? sg/scenario-registry :s-s6-atom-ceiling))))

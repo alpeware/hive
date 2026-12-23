@@ -206,7 +206,35 @@
                     "src/bitecho/shell/tracker_fold.clj"
                     "src/bitecho/shell/http.clj"
                     "src/bitecho/observability/core.cljc"
-                    "src/bitecho/observability/telemetry_archive.cljc"]}})
+                    "src/bitecho/observability/telemetry_archive.cljc"]}
+
+   :s-envelope-v2-real-wire
+   {:id :s-envelope-v2-real-wire
+    :track :track-a
+    :title "Outbound ML-DSA-65 Envelope v2 real-wire round-trip, zero-backref Fressian, N-1 mixed v1/v2 & default-OFF hold"
+    :ratchet-ref "FEAT-WAVE17-ENVELOPE-V2-OUTBOUND-SHELL-WIRING"
+    :path-prefixes ["src/bitecho/rpc/envelope_v2.cljc"
+                    "src/bitecho/core/mesh.cljc"
+                    "src/bitecho/hub/common.cljc"
+                    "src/bitecho/shell/light_node_shared.cljc"
+                    "src/bitecho/config/flags.cljc"]}
+
+   :s-relay-auth-ratelimit
+   {:id :s-relay-auth-ratelimit
+    :track :track-a
+    :title "Authenticated relay principal bucketing isolation vs unauthenticated IP flood capping with zero raw IP leakage"
+    :ratchet-ref "BUG-RELAY-RATE-LIMIT-PRISM-STALL"
+    :path-prefixes ["src/bitecho/defense/core.cljc"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/core/protocol/relay.cljc"]}
+
+   :s-s6-atom-ceiling
+   {:id :s-s6-atom-ceiling
+    :track :track-a
+    :title "S6-final single-authority ceiling: full_node_main.cljs <= 5 atoms and light_node/core.cljc 0 defns (thin pure-def shim or deleted)"
+    :ratchet-ref "BIP-059-S6-FINAL"
+    :path-prefixes ["src/bitecho/full_node_main.cljs"
+                    "src/bitecho/light_node/core.cljc"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
@@ -517,3 +545,43 @@
      :availability avail
      :six-nines-target six-nines
      :meets-six-nines? (>= avail six-nines)}))
+
+(defn- strip-comment-lines
+  [src]
+  (->> (str/split-lines (str (or src "")))
+       (remove #(re-find #"^\s*;" %))
+       (str/join "\n")))
+
+(defn evaluate-s6-atom-ceiling
+  "Pure Wave 17B S6-final static ceiling evaluator (Sans-IO, aligned with `Lumen 545`):
+   - Counts non-comment `atom` constructor forms in `full-node-src` against `max-full-node-atoms` (default `5`).
+   - Counts top-level `defn` / `defn-` definitions in `light-node-core-src` against
+     `max-light-node-core-defns` (default `0`; `nil` `light-node-core-src` represents Wave 18 deletion
+     and counts as `0` with `:light-node-core-deleted? true`).
+   - Fails closed if `full-node-src` is missing/blank."
+  [{:keys [full-node-src light-node-core-src max-full-node-atoms max-light-node-core-defns]
+    :or {max-full-node-atoms 5
+         max-light-node-core-defns 0}}]
+  (if-not (and (string? full-node-src) (not (str/blank? full-node-src)))
+    {:ok? false
+     :error :missing-full-node-src
+     :full-node-atoms nil
+     :light-node-core-defns nil
+     :light-node-core-deleted? (nil? light-node-core-src)}
+    (let [fn-clean (strip-comment-lines full-node-src)
+          atom-re (re-pattern (str "\\(\\s*at" "om\\b"))
+          fn-atoms (count (re-seq atom-re fn-clean))
+          deleted? (nil? light-node-core-src)
+          core-defns (if deleted?
+                       0
+                       (count (re-seq #"(?m)^\s*\(defn-?\s+" (str light-node-core-src))))
+          atoms-ok? (<= fn-atoms (long max-full-node-atoms))
+          defns-ok? (<= core-defns (long max-light-node-core-defns))]
+      {:ok? (and atoms-ok? defns-ok?)
+       :full-node-atoms fn-atoms
+       :max-full-node-atoms (long max-full-node-atoms)
+       :atoms-ok? atoms-ok?
+       :light-node-core-defns core-defns
+       :max-light-node-core-defns (long max-light-node-core-defns)
+       :light-node-core-deleted? deleted?
+       :defns-ok? defns-ok?})))
