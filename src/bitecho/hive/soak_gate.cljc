@@ -285,7 +285,10 @@
                     "src/bitecho/shell/light_node_shared.cljc"
                     "src/bitecho/shell/http.clj"
                     "src/bitecho/shell/browser.cljc"
-                    "src/bitecho/shell/server_shared.cljc"]}})
+                    "src/bitecho/shell/server_shared.cljc"
+                    "src/bitecho/shell/mesh.clj"
+                    "src/bitecho/shell/infra.clj"
+                    "src/bitecho/shell/identity.clj"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
