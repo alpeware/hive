@@ -259,13 +259,16 @@
    :s-env2-all-shells-wire
    {:id :s-env2-all-shells-wire
     :track :track-a
-    :title "All outbound shells (Node, JVM light, JVM HTTP, shared) route Envelope v2 frames via zero-backref encode-agent-envelope-wire"
-    :ratchet-ref "FEAT-WAVE18-ENV2-ALL-SHELLS-WIRE"
+    :title "All 7 outbound shells (Node, JVM light, JVM HTTP, shared, full-node, browser) route Envelope v2 frames via zero-backref encode-agent-envelope-wire"
+    :ratchet-ref "FEAT-WAVE19-ENV2-ALL-7-SHELLS-WIRE"
     :path-prefixes ["src/bitecho/node_main.cljs"
                     "src/bitecho/shell/http.clj"
                     "src/bitecho/shell/light_node.clj"
                     "src/bitecho/shell/light_node_shared.cljc"
-                    "src/bitecho/light_node/cli.cljc"]}})
+                    "src/bitecho/light_node/cli.cljc"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/shell/browser.cljc"
+                    "src/bitecho/browser_main.cljs"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
@@ -652,12 +655,12 @@
      :test-light-core-requires test-n}))
 
 (defn evaluate-env2-all-shells-wire
-  "Pure Wave 18B/18D evaluator (`FEAT-WAVE18-ENV2-ALL-SHELLS-WIRE`):
+  "Pure Wave 18B/18D/19 evaluator (`FEAT-WAVE19-ENV2-ALL-7-SHELLS-WIRE`):
    Verifies every supplied shell source map (`{shell-name source-str}`) references
    `encode-agent-envelope-wire` (zero-backref canonical Fressian for `:v 2`) and
-   contains `0` raw `(fressian/encode-wire env|envelope|payload|wrapped)` outbound
-   agent-envelope calls (without false-positiving on non-envelope structs like
-   `query-env`, directory descriptors, or internal `:receive-gossip` wrappers)."
+   contains `0` raw `(fressian/encode-wire env|bind-env|signed-env|envelope|payload|wrapped|msg)`
+   outbound agent-envelope calls (without false-positiving on non-envelope structs like
+   `query-env`, `q-env`, `clean-state`, directory descriptors, or internal `:receive-gossip`)."
   [{:keys [shell-sources]}]
   (if-not (and (map? shell-sources) (seq shell-sources))
     {:ok? false :error :missing-shell-sources :per-shell {}}
@@ -666,7 +669,7 @@
                 (map (fn [[k src]]
                        (let [s (str (or src ""))
                              has-canon? (boolean (re-find #"encode-agent-envelope-wire" s))
-                             raw-count (count (re-seq #"\(fressian/encode-wire\s+(?:env|envelope|payload|wrapped|msg)\b" s))]
+                             raw-count (count (re-seq #"\(fressian/encode-wire\s+(?:env|bind-env|signed-env|envelope|payload|wrapped|msg)\b" s))]
                          [k {:has-canonical-encoder? has-canon?
                              :raw-encode-wire-count raw-count
                              :ok? (and has-canon? (zero? raw-count))}]))

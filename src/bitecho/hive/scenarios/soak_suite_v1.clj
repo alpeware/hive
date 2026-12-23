@@ -1502,10 +1502,11 @@
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
 (defn run-track-a-env2-all-shells-wire
-  "Track A (`:s-env2-all-shells-wire`, Wave 18A/18B): Verifies all outbound shells
-   (`node_main.cljs`, `shell/light_node_shared.cljc`, `shell/http.clj`, `shell/light_node.clj`)
+  "Track A (`:s-env2-all-shells-wire`, Wave 18/19): Verifies ALL 7 outbound shells
+   (`node_main.cljs`, `shell/light_node_shared.cljc`, `shell/http.clj`, `shell/light_node.clj`,
+    `full_node_main.cljs`, `shell/browser.cljc`, `browser_main.cljs`)
    route outbound agent envelopes via zero-backref `encode-agent-envelope-wire` (0 raw
-   `(fressian/encode-wire ...)` calls) when `:bitecho-root` or `:shell-sources` is provided;
+   outbound `(fressian/encode-wire ...)` calls) when `:bitecho-root` or `:shell-sources` is provided;
    otherwise runs deterministic pass + fail-closed self-checks."
   [{:keys [bitecho-root shell-sources]}]
   (try
@@ -1515,7 +1516,10 @@
                            (for [rel ["src/bitecho/node_main.cljs"
                                       "src/bitecho/shell/light_node_shared.cljc"
                                       "src/bitecho/shell/http.clj"
-                                      "src/bitecho/shell/light_node.clj"]]
+                                      "src/bitecho/shell/light_node.clj"
+                                      "src/bitecho/full_node_main.cljs"
+                                      "src/bitecho/shell/browser.cljc"
+                                      "src/bitecho/browser_main.cljs"]]
                              [rel (let [f (io/file bitecho-root rel)]
                                     (when (.exists f) (slurp f)))])))
             ev (sg/evaluate-env2-all-shells-wire {:shell-sources srcs})]
@@ -1596,7 +1600,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.11"
+    {:suite-version "soak-suite-v1.12"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet
