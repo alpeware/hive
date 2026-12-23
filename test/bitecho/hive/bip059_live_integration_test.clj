@@ -125,4 +125,67 @@
                                                    :expected-binary-sha256 sha
                                                    :exec-fn exec-fn})]
       (is (= :fail (:status r)))
-      (is (false? (get-in r [:details :sf-holds-ok?]))))))
+      (is (false? (get-in r [:details :sf-holds-ok?]))))
+    (let [sha "959dc453351a1888d345c4aad5b4874c958d49b94f839ccf55faf59006e8a704"
+          exec-fn (fn [& args]
+                    (let [av (vec args)]
+                      (cond
+                        (some #{"--require-pqc=0" "--envelope-v2-emit=yes" "fasle" "-5" "--after-cursor" "--autonomous=0"} av)
+                        {:exit 1 :out "invalid-cli-flag" :err ""}
+                        (some #{"status"} av)
+                        {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha
+                                                       "security_flags" {"env2_read" true "env2_emit" true
+                                                                         "env2_pin_enforce" false "env2_pin_persist" false}}) :err ""}
+                        (some #{"wait-event"} av)
+                        {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
+                        :else {:exit 1 :out "" :err "unexpected"})))
+          r-expect (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
+                                                          :state-dir "/tmp/fake"
+                                                          :expected-binary-sha256 sha
+                                                          :expect-env2-emit? true
+                                                          :exec-fn exec-fn})]
+      (is (= :pass (:status r-expect)))
+      (is (true? (get-in r-expect [:details :sf-holds-ok?]))))))
+
+(deftest live-int-1-production-ns1-statusz-shape-test
+  (testing "parse-statusz-sample merges security_flags policy booleans with envelope_v2 env2_tx_count (live ns1 shape)"
+    (let [mk-live (fn [emit-on? tx-count]
+                    (json/write-str
+                     {"finalized_epoch" 345829
+                      "version" "0.23.28"
+                      "stalled" false
+                      "latency" {"state_save_latency_ms" {"p95" 0.0}
+                                 "event_loop_lag_ms" {"p95" 18.0}}
+                      "memory" {"heap-used-bytes" 51000000}
+                      "security_flags" {"subnet_id" "bitecho.org/infra"
+                                        "require_pqc" true
+                                        "require_pqc_validator_qc" true
+                                        "validator_pqc_qc_ready" true
+                                        "env2_read" true
+                                        "env2_emit" emit-on?
+                                        "env2_pin_enforce" false
+                                        "env2_pin_persist" false
+                                        "env2_pin_status" "unwired-disabled"}
+                      "envelope_v2" {"env2_tx_count" tx-count
+                                     "env2_rx_count" 4
+                                     "env2_fallback_v1_count" 0
+                                     "env2_rejected_count" 0}
+                      "diagnostics" {"runtime" {"diagnostics-counts" {}}}}))
+          get-default-off (fn [url _]
+                            (if (str/ends-with? url "/healthz")
+                              {:ok? true :status 200 :body "{\"ok\":true}"}
+                              {:ok? true :status 200 :body (mk-live false 0)}))
+          get-flipped (fn [url _]
+                        (if (str/ends-with? url "/healthz")
+                          {:ok? true :status 200 :body "{\"ok\":true}"}
+                          {:ok? true :status 200 :body (mk-live true 7)}))
+          r-off (runner/run-live-int-1-fleet-parity {:http-get-fn get-default-off})
+          r-flip-blocked (runner/run-live-int-1-fleet-parity {:http-get-fn get-flipped})
+          r-flip-expected (runner/run-live-int-1-fleet-parity {:http-get-fn get-flipped :expect-env2-emit? true})]
+      (is (= :pass (:status r-off)))
+      (is (true? (get-in r-off [:details :samples 0 :envelope-v2 :read-enabled?])))
+      (is (= :fail (:status r-flip-blocked)))
+      (is (some #{:envelope-v2-emit-enabled} (get-in r-flip-blocked [:details :hard-hold-violations])))
+      (is (some #{:envelope-v2-tx-nonzero} (get-in r-flip-blocked [:details :hard-hold-violations])))
+      (is (= :pass (:status r-flip-expected)))
+      (is (= 7 (get-in r-flip-expected [:details :samples 0 :envelope-v2 :tx-v2]))))))

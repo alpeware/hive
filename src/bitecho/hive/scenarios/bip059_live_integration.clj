@@ -169,16 +169,21 @@
          :validator-pqc-qc-ready? (boolean (get sf "validator_pqc_qc_ready"))
          :cell-shadow-active? (boolean (and (map? cs)
                                             (not (#{"disabled" nil false} (get cs "mode")))))
-         :envelope-v2 (let [src (cond
-                                  (map? e2) e2
-                                  (or (contains? sf "env2_read") (contains? sf "env2_emit")) sf
-                                  :else nil)]
-                        (when src
-                          {:read-enabled? (boolean (or (get src "read_enabled") (get src "env2_read")))
-                           :emit-enabled? (boolean (or (get src "emit_enabled") (get src "env2_emit")))
-                           :pin-enforce? (boolean (or (get src "pin_enforce") (get src "env2_pin_enforce")))
-                           :pin-persist? (boolean (or (get src "pin_persist") (get src "env2_pin_persist")))
-                           :tx-v2 (long (or (get src "tx_v2") (get src "env2_tx") 0))}))})
+         :envelope-v2 (let [merged (merge (when (map? sf) sf)
+                                          (when (map? e2) e2))]
+                        (when (or (map? e2)
+                                  (contains? merged "env2_read")
+                                  (contains? merged "env2_emit")
+                                  (contains? merged "read_enabled")
+                                  (contains? merged "emit_enabled"))
+                          {:read-enabled? (boolean (or (get merged "read_enabled") (get merged "env2_read")))
+                           :emit-enabled? (boolean (or (get merged "emit_enabled") (get merged "env2_emit")))
+                           :pin-enforce? (boolean (or (get merged "pin_enforce") (get merged "env2_pin_enforce")))
+                           :pin-persist? (boolean (or (get merged "pin_persist") (get merged "env2_pin_persist")))
+                           :tx-v2 (long (or (get merged "env2_tx_count")
+                                            (get merged "tx_v2")
+                                            (get merged "env2_tx")
+                                            0))}))})
       (catch Exception e
         {:ok? false :relay base :error (.getMessage e)}))))
 
@@ -480,8 +485,8 @@
 (defn run-live-int-5-cli-and-cursor
   "LIVE-INT-5: Strict CLI negative matrix in isolated `:soak-probe` dir + live `ctl status`
    `binary_sha256` match against `canary.edn`/`active.edn` + `ctl wait-event --cursor 0`."
-  [{:keys [light-node-bin state-dir expected-binary-sha256 exec-fn]
-    :or {expected-binary-sha256 nil}}]
+  [{:keys [light-node-bin state-dir expected-binary-sha256 expect-env2-emit? exec-fn]
+    :or {expected-binary-sha256 nil expect-env2-emit? false}}]
   (let [t0 (System/nanoTime)
         run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
         neg-cases [["serve" "--require-pqc=0"]
@@ -506,7 +511,9 @@
         sf-env2-present? (and (map? sf) (or (contains? sf "env2_read") (contains? sf "env2_emit")))
         sf-holds-ok? (if sf-env2-present?
                        (and (true? (get sf "env2_read"))
-                            (false? (get sf "env2_emit"))
+                            (if (true? expect-env2-emit?)
+                              (true? (get sf "env2_emit"))
+                              (false? (get sf "env2_emit")))
                             (false? (get sf "env2_pin_enforce"))
                             (false? (get sf "env2_pin_persist")))
                        true)
@@ -614,6 +621,7 @@
         r5 (run-live-int-5-cli-and-cursor {:light-node-bin bin
                                            :state-dir sd
                                            :expected-binary-sha256 expected-sha
+                                           :expect-env2-emit? expect-env2-emit?
                                            :exec-fn exec-fn})
         r6 (run-live-int-6-tracker-fold {:light-node-bin bin :state-dir sd :exec-fn exec-fn})
         hard-holds (vec (get-in r1 [:details :hard-hold-violations] []))
