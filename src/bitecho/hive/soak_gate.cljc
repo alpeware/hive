@@ -268,7 +268,23 @@
                     "src/bitecho/light_node/cli.cljc"
                     "src/bitecho/full_node_main.cljs"
                     "src/bitecho/shell/browser.cljc"
-                    "src/bitecho/browser_main.cljs"]}})
+                    "src/bitecho/browser_main.cljs"]}
+
+   :s-northstar-scorecard
+   {:id :s-northstar-scorecard
+    :track :track-a
+    :title "Overnight Northstar S2/S4/S6 scorecard ratchet: total src LOC, shell LOC, shell atom count, and duplicate shell defns vs Wave 19 baseline (598ab194)"
+    :ratchet-ref "FEAT-WAVE20-NORTHSTAR-SCORECARD"
+    :path-prefixes ["src/bitecho/hub/messaging.cljc"
+                    "src/bitecho/core/protocol/relay.cljc"
+                    "src/bitecho/core/http_shell_helpers.cljc"
+                    "src/bitecho/node_main.cljs"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/browser_main.cljs"
+                    "src/bitecho/shell/light_node.clj"
+                    "src/bitecho/shell/light_node_shared.cljc"
+                    "src/bitecho/shell/http.clj"
+                    "src/bitecho/shell/browser.cljc"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
@@ -678,3 +694,45 @@
       {:ok? all-ok?
        :shells-checked (count per-shell)
        :per-shell per-shell})))
+
+(def northstar-wave19-baseline
+  "Canonical Wave 19 (`598ab194`) baseline scorecard for Simon's Overnight Northstar
+   (`Axiom 3003`, `Nexus 2430`): net `src/` LOC, shell LOC, shell state atoms, and
+   duplicate top-level `defn` names across shells."
+  {:baseline-sha "598ab194"
+   :total-src-loc 188695
+   :shell-loc 52592
+   :shell-atoms 141
+   :dup-shell-defns 107})
+
+(defn evaluate-northstar-scorecard
+  "Pure Wave 20B Overnight Northstar scorecard evaluator (`FEAT-WAVE20-NORTHSTAR-SCORECARD`).
+   Computes exact deltas vs `baseline` (defaulting to `northstar-wave19-baseline`) and
+   enforces non-regression on shell atom count and (unless `:allow-net-increase? true`)
+   total `src/` LOC."
+  [{:keys [total-src-loc shell-loc shell-atoms dup-shell-defns baseline allow-net-increase?]}]
+  (let [base (merge northstar-wave19-baseline baseline)
+        cur-loc (long (or total-src-loc 0))
+        cur-sh-loc (long (or shell-loc 0))
+        cur-atoms (long (or shell-atoms 0))
+        cur-dups (long (or dup-shell-defns 0))
+        d-loc (- cur-loc (long (:total-src-loc base)))
+        d-sh-loc (- cur-sh-loc (long (:shell-loc base)))
+        d-atoms (- cur-atoms (long (:shell-atoms base)))
+        d-dups (- cur-dups (long (:dup-shell-defns base)))
+        atoms-ok? (<= cur-atoms (long (:shell-atoms base)))
+        loc-ok? (or (true? allow-net-increase?) (<= cur-loc (long (:total-src-loc base))))
+        valid-inputs? (and (pos? cur-loc) (pos? cur-sh-loc))]
+    {:ok? (boolean (and valid-inputs? atoms-ok? loc-ok?))
+     :baseline-sha (:baseline-sha base)
+     :atoms-ok? atoms-ok?
+     :loc-ok? loc-ok?
+     :current {:total-src-loc cur-loc
+               :shell-loc cur-sh-loc
+               :shell-atoms cur-atoms
+               :dup-shell-defns cur-dups}
+     :baseline (select-keys base [:total-src-loc :shell-loc :shell-atoms :dup-shell-defns])
+     :deltas {:total-src-loc d-loc
+              :shell-loc d-sh-loc
+              :shell-atoms d-atoms
+              :dup-shell-defns d-dups}}))

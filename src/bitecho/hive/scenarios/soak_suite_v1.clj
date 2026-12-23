@@ -1539,6 +1539,93 @@
     (catch Exception e
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
+(def ^:private northstar-shell-files
+  ["src/bitecho/node_main.cljs"
+   "src/bitecho/full_node_main.cljs"
+   "src/bitecho/browser_main.cljs"
+   "src/bitecho/shell/light_node.clj"
+   "src/bitecho/shell/light_node_shared.cljc"
+   "src/bitecho/shell/http.clj"
+   "src/bitecho/shell/browser.cljc"
+   "src/bitecho/shell/mesh.clj"
+   "src/bitecho/shell/infra.clj"
+   "src/bitecho/shell/identity.clj"])
+
+(def ^:private northstar-dup-shells
+  ["src/bitecho/node_main.cljs"
+   "src/bitecho/full_node_main.cljs"
+   "src/bitecho/browser_main.cljs"
+   "src/bitecho/shell/light_node.clj"
+   "src/bitecho/shell/light_node_shared.cljc"
+   "src/bitecho/shell/http.clj"
+   "src/bitecho/shell/browser.cljc"])
+
+(defn- scan-northstar-scorecard-dir
+  [bitecho-root]
+  (let [src-dir (io/file bitecho-root "src")
+        src-files (->> (file-seq src-dir)
+                       (filter #(and (.isFile ^java.io.File %)
+                                     (re-find #"\.cljc?s?$" (.getName ^java.io.File %)))))
+        line-count (fn [^java.io.File f]
+                     (if (.exists f)
+                       (count (str/split-lines (slurp f)))
+                       0))
+        total-loc (reduce + 0 (map line-count src-files))
+        atom-re (re-pattern (str "\\(at" "om\\b"))
+        defn-re #"^\(defn-?\s+(?:\^[^\s]+\s+)?([a-zA-Z0-9_?!*+.<>/-]+)"
+        shell-loc (reduce + 0 (map #(line-count (io/file bitecho-root %)) northstar-shell-files))
+        shell-atoms (reduce + 0
+                            (map (fn [rel]
+                                   (let [f (io/file bitecho-root rel)]
+                                     (if (.exists f)
+                                       (count (re-seq atom-re (slurp f)))
+                                       0)))
+                                 northstar-shell-files))
+        defn-freqs (reduce (fn [acc rel]
+                             (let [f (io/file bitecho-root rel)]
+                               (if (.exists f)
+                                 (reduce (fn [m line]
+                                           (if-let [[_ nm] (re-find defn-re line)]
+                                             (update m nm (fnil inc 0))
+                                             m))
+                                         acc
+                                         (str/split-lines (slurp f)))
+                                 acc)))
+                           {}
+                           northstar-dup-shells)
+        dup-defns (count (filter #(>= (val %) 2) defn-freqs))]
+    {:total-src-loc total-loc
+     :shell-loc shell-loc
+     :shell-atoms shell-atoms
+     :dup-shell-defns dup-defns}))
+
+(defn run-track-a-northstar-scorecard
+  "Track A (`:s-northstar-scorecard`, Wave 20B): Scans `:bitecho-root` for Simon's Overnight
+   Northstar scorecard (total `src/` LOC, shell LOC, shell atom count, duplicate shell `defn`s)
+   and evaluates deltas against the Wave 19 (`598ab194`) baseline via `sg/evaluate-northstar-scorecard`."
+  [{:keys [bitecho-root metrics baseline allow-net-increase?]}]
+  (try
+    (if (or (some? metrics) (some? bitecho-root))
+      (let [m (or metrics (scan-northstar-scorecard-dir bitecho-root))
+            ev (sg/evaluate-northstar-scorecard
+                (cond-> m
+                  baseline (assoc :baseline baseline)
+                  (some? allow-net-increase?) (assoc :allow-net-increase? allow-net-increase?)))]
+        {:status (if (:ok? ev) :pass :fail)
+         :behavioral? true
+         :checks ev})
+      (let [ok-ev (sg/evaluate-northstar-scorecard
+                   {:total-src-loc 188500 :shell-loc 52000 :shell-atoms 135 :dup-shell-defns 98})
+            bad-ev (sg/evaluate-northstar-scorecard
+                    {:total-src-loc 190000 :shell-loc 53000 :shell-atoms 145 :dup-shell-defns 110})
+            all-ok? (and (:ok? ok-ev) (not (:ok? bad-ev)))]
+        {:status (if all-ok? :pass :fail)
+         :behavioral? true
+         :checks {:self-check-ok? (:ok? ok-ev)
+                  :regression-rejected? (not (:ok? bad-ev))}}))
+    (catch Exception e
+      {:status :fail :behavioral? true :error (.getMessage e)})))
+
 (defn run-soak-suite-v1!
   "Executes Scenario Suite v1.11 (Track A + Behavioral Track B + Fleet Telemetry + optional
    `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
@@ -1563,6 +1650,7 @@
         s-dtls-nz (run-track-a-dtls-drop-no-zombie {:seed seed})
         s-lc-del (run-track-a-light-core-deleted {:bitecho-root bitecho-root})
         s-all-sh (run-track-a-env2-all-shells-wire {:bitecho-root bitecho-root})
+        s-ns-sc (run-track-a-northstar-scorecard {:bitecho-root bitecho-root})
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
@@ -1583,6 +1671,7 @@
                           :s-dtls-drop-no-zombie s-dtls-nz
                           :s-light-core-deleted s-lc-del
                           :s-env2-all-shells-wire s-all-sh
+                          :s-northstar-scorecard s-ns-sc
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
                           :s-onboard-welcome s-onb
@@ -1600,7 +1689,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.12"
+    {:suite-version "soak-suite-v1.13"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

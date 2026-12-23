@@ -578,4 +578,33 @@
     (is (false? (:ok? (sg/evaluate-env2-all-shells-wire {:shell-sources {"a" "(fressian/encode-wire env)"}}))))
     (is (contains? sg/scenario-registry :s-dtls-drop-no-zombie))
     (is (contains? sg/scenario-registry :s-light-core-deleted))
-    (is (contains? sg/scenario-registry :s-env2-all-shells-wire))))
+    (is (contains? sg/scenario-registry :s-env2-all-shells-wire))
+    (is (contains? sg/scenario-registry :s-northstar-scorecard))))
+
+(deftest prop-wave20b-northstar-scorecard-evaluator-test
+  (testing "Wave 20B Overnight Northstar scorecard computes exact deltas and enforces atom & LOC non-regression"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [d-loc (gen/choose -500 500)
+                              d-atoms (gen/choose -10 10)
+                              d-dups (gen/choose -20 10)
+                              allow-inc? gen/boolean]
+                             (let [base sg/northstar-wave19-baseline
+                                   cur-loc (+ (:total-src-loc base) d-loc)
+                                   cur-sh (+ (:shell-loc base) d-loc)
+                                   cur-atoms (+ (:shell-atoms base) d-atoms)
+                                   cur-dups (+ (:dup-shell-defns base) d-dups)
+                                   ev (sg/evaluate-northstar-scorecard
+                                       {:total-src-loc cur-loc
+                                        :shell-loc cur-sh
+                                        :shell-atoms cur-atoms
+                                        :dup-shell-defns cur-dups
+                                        :allow-net-increase? allow-inc?})
+                                   expect-ok? (and (<= d-atoms 0)
+                                                   (or allow-inc? (<= d-loc 0)))]
+                               (and (= expect-ok? (:ok? ev))
+                                    (= d-loc (get-in ev [:deltas :total-src-loc]))
+                                    (= d-atoms (get-in ev [:deltas :shell-atoms]))
+                                    (= d-dups (get-in ev [:deltas :dup-shell-defns])))))
+               :seed 20261223)]
+      (is (:pass? res) (pr-str res)))))

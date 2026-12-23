@@ -377,4 +377,14 @@
       (is (= :pass (:status lc-ok)))
       (is (= :fail (:status lc-bad)))
       (is (= :pass (:status sh-ok)))
-      (is (= :fail (:status sh-bad))))))
+      (is (= :fail (:status sh-bad)))))
+
+  (testing "Track A :s-northstar-scorecard passes non-regression and fails closed on LOC/atom regression"
+    (let [ok-sc (suite/run-track-a-northstar-scorecard
+                 {:metrics {:total-src-loc 188600 :shell-loc 52080 :shell-atoms 140 :dup-shell-defns 101}})
+          bad-sc (suite/run-track-a-northstar-scorecard
+                  {:metrics {:total-src-loc 189500 :shell-loc 53000 :shell-atoms 145 :dup-shell-defns 110}})
+          self-sc (suite/run-track-a-northstar-scorecard {})]
+      (is (= :pass (:status ok-sc)) (pr-str ok-sc))
+      (is (= :fail (:status bad-sc)))
+      (is (= :pass (:status self-sc))))))
