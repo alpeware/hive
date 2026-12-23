@@ -15,7 +15,8 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hive.cli :as cli]
-            [bitecho.light-node.core :as ln]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-persistence]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.java.shell :as sh]
@@ -563,7 +564,7 @@
               {"cmd" "spend-dac-issue" "dac_id" "metrics-dac" "cap" 5000 "burn" 0}
               {"cmd" "directory-register" "nickname" "metrics-node" "domain" "bitecho.org"}]]
     (reduce (fn [st cmd]
-              (let [res (ln/handle-command st cmd privkey)]
+              (let [res (hub-dispatch/handle-command st cmd privkey)]
                 (or (:state res) st)))
             init-st
             cmds)))
@@ -574,10 +575,10 @@
   []
   (let [kp (crypto/generate-keypair "unification-metrics-seed")
         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
-        cold-st (-> (ln/init-light-state {:pubkey pub-hex}
-                                         {:subnet-id "bitecho.org/lab-01"
-                                          :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev" "global"}
-                                          :epoch 10})
+        cold-st (-> (hub-persistence/init-light-state {:pubkey pub-hex}
+                                                      {:subnet-id "bitecho.org/lab-01"
+                                                       :subscribed-subnets #{"bitecho.org/lab-01" "bitecho.org/dev" "global"}
+                                                       :epoch 10})
                     (assoc :account {:balance 100000 :spendable 100000 :nonce 0 :seq 0}))
         cold-summary (summarize-state-size cold-st)
         warm-st (run-exercise-workload cold-st (:private kp))

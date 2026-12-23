@@ -30,7 +30,8 @@
             [bitecho.hive.sim.fabric :as fabric]
             [bitecho.hive.sim.market :as market]
             [bitecho.hive.sim.utility :as utility]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.persistence :as hub-persistence]
             [bitecho.state-machine :as state-machine]
             [clojure.string :as str]))
 
@@ -150,9 +151,9 @@
         (if-let [existing (get-in fabric [:light-nodes p-id])]
           [fabric existing]
           (let [kp-info (fabric/derive-keypair master-rng (str "commercial/" subnet-id "/node/" (name p-id) "/keygen"))
-                ls (light-node/init-light-state {:pubkey-hex (:pubkey-hex kp-info)
-                                                 :fingerprint (:pubkey-cid kp-info)}
-                                                {:epoch (long (or epoch 0)) :autonomous? true})
+                ls (hub-persistence/init-light-state {:pubkey-hex (:pubkey-hex kp-info)
+                                                      :fingerprint (:pubkey-cid kp-info)}
+                                                     {:epoch (long (or epoch 0)) :autonomous? true})
                 node {:node-id p-id
                       :tier :light
                       :pubkey-hex (:pubkey-hex kp-info)
@@ -656,7 +657,7 @@
   [fab ep]
   (let [sender-node (get-in fab [:light-nodes :builder-larg-1])
         bus-rng (crypto/fork-random (:master-rng fab) (str "bus/ep/" ep))
-        gossip-env (light-node/build-gossip-envelope
+        gossip-env (hub-common/build-gossip-envelope
                     (:pubkey-hex sender-node)
                     (get-in sender-node [:keypair :private])
                     (fressian/utf8->bytes (str "epoch-heartbeat:" ep))

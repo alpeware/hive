@@ -21,7 +21,7 @@
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.state-machine :as sm]))
 
 (def ^:const VALIDATOR-ROLES
@@ -221,7 +221,7 @@
                        nonce))
                     VALIDATOR-ROLES)]
     {:snapshots snaps
-     :quorum (light-node/verify-chain-state-quorum
+     :quorum (hub-sync/verify-chain-state-quorum
               snaps
               {:expected-pubkey acct-pk
                :expected-nonce nonce

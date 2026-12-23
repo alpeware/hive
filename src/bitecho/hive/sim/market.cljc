@@ -34,7 +34,7 @@
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.hive.sim.fabric :as fabric]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.persistence :as hub-persistence]
             [bitecho.state-machine :as state-machine]
             [clojure.string :as str]))
 
@@ -482,9 +482,9 @@
                [fabric existing]
                (let [kp-info (fabric/derive-keypair (:master-rng fabric)
                                                     (str "market/reseller/" (name reseller-id) "/keygen"))
-                     ls (light-node/init-light-state {:pubkey-hex (:pubkey-hex kp-info)
-                                                      :fingerprint (:pubkey-cid kp-info)}
-                                                     {:epoch ep :autonomous? true})
+                     ls (hub-persistence/init-light-state {:pubkey-hex (:pubkey-hex kp-info)
+                                                           :fingerprint (:pubkey-cid kp-info)}
+                                                          {:epoch ep :autonomous? true})
                      n {:node-id reseller-id
                         :tier :light
                         :pubkey-hex (:pubkey-hex kp-info)
@@ -1060,9 +1060,9 @@
                          target-sub (if (seq healthy-subnets)
                                       (nth healthy-subnets (mod next-seq (count healthy-subnets)))
                                       fallback-subnet)
-                         ls (light-node/init-light-state {:pubkey-hex (:pubkey-hex kp-info)
-                                                          :fingerprint (:pubkey-cid kp-info)}
-                                                         {:epoch (long epoch) :autonomous? true})
+                         ls (hub-persistence/init-light-state {:pubkey-hex (:pubkey-hex kp-info)
+                                                               :fingerprint (:pubkey-cid kp-info)}
+                                                              {:epoch (long epoch) :autonomous? true})
                          node {:node-id p-id
                                :tier :light
                                :pubkey-hex (:pubkey-hex kp-info)

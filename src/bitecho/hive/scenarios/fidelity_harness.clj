@@ -18,8 +18,11 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as ln]
             [clojure.string :as str]))
 
 ;; =============================================================================
@@ -34,7 +37,7 @@
   (let [verb (str (first argv))
         tokens (vec (rest argv))
         cmd-map (cli/build-cmd-map verb tokens)
-        res (ln/handle-command (:state node) cmd-map (:privkey node))]
+        res (hub-dispatch/handle-command (:state node) cmd-map (:privkey node))]
     [(assoc node :state (:state res)) res cmd-map]))
 
 ;; =============================================================================
@@ -102,7 +105,7 @@
 
 (defn sim-http-post-directory-pop
   "Simulates full-node `POST /directory/v1/<net>/<nick>` by verifying the PoP and
-   signing an authority-attested descriptor via `ln/sign-directory-descriptor`."
+   signing an authority-attested descriptor via `hub-identity/sign-directory-descriptor`."
   [full-node pop-map]
   (let [pop-kw {:domain (or (get pop-map "domain") (:domain pop-map))
                 :nickname (or (get pop-map "nickname") (:nickname pop-map))
@@ -110,11 +113,11 @@
                 :home-set (or (get pop-map "home_set") (:home-set pop-map))
                 :epoch (long (or (get pop-map "epoch") (:epoch pop-map) (:epoch full-node)))
                 :pop-signature (or (get pop-map "pop_signature") (:pop-signature pop-map))}
-        signed (ln/sign-directory-descriptor (:dir-privkey full-node)
-                                             (:dir-pubkey full-node)
-                                             pop-kw
-                                             {:issued-epoch (:epoch full-node)
-                                              :expires-epoch (+ (long (:epoch full-node)) 720)})]
+        signed (hub-identity/sign-directory-descriptor (:dir-privkey full-node)
+                                                       (:dir-pubkey full-node)
+                                                       pop-kw
+                                                       {:issued-epoch (:epoch full-node)
+                                                        :expires-epoch (+ (long (:epoch full-node)) 720)})]
     (if-not signed
       [full-node {:ok? false :status 400 :error :invalid-directory-pop}]
       [(assoc-in full-node [:directory (:nickname pop-kw)] signed)
@@ -122,7 +125,7 @@
 
 (defn dispatch-emitted-effects
   "Mechanical effect interpreter for the fidelity harness: ONLY acts on explicit
-   `:effects` or `:net-envelopes` actually emitted by `ln/handle-command`.
+   `:effects` or `:net-envelopes` actually emitted by `hub-dispatch/handle-command`.
    Never cheats by synthesizing server actions the node did not emit."
   [full-node sender-pubkey res]
   (let [effects (or (:effects res) [])
@@ -159,7 +162,7 @@
 
 (defn trigger-auto-sync!
   "Interleaves a background `auto-sync` tick against `node` using `full-node`'s
-   CURRENT (pre-finalization) finalized `:ledger` snapshot via real `ln/apply-verified-chain-state-snapshot`."
+   CURRENT (pre-finalization) finalized `:ledger` snapshot via real `hub-sync/apply-verified-chain-state-snapshot`."
   [full-node node]
   (let [acct (get-in full-node [:ledger (:pubkey node)] {:balance 0 :seq 0 :deps []})
         snap {:pubkey (:pubkey node)
@@ -169,7 +172,7 @@
               :deps (vec (or (:deps acct) []))
               :finalized-epoch (:epoch full-node)
               :network-generation (long (or (:network-generation (:state node)) 1))}
-        st' (ln/apply-verified-chain-state-snapshot (:state node) snap)]
+        st' (hub-sync/apply-verified-chain-state-snapshot (:state node) snap)]
     (assoc node :state st')))
 
 (defn advance-epoch!
@@ -210,11 +213,11 @@
   (let [kp (crypto/generate-keypair (or seed (str "fid-" (name node-name))))
         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
         priv-hex (str/lower-case (fressian/bytes->hex (:private kp)))
-        st (-> (ln/init-light-state {:pubkey pub-hex}
-                                    {:subnet-id subnet-id
-                                     :subscribed-subnets subscribed-subnets
-                                     :epoch (:epoch full-node)
-                                     :directory-pubkey (:dir-pubkey full-node)})
+        st (-> (hub-persistence/init-light-state {:pubkey pub-hex}
+                                                 {:subnet-id subnet-id
+                                                  :subscribed-subnets subscribed-subnets
+                                                  :epoch (:epoch full-node)
+                                                  :directory-pubkey (:dir-pubkey full-node)})
                (assoc :account {:balance (long balance)
                                 :spendable (long balance)
                                 :seq 0
@@ -341,7 +344,7 @@
         [_ lookup-res _] (if fetched-desc
                            (let [cmd (assoc (cli/build-cmd-map "directory-lookup" (rest lookup-argv))
                                             "descriptor" fetched-desc)
-                                 r (ln/handle-command (:state beta) cmd (:privkey beta))]
+                                 r (hub-dispatch/handle-command (:state beta) cmd (:privkey beta))]
                              [(assoc beta :state (:state r)) r cmd])
                            (exec-cli-args beta lookup-argv))
         ok? (and (true? (get-in reg-res [:response "ok"]))

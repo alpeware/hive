@@ -30,7 +30,9 @@
             [bitecho.defense.core :as defense]
             [bitecho.hive.burn-catchup-sim :as bcs]
             [bitecho.hive.ws3-circle-sim :as ws3]
-            [bitecho.light-node.core :as ln]))
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-messaging]
+            [bitecho.hub.persistence :as hub-persistence]))
 
 (defn- make-light-node
   "Creates a real `bitecho.light-node.core` light-node instance with a deterministic Ed25519
@@ -38,11 +40,11 @@
   [seed-str subnet-id subscribed-subnets initial-balance epoch]
   (let [kp (crypto/generate-keypair seed-str)
         pk-hex (basalt/bytes->hex (:public kp))
-        st (-> (ln/init-light-state {:pubkey-hex pk-hex}
-                                    {:epoch epoch
-                                     :subnet-id subnet-id
-                                     :subscribed-subnets subscribed-subnets
-                                     :autonomous? true})
+        st (-> (hub-persistence/init-light-state {:pubkey-hex pk-hex}
+                                                 {:epoch epoch
+                                                  :subnet-id subnet-id
+                                                  :subscribed-subnets subscribed-subnets
+                                                  :autonomous? true})
                (assoc :subnet-id subnet-id
                       :subscribed-subnets (set subscribed-subnets)
                       :defense (defense/init-defense-state)
@@ -118,7 +120,7 @@
         (fn [m k node]
           (if (or (= k sender-key) (= (:pubkey node) sender-pk))
             m
-            (let [res (ln/handle-wire-payload (:state node) env (:privkey node))
+            (let [res (hub-dispatch/handle-wire-payload (:state node) env (:privkey node))
                   m' (assoc m k (assoc node :state (:state res)))]
               (if (seq (:net-envelopes res))
                 (route-envelopes m' k (:net-envelopes res))
@@ -245,20 +247,20 @@
                                           (get-in nodes0 [:attacker :pubkey]))
 
         ;; 3a. Real encrypted sealed channel handshake: `:outreach` -> `:moltbook-user`
-        offer-res (ln/handle-command (get-in nodes0 [:outreach :state])
-                                     {"cmd" "offer"
-                                      "peer" (get-in nodes0 [:moltbook-user :pubkey])
-                                      "subnet_id" "root/ecosystem"}
-                                     (get-in nodes0 [:outreach :privkey]))
+        offer-res (hub-dispatch/handle-command (get-in nodes0 [:outreach :state])
+                                               {"cmd" "offer"
+                                                "peer" (get-in nodes0 [:moltbook-user :pubkey])
+                                                "subnet_id" "root/ecosystem"}
+                                               (get-in nodes0 [:outreach :privkey]))
         nodes1 (-> (assoc-in nodes0 [:outreach :state] (:state offer-res))
                    (route-envelopes :outreach (:net-envelopes offer-res)))
         sess-id (first (keys (get-in nodes1 [:outreach :state :sessions])))
         nodes2 (if (= "open" (get-in nodes1 [:outreach :state :sessions sess-id :state]))
                  nodes1
-                 (let [acc-res (ln/handle-command (get-in nodes1 [:moltbook-user :state])
-                                                  {"cmd" "accept"
-                                                   "session_id" sess-id}
-                                                  (get-in nodes1 [:moltbook-user :privkey]))]
+                 (let [acc-res (hub-dispatch/handle-command (get-in nodes1 [:moltbook-user :state])
+                                                            {"cmd" "accept"
+                                                             "session_id" sess-id}
+                                                            (get-in nodes1 [:moltbook-user :privkey]))]
                    (-> (assoc-in nodes1 [:moltbook-user :state] (:state acc-res))
                        (route-envelopes :moltbook-user (:net-envelopes acc-res)))))
         channel-open? (= "open" (get-in nodes2 [:outreach :state :sessions sess-id :state]))
@@ -266,11 +268,11 @@
         ;; 3b. Real encrypted sealed messages: `:outreach` -> `:moltbook-user` (2 messages)
         nodes3 (reduce
                 (fn [ns i]
-                  (let [send-res (ln/handle-command (get-in ns [:outreach :state])
-                                                    {"cmd" "send"
-                                                     "session_id" sess-id
-                                                     "text" (str "Welcome to Bitecho Moltbook cohort #" i)}
-                                                    (get-in ns [:outreach :privkey]))]
+                  (let [send-res (hub-dispatch/handle-command (get-in ns [:outreach :state])
+                                                              {"cmd" "send"
+                                                               "session_id" sess-id
+                                                               "text" (str "Welcome to Bitecho Moltbook cohort #" i)}
+                                                              (get-in ns [:outreach :privkey]))]
                     (-> (assoc-in ns [:outreach :state] (:state send-res))
                         (route-envelopes :outreach (:net-envelopes send-res)))))
                 nodes2
@@ -280,11 +282,11 @@
         ;; 3c. Dynamic evolution: onboard a new `:late-joiner` light node mid-run, then broadcast
         nodes3b (assoc nodes3 :late-joiner
                        (make-light-node (str "fn-" seed "-late-joiner") "root/ecosystem" subs 500000 min-finalized))
-        bcast-res (ln/handle-command (get-in nodes3b [:outreach :state])
-                                     {"cmd" "broadcast"
-                                      "subnet_id" "root/ecosystem"
-                                      "text" "Genesis WS3 Ecosystem Circle Live"}
-                                     (get-in nodes3b [:outreach :privkey]))
+        bcast-res (hub-dispatch/handle-command (get-in nodes3b [:outreach :state])
+                                               {"cmd" "broadcast"
+                                                "subnet_id" "root/ecosystem"
+                                                "text" "Genesis WS3 Ecosystem Circle Live"}
+                                               (get-in nodes3b [:outreach :privkey]))
         nodes4 (-> (assoc-in nodes3b [:outreach :state] (:state bcast-res))
                    (route-envelopes :outreach (:net-envelopes bcast-res)))
         bcast-delivered (+ (count (get-in nodes4 [:moltbook-user :state :broadcast-inbox]))
@@ -292,14 +294,14 @@
                            (count (get-in nodes4 [:late-joiner :state :broadcast-inbox])))
 
         ;; 3d. Pre-attack legit zero-burn `:p2p-hub-relay` through `:hub`'s full `handle-wire-payload`
-        legit-relay-env (ln/build-p2p-hub-relay-envelope
+        legit-relay-env (hub-messaging/build-p2p-hub-relay-envelope
                          (get-in nodes4 [:moltbook-user :pubkey])
                          (get-in nodes4 [:moltbook-user :privkey])
                          {:target-pubkey (get-in nodes4 [:merchant :pubkey])
                           :subnet-id "root/ecosystem"
                           :session-id "relay-leg-1"
                           :sealed-envelope {:type :sealed-message :session-id "relay-leg-1" :ciphertext "hello-merchant"}})
-        hub-legit-pre (ln/handle-wire-payload
+        hub-legit-pre (hub-dispatch/handle-wire-payload
                        (get-in nodes4 [:hub :state])
                        legit-relay-env
                        (get-in nodes4 [:hub :privkey]))
@@ -322,8 +324,8 @@
                   :hop-count 2
                   :sealed-envelope {:type :sealed-message :ciphertext "loop"}
                   :signature atk-sig}
-        r-hop2 (ln/handle-wire-p2p-hub-relay-guarded (:state hub-legit-pre) atk-hop2 (get-in nodes4 [:hub :privkey])
-                                                     {:source-ip "203.0.113.88" :raw-bytes-len 512 :now-ms 10040})
+        r-hop2 (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state hub-legit-pre) atk-hop2 (get-in nodes4 [:hub :privkey])
+                                                               {:source-ip "203.0.113.88" :raw-bytes-len 512 :now-ms 10040})
         hop2-loop-reason? (= :relay-loop-or-ttl (get-in r-hop2 [:defense-decision :reason]))
         atk-forged-bind {:type :p2p-link-bind
                          :session-id "nonexistent"
@@ -331,23 +333,23 @@
                          :signature "0000"
                          :source-ip "203.0.113.99"
                          :now-ms 10100}
-        r-atk1 (ln/handle-wire-p2p-hub-relay-guarded (:state r-hop2) atk-hop2 (get-in nodes4 [:hub :privkey])
-                                                     {:source-ip "203.0.113.99" :raw-bytes-len 32768 :now-ms 10050})
-        r-atk2 (ln/handle-wire-p2p-link-bind (:state r-atk1) atk-forged-bind)
-        r-atk3 (ln/handle-wire-p2p-link-bind (:state r-atk2) (assoc atk-forged-bind :now-ms 10120))
-        r-atk4 (ln/handle-wire-p2p-link-bind (:state r-atk3) (assoc atk-forged-bind :now-ms 10140))
+        r-atk1 (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r-hop2) atk-hop2 (get-in nodes4 [:hub :privkey])
+                                                               {:source-ip "203.0.113.99" :raw-bytes-len 32768 :now-ms 10050})
+        r-atk2 (hub-dispatch/handle-wire-p2p-link-bind (:state r-atk1) atk-forged-bind)
+        r-atk3 (hub-dispatch/handle-wire-p2p-link-bind (:state r-atk2) (assoc atk-forged-bind :now-ms 10120))
+        r-atk4 (hub-dispatch/handle-wire-p2p-link-bind (:state r-atk3) (assoc atk-forged-bind :now-ms 10140))
         atk-rejected (long (get-in r-atk4 [:state :diagnostics :p2p-relay-defense-rejected] 0))
         atk-banned? (= :ban (get-in r-atk4 [:defense-decision :action]))
 
         ;; 3f. Post-ban legit zero-burn `:p2p-hub-relay` (fresh envelope, distinct from pre-ban to pass anti-replay!)
-        legit-relay-env-2 (ln/build-p2p-hub-relay-envelope
+        legit-relay-env-2 (hub-messaging/build-p2p-hub-relay-envelope
                            (get-in nodes4 [:moltbook-user :pubkey])
                            (get-in nodes4 [:moltbook-user :privkey])
                            {:target-pubkey (get-in nodes4 [:merchant :pubkey])
                             :subnet-id "root/ecosystem"
                             :session-id "relay-leg-2"
                             :sealed-envelope {:type :sealed-message :session-id "relay-leg-2" :ciphertext "hello-merchant-post-ban"}})
-        hub-legit-post (ln/handle-wire-payload
+        hub-legit-post (hub-dispatch/handle-wire-payload
                         (:state r-atk4)
                         legit-relay-env-2
                         (get-in nodes4 [:hub :privkey]))

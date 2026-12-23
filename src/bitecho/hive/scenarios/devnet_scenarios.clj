@@ -11,10 +11,14 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.economy :as hub-economy]
+            [bitecho.hub.identity :as hub-identity]
+            [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.hub.storage :as hub-storage]
             [bitecho.index.artifact-browser :as ab]
             [bitecho.index.datalog :as ridx]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as ln]
             [bitecho.rpc.service-gateway :as gw]
             [clojure.string :as str]))
 
@@ -33,11 +37,11 @@
   (let [kp (if seed (crypto/generate-keypair seed) (crypto/generate-keypair))
         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
         priv-hex (str/lower-case (fressian/bytes->hex (:private kp)))
-        st (-> (ln/init-light-state {:pubkey pub-hex}
-                                    (cond-> {:subnet-id subnet-id
-                                             :subscribed-subnets subscribed-subnets
-                                             :epoch epoch}
-                                      directory-pubkey (assoc :directory-pubkey directory-pubkey)))
+        st (-> (hub-persistence/init-light-state {:pubkey pub-hex}
+                                                 (cond-> {:subnet-id subnet-id
+                                                          :subscribed-subnets subscribed-subnets
+                                                          :epoch epoch}
+                                                   directory-pubkey (assoc :directory-pubkey directory-pubkey)))
                (assoc :account {:balance (long balance)
                                 :spendable (long balance)
                                 :nonce 0
@@ -51,14 +55,14 @@
 (defn exec-cmd
   "Executes a Bitecho light-node command on `node`, returning `[updated-node result]`."
   [node cmd-map]
-  (let [res (ln/handle-command (:state node) cmd-map (:privkey node))]
+  (let [res (hub-dispatch/handle-command (:state node) cmd-map (:privkey node))]
     [(assoc node :state (:state res)) res]))
 
 (defn deliver-envelopes
-  "Delivers wire envelopes emitted by a sender to `target-node` via `ln/handle-wire-payload`."
+  "Delivers wire envelopes emitted by a sender to `target-node` via `hub-dispatch/handle-wire-payload`."
   [target-node envelopes]
   (reduce (fn [[n evts] env]
-            (let [r (ln/handle-wire-payload (:state n) env (:privkey n))]
+            (let [r (hub-dispatch/handle-wire-payload (:state n) env (:privkey n))]
               [(assoc n :state (:state r))
                (into evts (or (:stdout-events r) []))]))
           [target-node []]
@@ -304,8 +308,8 @@
                 :home-set (get pop-map "home_set")
                 :epoch (long (get pop-map "epoch"))
                 :pop-signature (get pop-map "pop_signature")}
-        signed-desc (ln/sign-directory-descriptor (:private dir-kp) dir-pub pop-kw
-                                                  {:issued-epoch 10 :expires-epoch 730})
+        signed-desc (hub-identity/sign-directory-descriptor (:private dir-kp) dir-pub pop-kw
+                                                            {:issued-epoch 10 :expires-epoch 730})
         ;; Cold Beta starts with empty `:directory-cache` -> cold miss first
         [beta1 miss-res] (exec-cmd beta {"cmd" "directory-lookup"
                                          "nickname" "s20261204-vec-nick"})
@@ -494,13 +498,13 @@
         pa-acl (apply-anchor-against-infra-policy pa-anchor parent-sub infra-policy (:pubkey parent-auth) (:pubkey parent-auth))
         auth-allowed? (true? (:ok? pa-acl))
         ;; 3. Parent-issued DAC with `anchor` scope attempts anchor publish -> Lock 1 PASS via inline proof DAC
-        anchor-dac (ln/create-dac (:privkey parent-auth)
-                                  {:anchor-pubkey (:pubkey parent-auth)
-                                   :agent-pubkey (:pubkey dac-holder)
-                                   :issued-epoch 1
-                                   :expires-epoch 500
-                                   :max-spend-per-epoch 1000
-                                   :scopes ["anchor"]})
+        anchor-dac (hub-economy/create-dac (:privkey parent-auth)
+                                           {:anchor-pubkey (:pubkey parent-auth)
+                                            :agent-pubkey (:pubkey dac-holder)
+                                            :issued-epoch 1
+                                            :expires-epoch 500
+                                            :max-spend-per-epoch 1000
+                                            :scopes ["anchor"]})
         [dh1 _] (exec-cmd dac-holder {"cmd" "dac-attach" "dac" anchor-dac})
         [_ dh-anchor] (exec-cmd dh1 {"cmd" "anchor-subnet"
                                      "subnet_id" child-sub
@@ -649,9 +653,9 @@
         val-chain (get-in val-res [:pointer-chains [(or (:pointer/subnet p4) sub) (:pointer/path p4)]])
         ;; 3. Cold-restart read-back (strip volatile caches via encode/decode, re-attach Tier-2 disk blobs)
         disk-blobs (:storage-blobs (:state a4))
-        wire-bytes (ln/encode-light-state (:state a4))
+        wire-bytes (hub-persistence/encode-light-state (:state a4))
         decoded-raw (fressian/decode-local-persistence-wire wire-bytes)
-        decoded-st (-> (ln/decode-light-state wire-bytes)
+        decoded-st (-> (hub-persistence/decode-light-state wire-bytes)
                        (assoc :storage-blobs disk-blobs :blobs disk-blobs))
         cold-a (assoc a4 :state decoded-st)
         [_ cold-get] (exec-cmd cold-a {"cmd" "storage-get" "subnet_id" sub "slot" slot})
@@ -699,7 +703,7 @@
 (defn run-s9-artifact-publish-fetch
   "S9 (#8): Alpha publishes an artifact to `bitecho.org/dev`; replicated to Beta;
    Beta fetches by path & CID and verifies SHA-256 content integrity.
-   Also runs real 2-phase `ln/prepare-artifact-put` + `ln/commit-artifact-put-outcome`
+   Also runs real 2-phase `hub-dispatch/prepare-artifact-put` + `hub-storage/commit-artifact-put-outcome`
    without stubs to verify that reported `burn > 0` emits an on-chain debit envelope
    (reproduces #8 RED on `bitecho @ ab3d7c9`)."
   []
@@ -725,18 +729,18 @@
                            (= cid got-cid)
                            (= payload-hex got-hex))
         ;; #8 real 2-phase commit-artifact-put-outcome burn parity probe (no stubs)
-        prep (ln/prepare-artifact-put (:state alpha)
-                                      {"cmd" "artifact-put"
-                                       "subnet_id" "bitecho.org/dev"
-                                       "path" "lab/s20261206-burn-probe.txt"
-                                       "hex" payload-hex
-                                       "seq" 1}
-                                      (:privkey alpha)
-                                      "bitecho.org/dev")
+        prep (hub-dispatch/prepare-artifact-put (:state alpha)
+                                                {"cmd" "artifact-put"
+                                                 "subnet_id" "bitecho.org/dev"
+                                                 "path" "lab/s20261206-burn-probe.txt"
+                                                 "hex" payload-hex
+                                                 "seq" 1}
+                                                (:privkey alpha)
+                                                "bitecho.org/dev")
         commit (when (:ok? prep)
-                 (ln/commit-artifact-put-outcome (:state alpha)
-                                                 (or (:publish-intent prep) (:prepared prep) prep)
-                                                 {:ok? true :confirmed-replicas ["ns1"]}))
+                 (hub-storage/commit-artifact-put-outcome (:state alpha)
+                                                          (or (:publish-intent prep) (:prepared prep) prep)
+                                                          {:ok? true :confirmed-replicas ["ns1"]}))
         reported-burn (long (or (get-in commit [:response "burn"]) 0))
         debit-envs (or (:net-envelopes commit) [])
         burn-envelope-ok? (and (true? (:ok? commit))
@@ -813,24 +817,24 @@
 ;; =============================================================================
 
 (defn run-s11-anchoring-dac-access-gate
-  "S11 (#20): Exercises real `bitecho.light-node.cli/build-cmd-map` + `ln/handle-command`
+  "S11 (#20): Exercises real `bitecho.light-node.cli/build-cmd-map` + `hub-dispatch/handle-command`
    for anchor DAC attach/revoke, `--dac-file` spend-DAC rejection, inline `--dac` JSON
    spend-DAC rejection (matching live `5dc1eff9` F-1 measurement), and malformed input."
   []
   (let [anchor (make-in-memory-node :anchor {:seed "s11-anchor"})
         agent (make-in-memory-node :agent {:seed "s11-agent"})
-        valid-dac (ln/create-dac (:privkey anchor)
-                                 {:anchor-pubkey (:pubkey anchor)
-                                  :agent-pubkey (:pubkey agent)
-                                  :issued-epoch 1
-                                  :expires-epoch 500
-                                  :max-spend-per-epoch 1000
-                                  :scopes ["anchor" "broadcast"]})
-        revocation (ln/create-dac-revocation (:privkey anchor)
-                                             {:anchor-pubkey (:pubkey anchor)
-                                              :agent-pubkey (:pubkey agent)
-                                              :dac-id (:dac-id valid-dac)
-                                              :revoked-epoch 10})
+        valid-dac (hub-economy/create-dac (:privkey anchor)
+                                          {:anchor-pubkey (:pubkey anchor)
+                                           :agent-pubkey (:pubkey agent)
+                                           :issued-epoch 1
+                                           :expires-epoch 500
+                                           :max-spend-per-epoch 1000
+                                           :scopes ["anchor" "broadcast"]})
+        revocation (hub-economy/create-dac-revocation (:privkey anchor)
+                                                      {:anchor-pubkey (:pubkey anchor)
+                                                       :agent-pubkey (:pubkey agent)
+                                                       :dac-id (:dac-id valid-dac)
+                                                       :revoked-epoch 10})
         [agent1 attach-res] (exec-cmd agent {"cmd" "dac-attach" "dac" valid-dac})
         [agent2 revoke-res] (exec-cmd agent1 {"cmd" "dac-revoke" "revocation" revocation})
         attach-revoke-ok? (and (true? (get-in attach-res [:response "ok"]))
@@ -955,9 +959,9 @@
         bip-md "# BIP-039: Light Node State Architecture\n"
         bs (fressian/utf8->bytes bip-md)
         hex (fressian/bytes->hex bs)
-        plan (ln/plan-pointer-readthrough (:state node) "bip-status" {"cmd" "bip-status"
-                                                                      "subnet_id" "bitecho.org/dev"
-                                                                      "bip_id" "BIP-039"})
+        plan (hub-storage/plan-pointer-readthrough (:state node) "bip-status" {"cmd" "bip-status"
+                                                                               "subnet_id" "bitecho.org/dev"
+                                                                               "bip_id" "BIP-039"})
         blob (data/make-blob bs "text/markdown")
         ptr (data/sign-pointer
              (:privkey node)
@@ -968,7 +972,7 @@
               :pointer/authority (:pubkey node)
               :pointer/timestamp 1796600000000
               :pointer/proof {:proof/type :self}})
-        hyd (ln/hydrate-fetched-pointer-and-blob (:state node) :bip "bitecho.org/dev" "bip/BIP-039.md" ptr bs)
+        hyd (hub-storage/hydrate-fetched-pointer-and-blob (:state node) :bip "bitecho.org/dev" "bip/BIP-039.md" ptr bs)
         [_ hyd-status] (exec-cmd (assoc node :state (:state hyd))
                                  {"cmd" "bip-status"
                                   "subnet_id" "bitecho.org/dev"

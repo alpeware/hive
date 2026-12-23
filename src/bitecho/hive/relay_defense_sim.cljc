@@ -11,7 +11,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as ln]))
+            [bitecho.hub.dispatch :as hub-dispatch]))
 
 (defn- make-signed-relay-msg
   [sender-kp target-hex {:keys [subnet-id session-id hop-count payload-bytes]
@@ -261,25 +261,25 @@
         clean-unanch-msg (make-signed-relay-msg charlie-kp bob-hex {:hop-count 0})
         valid-msg (make-signed-relay-msg alice-kp bob-hex {:hop-count 0})
         ;; 1. Hop-exceeded rejected
-        r1 (ln/handle-wire-p2p-hub-relay-guarded ln0 hop2-msg nil {:source-ip "198.51.100.1"
-                                                                   :now-ms 1000
-                                                                   :active-relay-legs 10})
+        r1 (hub-dispatch/handle-wire-p2p-hub-relay-guarded ln0 hop2-msg nil {:source-ip "198.51.100.1"
+                                                                             :now-ms 1000
+                                                                             :active-relay-legs 10})
         ;; 2. Self-loop rejected
-        r2 (ln/handle-wire-p2p-hub-relay-guarded (:state r1) loop-msg nil {:source-ip "198.51.100.2"
-                                                                           :now-ms 1100
-                                                                           :active-relay-legs 10})
+        r2 (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r1) loop-msg nil {:source-ip "198.51.100.2"
+                                                                                     :now-ms 1100
+                                                                                     :active-relay-legs 10})
         ;; 3. Under >=80% leg pressure, clean unanchored valid frame is shed
-        r3 (ln/handle-wire-p2p-hub-relay-guarded (:state r2) clean-unanch-msg nil {:source-ip "198.51.100.3"
-                                                                                   :traffic-class :zero-burn-relay-unanchored
-                                                                                   :authenticated? false
-                                                                                   :now-ms 1200
-                                                                                   :active-relay-legs active-relay-legs})
+        r3 (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r2) clean-unanch-msg nil {:source-ip "198.51.100.3"
+                                                                                             :traffic-class :zero-burn-relay-unanchored
+                                                                                             :authenticated? false
+                                                                                             :now-ms 1200
+                                                                                             :active-relay-legs active-relay-legs})
         ;; 4. Under same pressure, authenticated P2P relay frame is ALLOWED and forwarded with hop-count=1
-        r4 (ln/handle-wire-p2p-hub-relay-guarded (:state r3) valid-msg nil {:source-ip "198.51.100.4"
-                                                                            :traffic-class :zero-burn-relay-authenticated
-                                                                            :authenticated? true
-                                                                            :now-ms 1300
-                                                                            :active-relay-legs active-relay-legs})
+        r4 (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state r3) valid-msg nil {:source-ip "198.51.100.4"
+                                                                                      :traffic-class :zero-burn-relay-authenticated
+                                                                                      :authenticated? true
+                                                                                      :now-ms 1300
+                                                                                      :active-relay-legs active-relay-legs})
         ;; 5. Consensus :validator-sync under same pressure is ALLOWED
         [_ dec-cons _] (defense/evaluate-request (get-in r4 [:state :defense])
                                                  {:source-id "validator-1"

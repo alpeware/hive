@@ -14,7 +14,8 @@
             [bitecho.fressian :as fressian]
             [bitecho.hive.kv :as kv]
             [bitecho.hive.vopr-link :as vopr]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-persistence]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             [datachannel.buffer :as dc-buf]
@@ -140,7 +141,7 @@
                                                         :subnet-id eff-subnet})
                            {:type :dial :peer-id validator-pubkey :subnet-id eff-subnet})
          [conn-open _] (browser/transition-conn conn-dialing {:type :open :peer-id validator-pubkey})
-         init-st (light-node/init-light-state
+         init-st (hub-persistence/init-light-state
                   {:pubkey pub-hex
                    :fingerprint (:fingerprint dtls-cert)
                    :ice-creds {:ufrag (str "ufrag-" petname)
@@ -149,7 +150,7 @@
                    :network-uri eff-subnet
                    :epoch 1
                    :validator-target validator-pubkey})
-         synced-st (:state (light-node/handle-command
+         synced-st (:state (hub-dispatch/handle-command
                             init-st
                             {"cmd" "sync-account"
                              "balance" eff-balance
@@ -214,7 +215,7 @@
    2. `clj-datachannel` RFC 4571 framing (`datachannel.tcp/encode-rfc4571-frame`)
    3. VOPR stream slicing & reassembly (`vopr/slice-stream-bytes`, `vopr/reassemble-rfc4571-stream`)
    4. VOPR discrete-event link router (`vopr/route-packet`):
-      - If VOPR drops the frame, does NOT deliver to `light-node/handle-wire-payload`; emits a
+      - If VOPR drops the frame, does NOT deliver to `hub-dispatch/handle-wire-payload`; emits a
         counted `:diagnose {:reason :vopr-packet-drop}` effect (Rule 5) and deterministically
         retransmits on the next virtual-time tick until delivered.
    5. `clj-datachannel` SCTP DATA packet processing (`datachannel.core/handle-sctp-packet`)
@@ -263,7 +264,7 @@
                                     :payload clean-wire}]}
                 dc-res (dc/handle-sctp-packet target-dc sctp-pkt (quot (long (:t-ns world2 0)) 1000000))
                 target-dc' (or (:new-state dc-res) target-dc)
-                wire-res (light-node/handle-wire-payload
+                wire-res (hub-dispatch/handle-wire-payload
                           (:light-state target-node)
                           clean-wire
                           (:privkey target-node))
@@ -349,7 +350,7 @@
                          (assoc cmd-map "peer" pet))
                        cmd-map)
         agent-node (get-in net-state [:agents agent-id])
-        cmd-res (light-node/handle-command (:light-state agent-node) norm-cmd-map (:privkey agent-node))
+        cmd-res (hub-dispatch/handle-command (:light-state agent-node) norm-cmd-map (:privkey agent-node))
         net-state1 (assoc-in net-state [:agents agent-id :light-state] (:state cmd-res))
         out-envs (vec (:net-envelopes cmd-res))
         [net-state2 wire-cids]

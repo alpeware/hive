@@ -10,18 +10,21 @@
    - C12: Vector live catch #2 — `plan-pointer-readthrough` plans `/artifact/v1/list` hydration for `capability-list`."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.hub.storage :as hub-storage]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
-            [bitecho.light-node.core :as ln]
             [clojure.string :as str]))
 
 (defn- make-node
   [seed]
   (let [kp (crypto/generate-keypair seed)
         pub (str/lower-case (fressian/bytes->hex (:public kp)))
-        st (ln/init-light-state {:pubkey pub}
-                                {:subnet-id "bitecho.org/dev"
-                                 :subscribed-subnets #{"bitecho.org/dev"}
-                                 :epoch 10})]
+        st (hub-persistence/init-light-state {:pubkey pub}
+                                             {:subnet-id "bitecho.org/dev"
+                                              :subscribed-subnets #{"bitecho.org/dev"}
+                                              :epoch 10})]
     {:pubkey pub :privkey (:private kp) :state st}))
 
 (defn probe-c7-rule6-command-specs-completeness
@@ -42,7 +45,7 @@
    failure record and increment `:diagnostics :protocol-mismatch`."
   []
   (let [{:keys [state privkey]} (make-node "wave4-c8")
-        res (ln/handle-command state {"cmd" "nonexistent-protocol-verb-v99"} privkey)
+        res (hub-dispatch/handle-command state {"cmd" "nonexistent-protocol-verb-v99"} privkey)
         resp (:response res)
         st' (:state res)
         ft (or (get resp "failure_type") (get-in resp ["detail" "failure_type"]))
@@ -68,11 +71,11 @@
                        :transfer-seq 0
                        :epoch 10
                        :network-generation 1))
-        tx-res (ln/handle-command st0
-                                  {"cmd" "transfer"
-                                   "recipient" (:pubkey bob)
-                                   "amount" 100}
-                                  (:privkey alice))
+        tx-res (hub-dispatch/handle-command st0
+                                            {"cmd" "transfer"
+                                             "recipient" (:pubkey bob)
+                                             "amount" 100}
+                                            (:privkey alice))
         st1 (:state tx-res)
         ;; Far-future finalized snapshot (epoch +100) where tx #1 never finalized (seq still 0)
         snap {:pubkey (:pubkey alice)
@@ -82,7 +85,7 @@
               :deps []
               :finalized-epoch 110
               :network-generation 1}
-        st2 (ln/apply-verified-chain-state-snapshot st1 snap)
+        st2 (hub-sync/apply-verified-chain-state-snapshot st1 snap)
         seq-after (get-in st2 [:account :seq])
         pending-after (:pending-transfer-seq st2)
         diag-expired (long (or (get-in st2 [:diagnostics :pending-transfer-expired])
@@ -121,10 +124,10 @@
    `/artifact/v1/list` prefix hydration for `capability-list` instead of `{:needed? false}`."
   []
   (let [{:keys [state]} (make-node "wave4-c12")
-        plan (ln/plan-pointer-readthrough state
-                                          "capability-list"
-                                          {"cmd" "capability-list"
-                                           "subnet_id" "bitecho.org/dev"})]
+        plan (hub-storage/plan-pointer-readthrough state
+                                                   "capability-list"
+                                                   {"cmd" "capability-list"
+                                                    "subnet_id" "bitecho.org/dev"})]
     {:item :C12
      :ok? (true? (:needed? plan))
      :evidence {:plan plan}}))

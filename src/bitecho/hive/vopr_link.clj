@@ -9,7 +9,7 @@
   (:require [bitecho.config :as config]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.persistence :as hub-persistence]
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]
@@ -249,7 +249,7 @@
                                            :cert-data dtls-cert
                                            :now-ms 0}
                                           true)
-        light-st (light-node/init-light-state {:pubkey pub-hex} {:validator-target validator-pubkey})]
+        light-st (hub-persistence/init-light-state {:pubkey pub-hex} {:validator-target validator-pubkey})]
     {:id id
      :pubkey pub-hex
      :keypair kp

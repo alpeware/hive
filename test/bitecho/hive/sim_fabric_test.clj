@@ -13,7 +13,8 @@
             [bitecho.fressian :as fressian]
             [bitecho.hive.sim.fabric :as fabric]
             [bitecho.hive.sim.lifecycle :as lifecycle]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.session :as hub-session]
             [bitecho.state-machine :as state-machine]
             [clojure.set :as set]
             [clojure.string :as str]
@@ -523,13 +524,13 @@
         light-n (get-in fab [:light-nodes :builder-larg-1])
         home-n (get-in fab [:home-nodes :home-austin-1])
         infra-n (get-in fab [:infra-nodes :infra-ns1])
-        gossip-env (light-node/build-gossip-envelope
+        gossip-env (hub-common/build-gossip-envelope
                     (:pubkey-hex light-n)
                     (get-in light-n [:keypair :private])
                     (fressian/utf8->bytes "hello-capability-market")
                     100
                     "root/markets/larg-tac")
-        hs-env (light-node/build-home-set-envelope
+        hs-env (hub-session/build-home-set-envelope
                 (:pubkey-hex light-n)
                 (get-in light-n [:keypair :private])
                 [(:pubkey-hex home-n)]

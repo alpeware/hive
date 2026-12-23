@@ -19,7 +19,7 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
-            [bitecho.light-node.core :as light-node]
+            [bitecho.hub.persistence :as hub-persistence]
             [bitecho.state-machine :as state-machine]
             [clojure.string :as str]))
 
@@ -546,9 +546,9 @@
     (into {}
           (map (fn [{:keys [id archetype subscribed-subnets]}]
                  (let [info (derive-keypair master-rng (str "node/" (name id) "/keygen"))
-                       ls (light-node/init-light-state {:pubkey-hex (:pubkey-hex info)
-                                                        :fingerprint (:pubkey-cid info)}
-                                                       {:epoch 0 :autonomous? true})]
+                       ls (hub-persistence/init-light-state {:pubkey-hex (:pubkey-hex info)
+                                                             :fingerprint (:pubkey-cid info)}
+                                                            {:epoch 0 :autonomous? true})]
                    [id {:node-id id
                         :tier :light
                         :pubkey-hex (:pubkey-hex info)
