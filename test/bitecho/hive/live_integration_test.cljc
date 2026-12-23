@@ -152,3 +152,38 @@
                                     (str/includes? md (if expected-ok? "PASS" "FAIL")))))
                :seed 20261224)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-fleet-parity-expect-env2-emit-opt-in-test
+  (testing "Opt-in :expect-env2-emit? true (Phase C1/C3) expects emit=true & permits tx-v2>0 while still blocking cell/pin holds"
+    (let [res (tc/quick-check
+               50
+               (prop/for-all [emit-on? gen/boolean
+                              pin-enf? gen/boolean
+                              pin-per? gen/boolean
+                              tx-v2 (gen/choose 0 5)
+                              cell-on? gen/boolean]
+                             (let [mk (fn [relay]
+                                        (assoc healthy-relay-base
+                                               :relay relay
+                                               :cell-shadow-active? cell-on?
+                                               :envelope-v2 {:read-enabled? true
+                                                             :emit-enabled? emit-on?
+                                                             :pin-enforce? pin-enf?
+                                                             :pin-persist? pin-per?
+                                                             :tx-v2 tx-v2}))
+                                   samples [(mk "https://ns1.bitecho.org")
+                                            (mk "https://ns2.bitecho.org")
+                                            (mk "https://ns3.bitecho.org")]
+                                   ev (li/evaluate-fleet-parity samples {:expect-env2-emit? true})
+                                   expected-ok? (and emit-on?
+                                                     (not pin-enf?)
+                                                     (not pin-per?)
+                                                     (not cell-on?))]
+                               (and (= expected-ok? (:ok? ev))
+                                    (= (not emit-on?)
+                                       (boolean (some #{:envelope-v2-emit-expected-true}
+                                                      (:hard-hold-violations ev))))
+                                    (not (some #{:envelope-v2-emit-enabled :envelope-v2-tx-nonzero}
+                                               (:hard-hold-violations ev))))))
+               :seed 20261225)]
+      (is (:pass? res) (pr-str res)))))

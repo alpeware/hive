@@ -187,8 +187,8 @@
    §7.2 ceilings, PQC enforcement, and overnight hard holds via `li/evaluate-fleet-parity`.
    Wave 15B 2-sample lag gate (`Axiom 2971`): rechecks any relay with first-sample lag
    exceeding `:max-event-loop-lag-p95-ms` after `recheck-delay-ms` via `sg/resolve-two-sample-lag-ms`."
-  [{:keys [relays http-get-fn timeout-ms max-epoch-skew recheck-delay-ms sleep-fn]
-    :or {relays default-relays timeout-ms 10000 max-epoch-skew 2 recheck-delay-ms 2000}}]
+  [{:keys [relays http-get-fn timeout-ms max-epoch-skew recheck-delay-ms sleep-fn expect-env2-emit?]
+    :or {relays default-relays timeout-ms 10000 max-epoch-skew 2 recheck-delay-ms 2000 expect-env2-emit? false}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn http-get-string)
         sleep! (or sleep-fn #(Thread/sleep (long %)))
@@ -216,7 +216,8 @@
                       relays)
         all-healthz-ok? (every? :healthz-ok? samples)
         ev (li/evaluate-fleet-parity samples {:max-epoch-skew max-epoch-skew
-                                              :min-relays (count relays)})
+                                              :min-relays (count relays)
+                                              :expect-env2-emit? (boolean expect-env2-emit?)})
         ok? (and (:ok? ev) all-healthz-ok?)
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
@@ -582,16 +583,21 @@
 (defn run-bip059-live-integration!
   "Runs all 6 BIP-059 live-network integration scenarios (`LIVE-INT-1..6`) and returns
    the evaluated verdict map plus rendered Markdown report."
-  [{:keys [wave-sha light-node-bin state-dir relays endpoints timeout-ms require-env2-positive?
+  [{:keys [wave-sha light-node-bin state-dir relays endpoints timeout-ms
+           require-env2-positive? expect-env2-emit?
            exec-fn http-get-fn http-get-bytes-fn http-head-fn http-post-fn]
     :or {wave-sha "live"
          relays default-relays
          endpoints default-fleet-endpoints
          timeout-ms 10000
-         require-env2-positive? false}}]
+         require-env2-positive? false
+         expect-env2-emit? false}}]
   (let [bin (or light-node-bin (soak/default-light-node-bin))
         sd (or state-dir (str (System/getProperty "user.home") "/.bitecho/light-node"))
-        r1 (run-live-int-1-fleet-parity {:relays relays :http-get-fn http-get-fn :timeout-ms timeout-ms})
+        r1 (run-live-int-1-fleet-parity {:relays relays
+                                         :http-get-fn http-get-fn
+                                         :timeout-ms timeout-ms
+                                         :expect-env2-emit? expect-env2-emit?})
         r2 (run-live-int-2-artifact-lifecycle {:light-node-bin bin :state-dir sd :exec-fn exec-fn})
         r3 (run-live-int-3-canary-active-sri {:endpoints endpoints
                                               :http-get-fn http-get-fn
@@ -623,13 +629,16 @@
     (assoc verdict :markdown-report (li/render-markdown-report verdict))))
 
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit]`"
   [& args]
-  (let [wave-sha (or (first args) "live")
-        out-path (second args)
+  (let [pos-args (remove #(str/starts-with? (str %) "--") args)
+        wave-sha (or (first pos-args) "live")
+        out-path (second pos-args)
         req-env2? (boolean (some #{"--require-env2-positive"} args))
+        expect-emit? (boolean (some #{"--expect-env2-emit"} args))
         res (run-bip059-live-integration! {:wave-sha wave-sha
-                                           :require-env2-positive? req-env2?})]
+                                           :require-env2-positive? req-env2?
+                                           :expect-env2-emit? expect-emit?})]
     (when out-path
       (spit out-path (:markdown-report res)))
     (println (:markdown-report res))

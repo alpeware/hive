@@ -33,9 +33,12 @@
 (defn evaluate-fleet-parity
   "Pure evaluator for `LIVE-INT-1` across live relay `/statusz` samples.
    Checks reachability, `finalized-epoch` skew `<= max-epoch-skew`, BIP-048 §7.2
-   telemetry ceilings, strict PQC readiness, and overnight hard-hold invariants."
-  [samples & [{:keys [max-epoch-skew min-relays]
-               :or {max-epoch-skew 2 min-relays 3}}]]
+   telemetry ceilings, strict PQC readiness, and overnight hard-hold invariants.
+   When `:expect-env2-emit?` is truthy (opt-in `--expect-env2-emit` for Phase C1/C3),
+   requires `:emit-enabled? true` and permits `:tx-v2 > 0` while still strictly holding
+   cell-shadow and Envelope v2 pin flags OFF."
+  [samples & [{:keys [max-epoch-skew min-relays expect-env2-emit?]
+               :or {max-epoch-skew 2 min-relays 3 expect-env2-emit? false}}]]
   (let [xs (vec (or samples []))
         ok-xs (vec (filter :ok? xs))
         unreachable (vec (keep #(when-not (:ok? %) (or (:relay %) :unknown)) xs))
@@ -73,10 +76,11 @@
              (let [e2 (:envelope-v2 s)]
                (cond-> []
                  (true? (:cell-shadow-active? s)) (conj :cell-shadow-active)
-                 (true? (:emit-enabled? e2)) (conj :envelope-v2-emit-enabled)
+                 (and (not expect-env2-emit?) (true? (:emit-enabled? e2))) (conj :envelope-v2-emit-enabled)
+                 (and (true? expect-env2-emit?) (not (true? (:emit-enabled? e2)))) (conj :envelope-v2-emit-expected-true)
                  (true? (:pin-enforce? e2)) (conj :envelope-v2-pin-enforce-enabled)
                  (true? (:pin-persist? e2)) (conj :envelope-v2-pin-persist-enabled)
-                 (and (integer? (:tx-v2 e2)) (pos? (long (:tx-v2 e2)))) (conj :envelope-v2-tx-nonzero))))
+                 (and (not expect-env2-emit?) (integer? (:tx-v2 e2)) (pos? (long (:tx-v2 e2)))) (conj :envelope-v2-tx-nonzero))))
            ok-xs)))
         issues (cond-> []
                  (< (count ok-xs) (long min-relays)) (conj :insufficient-healthy-relays)
