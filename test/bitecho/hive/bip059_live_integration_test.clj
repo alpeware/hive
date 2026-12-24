@@ -145,7 +145,45 @@
                                                           :expect-env2-emit? true
                                                           :exec-fn exec-fn})]
       (is (= :pass (:status r-expect)))
-      (is (true? (get-in r-expect [:details :sf-holds-ok?]))))))
+      (is (true? (get-in r-expect [:details :sf-holds-ok?])))))
+  (testing "LIVE-INT-5 --expect-env2-pin-persist opt-in accepts pin_persist=true while strictly failing closed on pin_enforce=true"
+    (let [sha "959dc453351a1888d345c4aad5b4874c958d49b94f839ccf55faf59006e8a704"
+          mk-exec (fn [pin-per? pin-enf?]
+                    (fn [& args]
+                      (let [av (vec args)]
+                        (cond
+                          (some #{"--require-pqc=0" "--envelope-v2-emit=yes" "fasle" "-5" "--after-cursor" "--autonomous=0"} av)
+                          {:exit 1 :out "invalid-cli-flag" :err ""}
+                          (some #{"status"} av)
+                          {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha
+                                                         "security_flags" {"env2_read" true "env2_emit" true
+                                                                           "env2_pin_enforce" pin-enf? "env2_pin_persist" pin-per?}}) :err ""}
+                          (some #{"wait-event"} av)
+                          {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
+                          :else {:exit 1 :out "" :err "unexpected"}))))
+          r-default-rejects (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
+                                                                   :state-dir "/tmp/fake"
+                                                                   :expected-binary-sha256 sha
+                                                                   :expect-env2-emit? true
+                                                                   :exec-fn (mk-exec true false)})
+          r-optin-pass (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
+                                                              :state-dir "/tmp/fake"
+                                                              :expected-binary-sha256 sha
+                                                              :expect-env2-emit? true
+                                                              :expect-env2-pin-persist? true
+                                                              :exec-fn (mk-exec true false)})
+          r-enforce-blocked (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
+                                                                   :state-dir "/tmp/fake"
+                                                                   :expected-binary-sha256 sha
+                                                                   :expect-env2-emit? true
+                                                                   :expect-env2-pin-persist? true
+                                                                   :exec-fn (mk-exec true true)})]
+      (is (= :fail (:status r-default-rejects)))
+      (is (false? (get-in r-default-rejects [:details :sf-holds-ok?])))
+      (is (= :pass (:status r-optin-pass)))
+      (is (true? (get-in r-optin-pass [:details :sf-holds-ok?])))
+      (is (= :fail (:status r-enforce-blocked)))
+      (is (false? (get-in r-enforce-blocked [:details :sf-holds-ok?]))))))
 
 (deftest live-int-1-production-ns1-statusz-shape-test
   (testing "parse-statusz-sample merges security_flags policy booleans with envelope_v2 env2_tx_count (live ns1 shape)"

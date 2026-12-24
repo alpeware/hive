@@ -485,8 +485,8 @@
 (defn run-live-int-5-cli-and-cursor
   "LIVE-INT-5: Strict CLI negative matrix in isolated `:soak-probe` dir + live `ctl status`
    `binary_sha256` match against `canary.edn`/`active.edn` + `ctl wait-event --cursor 0`."
-  [{:keys [light-node-bin state-dir expected-binary-sha256 expect-env2-emit? exec-fn]
-    :or {expected-binary-sha256 nil expect-env2-emit? false}}]
+  [{:keys [light-node-bin state-dir expected-binary-sha256 expect-env2-emit? expect-env2-pin-persist? exec-fn]
+    :or {expected-binary-sha256 nil expect-env2-emit? false expect-env2-pin-persist? false}}]
   (let [t0 (System/nanoTime)
         run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
         neg-cases [["serve" "--require-pqc=0"]
@@ -515,7 +515,9 @@
                               (true? (get sf "env2_emit"))
                               (false? (get sf "env2_emit")))
                             (false? (get sf "env2_pin_enforce"))
-                            (false? (get sf "env2_pin_persist")))
+                            (if (true? expect-env2-pin-persist?)
+                              (true? (get sf "env2_pin_persist"))
+                              (false? (get sf "env2_pin_persist"))))
                        true)
         st-ok? (and (= 0 (:exit st-res))
                     (true? (get st-json "ok"))
@@ -591,14 +593,15 @@
   "Runs all 6 BIP-059 live-network integration scenarios (`LIVE-INT-1..6`) and returns
    the evaluated verdict map plus rendered Markdown report."
   [{:keys [wave-sha light-node-bin state-dir relays endpoints timeout-ms
-           require-env2-positive? expect-env2-emit?
+           require-env2-positive? expect-env2-emit? expect-env2-pin-persist?
            exec-fn http-get-fn http-get-bytes-fn http-head-fn http-post-fn]
     :or {wave-sha "live"
          relays default-relays
          endpoints default-fleet-endpoints
          timeout-ms 10000
          require-env2-positive? false
-         expect-env2-emit? false}}]
+         expect-env2-emit? false
+         expect-env2-pin-persist? false}}]
   (let [bin (or light-node-bin (soak/default-light-node-bin))
         sd (or state-dir (str (System/getProperty "user.home") "/.bitecho/light-node"))
         r1 (run-live-int-1-fleet-parity {:relays relays
@@ -622,6 +625,7 @@
                                            :state-dir sd
                                            :expected-binary-sha256 expected-sha
                                            :expect-env2-emit? expect-env2-emit?
+                                           :expect-env2-pin-persist? expect-env2-pin-persist?
                                            :exec-fn exec-fn})
         r6 (run-live-int-6-tracker-fold {:light-node-bin bin :state-dir sd :exec-fn exec-fn})
         hard-holds (vec (get-in r1 [:details :hard-hold-violations] []))
@@ -637,16 +641,18 @@
     (assoc verdict :markdown-report (li/render-markdown-report verdict))))
 
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist]`"
   [& args]
   (let [pos-args (remove #(str/starts-with? (str %) "--") args)
         wave-sha (or (first pos-args) "live")
         out-path (second pos-args)
         req-env2? (boolean (some #{"--require-env2-positive"} args))
         expect-emit? (boolean (some #{"--expect-env2-emit"} args))
+        expect-pin-persist? (boolean (some #{"--expect-env2-pin-persist"} args))
         res (run-bip059-live-integration! {:wave-sha wave-sha
                                            :require-env2-positive? req-env2?
-                                           :expect-env2-emit? expect-emit?})]
+                                           :expect-env2-emit? expect-emit?
+                                           :expect-env2-pin-persist? expect-pin-persist?})]
     (when out-path
       (spit out-path (:markdown-report res)))
     (println (:markdown-report res))
