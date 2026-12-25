@@ -691,3 +691,46 @@
                                            (true? (:promote? dec)))))))
                :seed 2026122502)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-wave41-diff-paths-mapped-and-non-vacuous-test
+  (testing "Wave 41 diff paths (cache/core, economy/attestation, economy/rollup, index/tracker, physics/receipt, relay, envelope_v2) map cleanly with diff-coverage == 1.0 and block on failure"
+    (let [w41-paths ["src/bitecho/browser_main.cljs"
+                     "src/bitecho/cache/core.cljc"
+                     "src/bitecho/config/flags.cljc"
+                     "src/bitecho/core/protocol/relay.cljc"
+                     "src/bitecho/economy/attestation.cljc"
+                     "src/bitecho/economy/rollup.cljc"
+                     "src/bitecho/full_node_main.cljs"
+                     "src/bitecho/index/tracker.cljc"
+                     "src/bitecho/node_main.cljs"
+                     "src/bitecho/physics/receipt.cljc"
+                     "src/bitecho/rpc/envelope_v2.cljc"
+                     "src/bitecho/shell/browser.cljc"
+                     "src/bitecho/shell/light_node.clj"
+                     "src/bitecho/shell/light_node_shared.cljc"
+                     "src/bitecho/transport/peer_rpc.cljc"]
+          res (tc/quick-check
+               40
+               (prop/for-all [subset (gen/not-empty (gen/vector (gen/elements w41-paths)))
+                              inject-fail? gen/boolean]
+                             (let [req-ids (sg/required-scenarios-for-paths subset)
+                                   target-id (first req-ids)
+                                   scen-res (if (and inject-fail? target-id)
+                                              (assoc all-passing-results target-id {:status :fail :error :injected})
+                                              all-passing-results)
+                                   dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths subset
+                                         :scenario-results scen-res
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry healthy-telemetry
+                                         :elapsed-min 20
+                                         :elapsed-epochs 120})]
+                               (and (seq req-ids)
+                                    (if inject-fail?
+                                      (and (false? (:promote? dec))
+                                           (boolean (some #{target-id} (:failed-scenarios dec))))
+                                      (and (= 1.0 (:diff-coverage dec))
+                                           (true? (:promote? dec)))))))
+               :seed 2026122503)]
+      (is (:pass? res) (pr-str res)))))
