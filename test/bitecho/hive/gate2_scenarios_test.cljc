@@ -4,6 +4,7 @@
    `S-LN-RECYCLE`, `S-INFRA-ROLL`, and `30m`/`>=180`-epoch post-roll shadow tail)."
   (:require [bitecho.hive.gate2-scenarios :as g2]
             #?(:clj [bitecho.hive.scenarios.gate2-pin-soak :as runner])
+            #?(:clj [bitecho.hive.soak-gate :as sg])
             #?(:clj [clojure.set :as set])
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
@@ -297,17 +298,22 @@
       (is (:pass? res) (pr-str res)))))
 
 #?(:clj
-   (deftest behavioral-g2-sim1-live1-and-flag-inventory-test
-     (testing "Live behavioral G2-SIM-1 (15,000 epochs + 4,200 Tier B flood) and G2-LIVE-1 + S-LN-RECYCLE (0600 disk + corrupt file + M1 flip-off + hot swap) execute GREEN against production bitecho"
+   (deftest behavioral-g2-sim1-sim2-live1-and-flag-inventory-test
+     (testing "Live behavioral G2-SIM-1, G2-SIM-2 (Findings A+B + frozen build-gossip-envelope + :bitecho/type shadowing across 3 shells, 23 scenarios in soak_gate), and G2-LIVE-1 + S-LN-RECYCLE execute GREEN against Wave 45 bitecho"
        (let [r-sim1 (runner/run-g2-sim-1-ttl-unpin-saturation!)
+             r-sim2 (runner/run-g2-sim-2-alias-and-d5-matrix!)
              r-live1 (runner/run-g2-live-1-persist-fault-and-ln-recycle!)]
+         (is (= 23 (count sg/scenario-registry)))
+         (is (contains? sg/scenario-registry :s-g2-sim-2-alias-and-d5-matrix))
          (is (= :pass (:status r-sim1)) (pr-str r-sim1))
+         (is (= :pass (:status r-sim2)) (pr-str r-sim2))
          (is (true? (:ok? r-live1)) (pr-str r-live1))
          (is (= :pass (get-in r-live1 [:g2-live-1 :status])))
          (is (= :pass (get-in r-live1 [:s-ln-recycle :status])))))
 
      (testing "Rule 6 CLI flag-inventory: every flag in cli-flag-inventory parses cleanly and unknown flags fail closed"
-       (let [ok-res (runner/parse-cli-args ["--candidate-sha" "f0426f8"
+       (let [ok-res (runner/parse-cli-args ["--candidate-sha" "072f0c9"
+                                            "--live-probe-relay-url" "https://ns3.bitecho.org"
                                             "--tail-elapsed-min" "32.5"
                                             "--tail-elapsed-epochs" "195"
                                             "--unpin-drill-ms" "4200"
@@ -317,9 +323,10 @@
                                             "--out" "/tmp/g2-report.edn"])
              bad-res (runner/parse-cli-args ["--unknown-bogus-flag"])
              missing-val (runner/parse-cli-args ["--tail-elapsed-min" "--out"])]
-         (is (= 8 (count runner/cli-flag-inventory)))
+         (is (= 9 (count runner/cli-flag-inventory)))
          (is (true? (:ok? ok-res)) (pr-str ok-res))
-         (is (= "f0426f8" (get-in ok-res [:opts :candidate-sha])))
+         (is (= "072f0c9" (get-in ok-res [:opts :candidate-sha])))
+         (is (= "https://ns3.bitecho.org" (get-in ok-res [:opts :live-probe-relay-url])))
          (is (= 195 (get-in ok-res [:opts :tail-elapsed-epochs])))
          (is (false? (:ok? bad-res)))
          (is (= :unknown-cli-flag (:error bad-res)))

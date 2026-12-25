@@ -21,6 +21,7 @@ in-memory + live behavioral scenarios ratcheted permanently into `alpeware/hive`
 ```bash
 clojure -M -m bitecho.hive.scenarios.gate2-pin-soak \
   --candidate-sha <git-sha> \
+  --live-probe-relay-url https://ns3.bitecho.org \
   --tail-elapsed-min 30.0 \
   --tail-elapsed-epochs 180 \
   --unpin-drill-ms 5000 \

@@ -325,6 +325,18 @@
     :path-prefixes ["src/bitecho/rpc/envelope_v2.cljc"
                     "src/bitecho/config/flags.cljc"]}
 
+   :s-g2-sim-2-alias-and-d5-matrix
+   {:id :s-g2-sim-2-alias-and-d5-matrix
+    :track :track-a
+    :title "Gate 2 G2-SIM-2: Findings A+B cross-shell rotated alias correlation, D5 mixed-subnet v1 gossip allowance, frozen build-gossip-envelope unwrapping & :bitecho/type shadowing defense"
+    :ratchet-ref "GATE2-SCENARIO-PACK-G2-SIM-2"
+    :path-prefixes ["src/bitecho/rpc/envelope_v2.cljc"
+                    "src/bitecho/core/mesh.cljc"
+                    "src/bitecho/core/protocol/relay.cljc"
+                    "src/bitecho/hub/wire_ingress.cljc"
+                    "src/bitecho/shell/server_shared.cljc"
+                    "src/bitecho/shell/browser.cljc"]}
+
    :s-g2-live-1-persist-fault-recycle
    {:id :s-g2-live-1-persist-fault-recycle
     :track :track-b

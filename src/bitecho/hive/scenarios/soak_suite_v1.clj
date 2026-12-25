@@ -1656,6 +1656,7 @@
         s-ns-sc (run-track-a-northstar-scorecard {:bitecho-root bitecho-root
                                                   :allow-net-increase? northstar-allow-net-increase?})
         s-g2-sim1 (g2-soak/run-g2-sim-1-ttl-unpin-saturation!)
+        s-g2-sim2 (g2-soak/run-g2-sim-2-alias-and-d5-matrix!)
         g2-live1-res (g2-soak/run-g2-live-1-persist-fault-and-ln-recycle!)
         s-g2-live1 {:status (if (:ok? g2-live1-res) :pass :fail)
                     :behavioral? true
@@ -1682,6 +1683,7 @@
                           :s-env2-all-shells-wire s-all-sh
                           :s-northstar-scorecard s-ns-sc
                           :s-g2-sim-1-ttl-unpin-saturation s-g2-sim1
+                          :s-g2-sim-2-alias-and-d5-matrix s-g2-sim2
                           :s-g2-live-1-persist-fault-recycle s-g2-live1
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl

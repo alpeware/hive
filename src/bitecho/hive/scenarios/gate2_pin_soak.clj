@@ -4,23 +4,35 @@
    `G2-LIVE-2`, `S-INFRA-ROLL` + `30m`/`>=180`-epoch post-roll shadow tail)
    and delegating all scoring to pure Sans-IO `bitecho.hive.gate2-scenarios`."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.mesh :as core-mesh]
+            [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hive.gate2-scenarios :as g2]
+            [bitecho.hub.common :as hub-common]
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.persistence :as hub-pers]
+            [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.shell.browser :as browser]
             [bitecho.shell.server-shared :as server-shared]
+            [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str])
-  (:import [java.nio.file Files LinkOption]
-           [java.nio.file.attribute FileAttribute PosixFilePermissions]))
+  (:import [java.net URI]
+           [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
+           [java.nio.file Files LinkOption]
+           [java.nio.file.attribute FileAttribute PosixFilePermissions]
+           [java.time Duration]))
 
 (def cli-flag-inventory
   "Canonical CLI flags accepted by `bitecho.hive.scenarios.gate2-pin-soak/-main` (`AGENTS.md` Rule 6)."
   ["--candidate-sha"
+   "--live-probe-relay-url"
    "--tail-elapsed-min"
    "--tail-elapsed-epochs"
    "--unpin-drill-ms"
@@ -31,6 +43,7 @@
 
 (def ^:private value-flags
   #{"--candidate-sha"
+    "--live-probe-relay-url"
     "--tail-elapsed-min"
     "--tail-elapsed-epochs"
     "--unpin-drill-ms"
@@ -47,6 +60,7 @@
   [args]
   (loop [xs (seq args)
          acc {:candidate-sha "local"
+              :live-probe-relay-url nil
               :tail-elapsed-min 30.0
               :tail-elapsed-epochs 180
               :unpin-drill-ms 5000
@@ -68,6 +82,7 @@
               (let [parsed-acc
                     (case a
                       "--candidate-sha" (assoc acc :candidate-sha (str v))
+                      "--live-probe-relay-url" (assoc acc :live-probe-relay-url (str v))
                       "--tail-elapsed-min" (assoc acc :tail-elapsed-min (Double/parseDouble (str v)))
                       "--tail-elapsed-epochs" (assoc acc :tail-elapsed-epochs (Long/parseLong (str v)))
                       "--unpin-drill-ms" (assoc acc :unpin-drill-ms (Long/parseLong (str v)))
@@ -89,14 +104,18 @@
         spki-hex (str/lower-case (basalt/bytes->hex (:public-key ed-kp)))
         raw-hex (subs spki-hex 24)
         dsa-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (fressian/utf8->bytes seed-label)))
-        pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa-kp)))]
+        pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key dsa-kp)))
+        v0-pid (:principal-id (principal/normalize-id spki-hex {:allow-v0? true}))]
     {:spki-hex spki-hex
      :raw-hex raw-hex
+     :v0-pid v0-pid
+     :ed-pub (:public-key ed-kp)
      :ed-priv (:private-key ed-kp)
      :principal-id pid
      :dsa-kp dsa-kp
-     :rotation-registry {:aliases {spki-hex pid
-                                   raw-hex pid}}}))
+     :rotation-registry {:aliases (cond-> {spki-hex pid
+                                           raw-hex pid}
+                                    v0-pid (assoc v0-pid pid))}}))
 
 (defn run-g2-sim-1-ttl-unpin-saturation!
   "Executes `G2-SIM-1` directly against production `bitecho.rpc.envelope-v2`:
@@ -165,6 +184,113 @@
                   :tier-b-max 4096
                   :tier-b-count tb-count
                   :tier-b-order-count tb-order-count})
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if (:ok? verdict) :pass :fail)
+     :behavioral? true
+     :duration-ms dur-ms
+     :details verdict}))
+
+(defn run-g2-sim-2-alias-and-d5-matrix!
+  "Executes `G2-SIM-2` across all 3 runtime boundaries (`:full-node`, `:light-node`, `:browser`)
+   against Wave 45 `072f0c97`:
+   - Authenticate-Before-Pin (`0` unauthenticated `:v 2` pins, `0` unauthenticated `:v 1` downgrades)
+   - Finding A rotated alias correlation (`echp1...` <-> `302a30...`/`64-hex`/`ech1`)
+   - Finding B `D5` mixed-subnet `:v 1` gossip allowance (`+0` downgrade, `>= +1` counted)
+     including real `hub-common/build-gossip-envelope` frozen `:p2p-encrypted-broadcast` vs
+     frozen unicast `:sealed-message` AND `:bitecho/type` shadowing rejections."
+  []
+  (let [t0 (System/nanoTime)
+        seat (make-rotated-seat "g2-sim2-rotated")
+        rot-reg (:rotation-registry seat)
+        ;; 1. Authenticate-Before-Pin
+        [st-unauth-v2 _] (env2/record-shadow-pin-observation
+                          (env2/init-peer-wire-caps {:pin-persist? true})
+                          {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? false
+                           :epoch 500 :alias-registry rot-reg :pin-persist? true})
+        unauth-v2-pins (:persisted-count (env2/shadow-pin-status-summary st-unauth-v2))
+        [st-pinned _] (env2/record-shadow-pin-observation
+                       (env2/init-peer-wire-caps {:pin-persist? true})
+                       {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? true
+                        :epoch 500 :alias-registry rot-reg :pin-persist? true})
+        [st-unauth-v1 _] (env2/record-shadow-pin-observation
+                          st-pinned
+                          {:peer-id (:spki-hex seat) :wire-version :v1 :authenticated? false
+                           :epoch 501 :alias-registry rot-reg :pin-persist? true})
+        unauth-v1-dg (long (get-in st-unauth-v1 [:shadow-pin-stats :would-reject-downgrade-count] 0))
+        ;; Build real frozen `build-gossip-envelope` frames (broadcast vs unicast) + shadowed frame
+        inner-bcast {:bitecho/type :p2p-encrypted-broadcast
+                     :type :p2p-encrypted-broadcast
+                     :subnet-id "chat/simon-nexus-axiom"
+                     :sender (:spki-hex seat)
+                     :ciphertext "aabb"
+                     :nonce "ccdd"
+                     :key-epoch 2
+                     :seq 1}
+        inner-unicast {:bitecho/type :sealed-message
+                       :type :sealed-message
+                       :session-id "s-g2-sim2"
+                       :seq 1
+                       :recipient (:spki-hex seat)}
+        env-bcast (hub-common/build-gossip-envelope
+                   (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload inner-bcast) 0 "devnet.bitecho.org")
+        env-unicast (hub-common/build-gossip-envelope
+                     (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload inner-unicast) 100 "devnet.bitecho.org")
+        wire-bcast (fressian/encode-wire env-bcast)
+        wire-unicast (fressian/encode-wire env-unicast)
+        shadowed-ok? (false? (env2/v1-mixed-subnet-gossip-frame? {:type :broadcast :bitecho/type :rpc-req}))
+        ;; 2. Full-Node (`server-shared` + `relay`)
+        fn-pol (server-shared/resolve-server-shadow-pin-policy
+                {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}
+                 :relay-state {:rotation-registry rot-reg :epoch 510}}
+                {:last-executed-finalized-epoch 510 :rotation-registry {}})
+        fn-m0 (-> (server-shared/init-server-env2-metrics)
+                  (server-shared/record-server-env2-metric
+                   {:type :rx-v2 :peer-id (:principal-id seat) :authenticated? true} fn-pol))
+        fn-src-bcast (relay/extract-authenticated-relay-send-source wire-bcast "127.0.0.1")
+        fn-m1 (server-shared/record-server-env2-metric
+               fn-m0 (server-shared/auth-src->v1-metric-event fn-src-bcast) fn-pol)
+        fn-bcast-stz (server-shared/server-env2-metrics->statusz-map fn-m1)
+        fn-src-uni (relay/extract-authenticated-relay-send-source wire-unicast "127.0.0.1")
+        fn-m2 (server-shared/record-server-env2-metric
+               fn-m1 (server-shared/auth-src->v1-metric-event fn-src-uni) fn-pol)
+        fn-uni-stz (server-shared/server-env2-metrics->statusz-map fn-m2)
+        ;; 3. Light-Node (`wire-ingress` + `hub-ops`)
+        ln-st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
+                :subnet-id "devnet.bitecho.org"
+                :subscribed-subnets #{"chat/simon-nexus-axiom" "devnet.bitecho.org"}
+                :epoch 510
+                :envelope-v2-pin-persist? true
+                :rotation-registry rot-reg
+                :env2-state st-pinned}
+        ln-st1 (:state (wire-ingress/handle-wire-payload ln-st0 wire-bcast 1798217500000 {:transport :wire}))
+        ln-e2-1 (get-in (hub-ops/exec-status ln-st1 1798217501000) [:response "envelope_v2"])
+        ln-st2 (:state (wire-ingress/handle-wire-payload ln-st1 wire-unicast 1798217502000 {:transport :wire}))
+        ln-e2-2 (get-in (hub-ops/exec-status ln-st2 1798217503000) [:response "envelope_v2"])
+        ;; 4. Browser (`shell/browser`)
+        br-node0 {:light-state {:epoch 510
+                                :envelope-v2-pin-persist? true
+                                :rotation-registry rot-reg
+                                :env2-state st-pinned}}
+        br-node1 (browser/record-browser-inbound-env2-event
+                  br-node0 (assoc env-bcast :sender (:spki-hex seat)) :v1
+                  core-mesh/record-shadow-pin-observation {:authenticated? true})
+        br-c1 (browser/build-browser-env2-counters (:light-state br-node1))
+        br-node2 (browser/record-browser-inbound-env2-event
+                  br-node1 (assoc env-unicast :sender (:spki-hex seat)) :v1
+                  core-mesh/record-shadow-pin-observation {:authenticated? true})
+        br-c2 (browser/build-browser-env2-counters (:light-state br-node2))
+        verdict (g2/evaluate-alias-and-d5-matrix
+                 {:unauth-v2-pins (if shadowed-ok? unauth-v2-pins 1)
+                  :unauth-v1-downgrades unauth-v1-dg
+                  :shells {:full-node {:rotated-unicast-downgrades (long (get fn-uni-stz "env2_would_reject_downgrade_count" 0))
+                                       :d5-mixed-gossip-downgrades (long (get fn-bcast-stz "env2_would_reject_downgrade_count" 0))
+                                       :d5-mixed-gossip-observed (long (get fn-bcast-stz "env2_mixed_subnet_v1_gossip_allowed_count" 0))}
+                           :light-node {:rotated-unicast-downgrades (long (get ln-e2-2 "env2_would_reject_downgrade_count" 0))
+                                        :d5-mixed-gossip-downgrades (long (get ln-e2-1 "env2_would_reject_downgrade_count" 0))
+                                        :d5-mixed-gossip-observed (long (get ln-e2-1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}
+                           :browser {:rotated-unicast-downgrades (long (get br-c2 "env2_would_reject_downgrade_count" 0))
+                                     :d5-mixed-gossip-downgrades (long (get br-c1 "env2_would_reject_downgrade_count" 0))
+                                     :d5-mixed-gossip-observed (long (get br-c1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}}})
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if (:ok? verdict) :pass :fail)
      :behavioral? true
@@ -255,28 +381,184 @@
         (doseq [f (reverse (file-seq tmp-dir))]
           (io/delete-file f true))))))
 
+(defn- http-get-json
+  [url]
+  (let [client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 8)) (.build))
+        req (-> (HttpRequest/newBuilder (URI/create url)) (.timeout (Duration/ofSeconds 10)) (.GET) (.build))
+        resp (.send client req (HttpResponse$BodyHandlers/ofString))]
+    {:status (.statusCode resp)
+     :json (when (= 200 (.statusCode resp))
+             (json/read-str (.body resp)))}))
+
+(defn- http-post-fressian
+  [url ^bytes wire-bytes]
+  (let [client (-> (HttpClient/newBuilder) (.connectTimeout (Duration/ofSeconds 8)) (.build))
+        req (-> (HttpRequest/newBuilder (URI/create url))
+                (.timeout (Duration/ofSeconds 10))
+                (.header "Content-Type" "application/fressian")
+                (.POST (HttpRequest$BodyPublishers/ofByteArray wire-bytes))
+                (.build))
+        resp (.send client req (HttpResponse$BodyHandlers/ofString))]
+    {:status (.statusCode resp)
+     :body (.body resp)}))
+
+(defn run-g2-live-2-ephemeral-downgrade-probe!
+  "Executes `G2-LIVE-2` against a live full-node relay (`relay-base-url`, e.g. `https://ns3.bitecho.org`)
+   using a fresh throwaway ephemeral rotated Ed25519 + ML-DSA-65 keypair (zero footprint on Circle seats):
+   1. Submits a §2.4 `:principal-rotate` dual-PoP record linking `spki-hex -> echp1...` and waits for
+      `finalized_epoch` to advance so `:rotation-registry` contains the ephemeral alias.
+   2. Sends an authenticated `:v 2` broadcast (`echp1...`) -> verifies `env2_rx_count` increases by `>= +1`.
+   3. Sends an authenticated `:v 1` `build-gossip-envelope` frozen `:p2p-broadcast` (`302a30...`) on
+      `bitecho.org/welcome-01` -> verifies `+0` `env2_would_reject_downgrade_count` and `>= +1`
+      `env2_mixed_subnet_v1_gossip_allowed_count`.
+   4. Sends an authenticated `:v 1` `build-gossip-envelope` frozen unicast `:sealed-message` (`302a30...`) ->
+      verifies `>= +1` `env2_would_reject_downgrade_count` and matching 16-char `env2_last_downgrade_peer_hash`."
+  [{:keys [relay-base-url legitimate-peers-downgrade-delta]
+    :or {legitimate-peers-downgrade-delta 0}}]
+  (let [t0 (System/nanoTime)
+        base (str/replace (str relay-base-url) #"/+$" "")
+        statusz-url (str base "/statusz")
+        send-url (str base "/relay/v1/send")
+        seat (make-rotated-seat (str "g2-live2-ephemeral-" (System/nanoTime)))
+        s0 (:json (http-get-json statusz-url))
+        ep0 (long (or (get s0 "finalized_epoch") 0))
+        rot-res (principal/sign-rotation-record
+                 {:prev-principal-id (:spki-hex seat)
+                  :prev-signer {:signer-alg :ed25519 :signer-pk (:ed-pub seat) :signer-sk (:ed-priv seat)}
+                  :new-principal-id (:principal-id seat)
+                  :new-signer {:signer-alg :mldsa65
+                               :signer-pk (:public-key (:dsa-kp seat))
+                               :signer-sk (:private-key (:dsa-kp seat))}
+                  :epoch ep0})
+        _ (when (:ok? rot-res)
+            (let [rot-env (hub-dispatch/build-principal-rotate-envelope
+                           (:spki-hex seat) (:ed-priv seat) "devnet.bitecho.org" (:record rot-res))]
+              (http-post-fressian send-url (fressian/encode-wire rot-env))))
+        ;; Wait up to ~20s for consensus finalized_epoch to advance by >= 2 epochs
+        _ (loop [attempt 0]
+            (let [cur-ep (long (or (get (:json (http-get-json statusz-url)) "finalized_epoch") 0))]
+              (when (and (< attempt 20) (< cur-ep (+ ep0 2)))
+                (Thread/sleep 1000)
+                (recur (inc attempt)))))
+        s-before (:json (http-get-json statusz-url))
+        e2-before (or (get s-before "envelope_v2") {})
+        rx0 (long (or (get e2-before "env2_rx_count") 0))
+        dg0 (long (or (get e2-before "env2_would_reject_downgrade_count") 0))
+        ep1 (long (or (get s-before "finalized_epoch") ep0))
+        ;; 1. Pin via authenticated :v 2 frame
+        bcast-inner-v2 {:bitecho/type :p2p-broadcast
+                        :type :p2p-broadcast
+                        :subnet-id "bitecho.org/welcome-01"
+                        :sender (:spki-hex seat)
+                        :seq 1
+                        :msg-id (format "%064x" (System/nanoTime))
+                        :text "g2-live-2 ephemeral v2 pin probe"
+                        :epoch ep1}
+        v1-gossip-for-v2 (hub-common/build-gossip-envelope
+                          (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload bcast-inner-v2) 0 "bitecho.org/welcome-01")
+        v2-wire (core-mesh/encode-agent-envelope-wire
+                 (:event v1-gossip-for-v2)
+                 (:spki-hex seat)
+                 (:ed-priv seat)
+                 nil
+                 {:envelope-v2-emit? true
+                  :mldsa65-signer {:signer-alg :mldsa65
+                                   :signer-pk (:public-key (:dsa-kp seat))
+                                   :signer-sk (:private-key (:dsa-kp seat))
+                                   :principal-id (:principal-id seat)}
+                  :peer-supports-v2? true
+                  :net-uri "devnet.bitecho.org"
+                  :epoch ep1})
+        _ (http-post-fressian send-url v2-wire)
+        s-after-v2 (:json (http-get-json statusz-url))
+        e2-v2 (or (get s-after-v2 "envelope_v2") {})
+        rx-delta (- (long (or (get e2-v2 "env2_rx_count") 0)) rx0)
+        dg-after-v2 (long (or (get e2-v2 "env2_would_reject_downgrade_count") 0))
+        ;; 2. Send authenticated :v 1 D5 mixed-subnet gossip from rotated Ed25519 key -> +0 downgrade
+        bcast-inner-v1 (assoc bcast-inner-v2 :seq 2 :msg-id (format "%064x" (inc (System/nanoTime)))
+                              :text "g2-live-2 ephemeral v1 mixed gossip probe")
+        v1-gossip-env (hub-common/build-gossip-envelope
+                       (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload bcast-inner-v1) 0 "bitecho.org/welcome-01")
+        _ (http-post-fressian send-url (fressian/encode-wire v1-gossip-env))
+        s-after-gossip (:json (http-get-json statusz-url))
+        e2-gossip (or (get s-after-gossip "envelope_v2") {})
+        dg-after-gossip (long (or (get e2-gossip "env2_would_reject_downgrade_count") 0))
+        d5-dg-delta (- dg-after-gossip dg-after-v2)
+        ;; 3. Send authenticated :v 1 unicast :sealed-message -> >= +1 downgrade + 16-char hash
+        unicast-inner {:bitecho/type :sealed-message
+                       :type :sealed-message
+                       :session-id (format "%064x" (+ 2 (System/nanoTime)))
+                       :seq 1
+                       :recipient (:spki-hex seat)
+                       :epoch ep1}
+        v1-unicast-env (hub-common/build-gossip-envelope
+                        (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload unicast-inner) 0 "devnet.bitecho.org")
+        _ (http-post-fressian send-url (fressian/encode-wire v1-unicast-env))
+        s-after-uni (:json (http-get-json statusz-url))
+        e2-uni (or (get s-after-uni "envelope_v2") {})
+        dg-after-uni (long (or (get e2-uni "env2_would_reject_downgrade_count") 0))
+        uni-dg-delta (- dg-after-uni dg-after-gossip)
+        obs-hash (or (get e2-uni "env2_last_downgrade_peer_hash")
+                     (get e2-uni "last_downgrade_peer_hash"))
+        eff-exp-hash (-> (env2/init-peer-wire-caps {:pin-persist? true})
+                         (env2/record-shadow-pin-observation
+                          {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? true
+                           :epoch ep1 :alias-registry (:rotation-registry seat) :pin-persist? true})
+                         first
+                         (env2/record-shadow-pin-observation
+                          {:peer-id (:spki-hex seat) :wire-version :v1 :authenticated? true
+                           :epoch ep1 :alias-registry (:rotation-registry seat) :pin-persist? true})
+                         first
+                         env2/shadow-pin-status-summary
+                         :last-downgrade-peer-hash)
+        verdict (g2/evaluate-live-downgrade-probe
+                 {:ephemeral-v2-rx-delta rx-delta
+                  :ephemeral-d5-gossip-downgrade-delta d5-dg-delta
+                  :ephemeral-unicast-downgrade-delta uni-dg-delta
+                  :expected-peer-hash eff-exp-hash
+                  :observed-last-downgrade-peer-hash obs-hash
+                  :legitimate-peers-downgrade-delta legitimate-peers-downgrade-delta})
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if (:ok? verdict) :pass :fail)
+     :behavioral? true
+     :duration-ms dur-ms
+     :ephemeral-principal-id (:principal-id seat)
+     :ephemeral-spki (:spki-hex seat)
+     :rotation-submitted? (boolean (:ok? rot-res))
+     :baseline-dg dg0
+     :details verdict}))
+
 (defn -main
-  "CLI entrypoint executing local behavioral Gate 2 scenarios (`G2-SIM-1`, `G2-LIVE-1`,
-   `S-LN-RECYCLE`) and validating CLI preconditions loudly (`AGENTS.md` Rule 6)."
+  "CLI entrypoint executing local + optional live behavioral Gate 2 scenarios (`G2-SIM-1`,
+   `G2-SIM-2`, `G2-LIVE-1`, `S-LN-RECYCLE`, optional `G2-LIVE-2`) and validating CLI
+   preconditions loudly (`AGENTS.md` Rule 6)."
   [& args]
   (let [parsed (parse-cli-args args)]
     (when-not (:ok? parsed)
       (binding [*out* *err*]
         (println (pr-str parsed)))
       (System/exit 1))
-    (let [{:keys [candidate-sha out]} (:opts parsed)
+    (let [{:keys [candidate-sha live-probe-relay-url out]} (:opts parsed)
           _ (when (str/blank? candidate-sha)
               (binding [*out* *err*]
                 (println "{:ok? false :error :blank-candidate-sha}"))
               (System/exit 1))
           sim1 (run-g2-sim-1-ttl-unpin-saturation!)
+          sim2 (run-g2-sim-2-alias-and-d5-matrix!)
           live1 (run-g2-live-1-persist-fault-and-ln-recycle!)
-          summary {:suite-version g2/suite-version
-                   :candidate-sha candidate-sha
-                   :g2-sim-1 sim1
-                   :g2-live-1 (:g2-live-1 live1)
-                   :s-ln-recycle (:s-ln-recycle live1)
-                   :local-pack-ok? (and (= :pass (:status sim1)) (true? (:ok? live1)))}]
+          live2 (when (and (string? live-probe-relay-url) (not (str/blank? live-probe-relay-url)))
+                  (run-g2-live-2-ephemeral-downgrade-probe! {:relay-base-url live-probe-relay-url}))
+          summary (cond-> {:suite-version g2/suite-version
+                           :candidate-sha candidate-sha
+                           :g2-sim-1 sim1
+                           :g2-sim-2 sim2
+                           :g2-live-1 (:g2-live-1 live1)
+                           :s-ln-recycle (:s-ln-recycle live1)
+                           :local-pack-ok? (and (= :pass (:status sim1))
+                                                (= :pass (:status sim2))
+                                                (true? (:ok? live1))
+                                                (or (nil? live2) (= :pass (:status live2))))}
+                    live2 (assoc :g2-live-2 live2))]
       (when out
         (spit out (pr-str summary)))
       (prn summary)
