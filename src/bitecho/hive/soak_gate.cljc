@@ -52,7 +52,9 @@
                     "src/bitecho/core/record.cljc"
                     "src/bitecho/core/record_codec.cljc"
                     "src/bitecho/cache/core.cljc"
+                    "src/bitecho/governance/integrity.cljc"
                     "src/bitecho/index/datalog.cljc"
+                    "src/bitecho/index/entity_envelope.cljc"
                     "src/bitecho/index/tracker.cljc"
                     "src/bitecho/memento/circles.cljc"
                     "src/bitecho/memento/rolodex.cljc"
@@ -137,6 +139,7 @@
                     "src/bitecho/hub/messaging.cljc"
                     "src/bitecho/hub/session.cljc"
                     "src/bitecho/crypto/subnet_broadcast.cljc"
+                    "src/bitecho/webauthn.cljc"
                     "resources/public/chat.js"]}
 
    :s-faucet-dac
@@ -184,6 +187,7 @@
                     "src/bitecho/bridge/fx.cljc"
                     "src/bitecho/bridge/htlc.cljc"
                     "src/bitecho/rpc/pipeline.cljc"
+                    "src/bitecho/rpc/service_gateway.cljc"
                     "src/bitecho/state_machine.cljc"
                     "src/bitecho/snapshot/core.cljc"
                     "src/bitecho/browser_sci.cljs"]}
@@ -194,6 +198,7 @@
     :title "Envelope v2 mixed v1/v2 rolling upgrade, pin-after-first-v2, bounded Fressian & JCS edge preservation"
     :ratchet-ref "BIP-059-S5"
     :path-prefixes ["src/bitecho/rpc/envelope_v2.cljc"
+                    "src/bitecho/crypto.cljc"
                     "src/bitecho/crypto/pqc.cljc"
                     "src/bitecho/fressian.cljc"
                     "src/bitecho/config/flags.cljc"

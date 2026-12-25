@@ -734,3 +734,42 @@
                                            (true? (:promote? dec)))))))
                :seed 2026122503)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-wave42-diff-paths-mapped-and-non-vacuous-test
+  (testing "Wave 42 diff paths (crypto, governance/integrity, index/entity_envelope, rpc/service_gateway, webauthn, bootstrap_codec, discovery) map cleanly with diff-coverage == 1.0 and block on failure"
+    (let [w42-paths ["src/bitecho/browser_main.cljs"
+                     "src/bitecho/core/infra.cljc"
+                     "src/bitecho/crypto.cljc"
+                     "src/bitecho/deploy/core.cljc"
+                     "src/bitecho/governance/integrity.cljc"
+                     "src/bitecho/index/entity_envelope.cljc"
+                     "src/bitecho/rpc/service_gateway.cljc"
+                     "src/bitecho/shell/bootstrap_codec.cljc"
+                     "src/bitecho/shell/browser.cljc"
+                     "src/bitecho/shell/discovery.clj"
+                     "src/bitecho/webauthn.cljc"]
+          res (tc/quick-check
+               40
+               (prop/for-all [subset (gen/not-empty (gen/vector (gen/elements w42-paths)))
+                              inject-fail? gen/boolean]
+                             (let [req-ids (sg/required-scenarios-for-paths subset)
+                                   target-id (first req-ids)
+                                   scen-res (if (and inject-fail? target-id)
+                                              (assoc all-passing-results target-id {:status :fail :error :injected})
+                                              all-passing-results)
+                                   dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths subset
+                                         :scenario-results scen-res
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry healthy-telemetry
+                                         :elapsed-min 20
+                                         :elapsed-epochs 120})]
+                               (and (seq req-ids)
+                                    (if inject-fail?
+                                      (and (false? (:promote? dec))
+                                           (boolean (some #{target-id} (:failed-scenarios dec))))
+                                      (and (= 1.0 (:diff-coverage dec))
+                                           (true? (:promote? dec)))))))
+               :seed 2026122504)]
+      (is (:pass? res) (pr-str res)))))
