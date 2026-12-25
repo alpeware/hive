@@ -10,7 +10,7 @@
         alpeware/clj-datalog {:git/url "https://github.com/alpeware/clj-datalog.git"
                               :git/sha "18886c3f72f2140aa3d2f23a073efac28036cfef"}
         alpeware/bitecho {:git/url "https://github.com/alpeware/bitecho.git"
-                          :git/sha "72692eac5327eb095c7968c874921c9eedf02d39"}
+                          :git/sha "fe7a5641f3ba441ac78325af7c7cde6ea960a670"}
         alpeware/mealy {:git/url "https://github.com/alpeware/mealy.git"
                         :git/sha "f60279ebfd56d67743ff8b7a4e960104d4ede487"}
         alpeware/clj-einsum {:git/url "https://bitecho.org/git/clj-einsum.git"
