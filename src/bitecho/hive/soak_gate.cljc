@@ -48,6 +48,7 @@
                     "src/bitecho/shell/light_node_shared.cljc"
                     "src/bitecho/core/data.cljc"
                     "src/bitecho/core/storage.cljc"
+                    "src/bitecho/core/subnet.cljc"
                     "src/bitecho/core/record_codec.cljc"
                     "src/bitecho/index/datalog.cljc"
                     "src/bitecho/shell/acme.clj"
