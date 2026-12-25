@@ -11,6 +11,7 @@
             [bitecho.hive.executor-test]
             [bitecho.hive.fidelity-harness-test]
             [bitecho.hive.full-network-genesis-sim-test]
+            [bitecho.hive.gate2-scenarios-test]
             [bitecho.hive.genesis-test]
             [bitecho.hive.harness-bench-test]
             [bitecho.hive.headless-invite-test]
@@ -80,6 +81,7 @@
    'bitecho.hive.sim-utility-test
    'bitecho.hive.soak-gate-test
    'bitecho.hive.soak-suite-v1-test
+   'bitecho.hive.gate2-scenarios-test
    'bitecho.hive.live-integration-test
    'bitecho.hive.bip059-live-integration-test
    'bitecho.hive.trace-viz-test

@@ -315,7 +315,25 @@
                     "src/bitecho/shell/smtp.clj"
                     "src/bitecho/shell/dns.clj"
                     "src/bitecho/shell/persistence.clj"
-                    "src/bitecho/shell/upnp.clj"]}})
+                    "src/bitecho/shell/upnp.clj"]}
+
+   :s-g2-sim-1-ttl-unpin-saturation
+   {:id :s-g2-sim-1-ttl-unpin-saturation
+    :track :track-a
+    :title "Gate 2 G2-SIM-1: Accelerated 10,080-epoch sliding TTL, --envelope-v2-unpin-epoch kill-switch & Tier A (<=256) / Tier B (<=4,096) saturation"
+    :ratchet-ref "GATE2-SCENARIO-PACK-G2-SIM-1"
+    :path-prefixes ["src/bitecho/rpc/envelope_v2.cljc"
+                    "src/bitecho/config/flags.cljc"]}
+
+   :s-g2-live-1-persist-fault-recycle
+   {:id :s-g2-live-1-persist-fault-recycle
+    :track :track-b
+    :title "Gate 2 G2-LIVE-1 + S-LN-RECYCLE: 0600 env2-shadow-pins.edn clean restart, corrupt-file fail-open hydration, M1 flip-off non-resurrection & light-node recycle/swap pin survival"
+    :ratchet-ref "GATE2-SCENARIO-PACK-G2-LIVE-1-LN-RECYCLE"
+    :path-prefixes ["src/bitecho/shell/server_shared.cljc"
+                    "src/bitecho/hub/persistence.cljc"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/node_main.cljs"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]

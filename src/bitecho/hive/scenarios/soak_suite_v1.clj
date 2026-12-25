@@ -21,6 +21,7 @@
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.fressian :as fressian]
             [bitecho.hive.rolling-upgrade-sim :as ru-sim]
+            [bitecho.hive.scenarios.gate2-pin-soak :as g2-soak]
             [bitecho.hive.soak-gate :as sg]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.registry :as rpc-registry]
@@ -1654,6 +1655,11 @@
         s-all-sh (run-track-a-env2-all-shells-wire {:bitecho-root bitecho-root})
         s-ns-sc (run-track-a-northstar-scorecard {:bitecho-root bitecho-root
                                                   :allow-net-increase? northstar-allow-net-increase?})
+        s-g2-sim1 (g2-soak/run-g2-sim-1-ttl-unpin-saturation!)
+        g2-live1-res (g2-soak/run-g2-live-1-persist-fault-and-ln-recycle!)
+        s-g2-live1 {:status (if (:ok? g2-live1-res) :pass :fail)
+                    :behavioral? true
+                    :details g2-live1-res}
         s-cli (run-probe-cli-strict {:light-node-bin light-node-bin :exec-fn exec-fn})
         s-acl (run-probe-canary-acl {:relays relays :http-get-fn http-get-fn :http-head-fn http-head-fn})
         s-onb (run-probe-onboard-welcome-offline {:light-node-bin light-node-bin :exec-fn exec-fn})
@@ -1675,6 +1681,8 @@
                           :s-light-core-deleted s-lc-del
                           :s-env2-all-shells-wire s-all-sh
                           :s-northstar-scorecard s-ns-sc
+                          :s-g2-sim-1-ttl-unpin-saturation s-g2-sim1
+                          :s-g2-live-1-persist-fault-recycle s-g2-live1
                           :s-cli-strict s-cli
                           :s-canary-acl s-acl
                           :s-onboard-welcome s-onb
@@ -1692,7 +1700,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.13"
+    {:suite-version "soak-suite-v1.14"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet
