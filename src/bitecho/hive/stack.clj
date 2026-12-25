@@ -10,6 +10,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.hive.kv :as kv]
@@ -393,9 +394,18 @@
                              (crypto/next-bytes handshake-rng ba)
                              ba))
         det-x25519-kp (fn []
-                        (sealed/x25519-keypair-from-seed (det-random-bytes 32)))]
+                        (sealed/x25519-keypair-from-seed (det-random-bytes 32)))
+        base-kem (pqc/default-mlkem768-provider)
+        det-kem-prov (reify pqc/IPqcKem
+                       (mlkem768-keygen [_]
+                         (pqc/mlkem768-keygen-deterministic (det-random-bytes 64)))
+                       (mlkem768-encapsulate [_ ek-bytes]
+                         (pqc/mlkem768-encapsulate-deterministic ek-bytes (det-random-bytes 32)))
+                       (mlkem768-decapsulate [_ dk-key ct-bytes]
+                         (pqc/mlkem768-decapsulate base-kem dk-key ct-bytes)))]
     (with-redefs [crypto/random-bytes det-random-bytes
-                  sealed/generate-x25519-keypair det-x25519-kp]
+                  sealed/generate-x25519-keypair det-x25519-kp
+                  pqc/default-mlkem768-provider (constantly det-kem-prov)]
       (let [caller-node (get-in net-state [:agents caller-id])
             callee-node (get-in net-state [:agents callee-id])
             caller-pub (:pubkey caller-node)

@@ -1145,6 +1145,7 @@
                   (:gateway admit-res)
                   {:lease-id (:lease-id admit-res)
                    :generation (:generation admit-res)
+                   :provider-privkey (:privkey prov)
                    :ok? true
                    :result {:results [[1 :p "v"]] :count 1 :total-count 1 :truncated? false}
                    :fuel-used 12

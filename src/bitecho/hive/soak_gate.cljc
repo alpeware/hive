@@ -58,6 +58,7 @@
                     "src/bitecho/index/tracker.cljc"
                     "src/bitecho/memento/circles.cljc"
                     "src/bitecho/memento/rolodex.cljc"
+                    "src/bitecho/rpc/server_ctx.cljc"
                     "src/bitecho/shell/acme.clj"
                     "src/bitecho/shell/blob_fs.clj"
                     "src/bitecho/shell/http.clj"

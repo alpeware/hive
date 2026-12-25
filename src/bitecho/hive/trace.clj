@@ -90,7 +90,7 @@
                                     :pointer/target merkle-root
                                     :pointer/proof {:proof/type :self}})
         ptr-ctx {:subnet HIVE-SCENARIOS-SUBNET
-                 :path-acl [{:pattern "runs/*" :principal {:type :allowlist}}]
+                 :path-acl [{:pattern "runs/*" :principal {:type :allowlist :signers #{auth-pub}}}]
                  :trust-anchors #{auth-pub}}
         app-res (data/apply-pointer data-state pointer ptr-ctx)
         _ (when-not (:applied? app-res)
@@ -138,7 +138,7 @@
           ptr (:pointer episode-trace)
           auth-pub (:authority-pubkey episode-trace)
           ptr-ctx {:subnet HIVE-SCENARIOS-SUBNET
-                   :path-acl [{:pattern "runs/*" :principal {:type :allowlist}}]
+                   :path-acl [{:pattern "runs/*" :principal {:type :allowlist :signers #{auth-pub}}}]
                    :trust-anchors #{auth-pub}}
           ptr-ver (data/verify-pointer ptr ptr-ctx)
           computed-root (data/compute-rfc6962-merkle-root turn-cids)
@@ -297,7 +297,7 @@
                                     :pointer/target merkle-root
                                     :pointer/proof {:proof/type :self}})
         ptr-ctx {:subnet HIVE-SCENARIOS-SUBNET
-                 :path-acl [{:pattern "runs/*" :principal {:type :allowlist}}]
+                 :path-acl [{:pattern "runs/*" :principal {:type :allowlist :signers #{auth-pub}}}]
                  :trust-anchors #{auth-pub}}
         app-res (data/apply-pointer data-state pointer ptr-ctx)
         _ (when-not (:applied? app-res)
@@ -348,7 +348,7 @@
           ptr (:pointer ep-trace)
           auth-pub (:authority-pubkey ep-trace)
           ptr-ctx {:subnet HIVE-SCENARIOS-SUBNET
-                   :path-acl [{:pattern "runs/*" :principal {:type :allowlist}}]
+                   :path-acl [{:pattern "runs/*" :principal {:type :allowlist :signers #{auth-pub}}}]
                    :trust-anchors #{auth-pub}}
           ptr-ver (data/verify-pointer ptr ptr-ctx)
           proof-ver (data/verify-merkle-proof (:merkle-proof ep-trace)
