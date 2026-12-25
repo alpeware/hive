@@ -52,6 +52,7 @@
                     "src/bitecho/core/record_codec.cljc"
                     "src/bitecho/index/datalog.cljc"
                     "src/bitecho/shell/acme.clj"
+                    "src/bitecho/shell/blob_fs.clj"
                     "src/bitecho/shell/http.clj"
                     "src/bitecho/shell/infra.clj"
                     "src/bitecho/shell/tracker_fold.clj"]}
@@ -115,6 +116,7 @@
                     "src/bitecho/shell/jvm.clj"
                     "src/bitecho/shell/node.cljs"
                     "src/bitecho/shell/browser_shell.cljs"
+                    "src/bitecho/core/circle.cljc"
                     "src/bitecho/full_node_main.cljs"
                     "src/bitecho/streamlet/core.cljc"]}
 
@@ -199,6 +201,7 @@
     :title "Mixed-version N/N-1 HTTP read/blob & relay poll compatibility, anti-downgrade auth_v2 & cold-boot 503"
     :ratchet-ref "N1-COMPAT-LIVE-INT-SCENARIO"
     :path-prefixes ["src/bitecho/core/infra.cljc"
+                    "src/bitecho/core/protocol/dns.cljc"
                     "src/bitecho/core/protocol/relay.cljc"
                     "src/bitecho/full_node_main.cljs"
                     "src/bitecho/node_main.cljs"

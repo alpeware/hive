@@ -227,3 +227,46 @@
       (is (some #{:envelope-v2-tx-nonzero} (get-in r-flip-blocked [:details :hard-hold-violations])))
       (is (= :pass (:status r-flip-expected)))
       (is (= 7 (get-in r-flip-expected [:details :samples 0 :envelope-v2 :tx-v2]))))))
+
+(deftest live-int-cli-flag-inventory-and-fleet-pin-persist-opt-in-test
+  (testing "Rule 6 CLI flag inventory covers all LIVE-INT opt-in flags and --expect-fleet-env2-pin-persist fails closed on pin_enforce"
+    (is (= ["--require-env2-positive"
+            "--expect-env2-emit"
+            "--expect-env2-pin-persist"
+            "--expect-fleet-env2-pin-persist"]
+           runner/cli-flag-inventory))
+    (let [mk-body (fn [pin-per? pin-enf?]
+                    (json/write-str
+                     {"finalized_epoch" 358600
+                      "version" "0.23.28"
+                      "stalled" false
+                      "latency" {"state_save_latency_ms" {"p95" 0.0}
+                                 "event_loop_lag_ms" {"p95" 12.0}}
+                      "memory" {"heap-used-bytes" 48000000}
+                      "security_flags" {"subnet_id" "bitecho.org/infra"
+                                        "require_pqc" true
+                                        "require_pqc_validator_qc" true
+                                        "validator_pqc_qc_ready" true
+                                        "env2_read" true
+                                        "env2_emit" true
+                                        "env2_pin_enforce" pin-enf?
+                                        "env2_pin_persist" pin-per?
+                                        "env2_pin_status" (if pin-per? "shadow-active" "shadow-disabled")}
+                      "envelope_v2" {"env2_tx_count" 3 "env2_rx_count" 12}
+                      "diagnostics" {"runtime" {"diagnostics-counts" {}}}}))
+          mk-get (fn [pin-per? pin-enf?]
+                   (fn [url _]
+                     (if (str/ends-with? url "/healthz")
+                       {:ok? true :status 200 :body "{\"ok\":true}"}
+                       {:ok? true :status 200 :body (mk-body pin-per? pin-enf?)})))
+          r-blocked (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true false)
+                                                         :expect-env2-emit? true})
+          r-optin (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true false)
+                                                       :expect-env2-emit? true
+                                                       :expect-fleet-env2-pin-persist? true})
+          r-enforce (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true true)
+                                                         :expect-env2-emit? true
+                                                         :expect-fleet-env2-pin-persist? true})]
+      (is (= :fail (:status r-blocked)))
+      (is (= :pass (:status r-optin)))
+      (is (= :fail (:status r-enforce))))))

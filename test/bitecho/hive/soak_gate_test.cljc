@@ -608,3 +608,37 @@
                                     (= d-dups (get-in ev [:deltas :dup-shell-defns])))))
                :seed 20261223)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-wave39-diff-paths-mapped-and-non-vacuous-test
+  (testing "Wave 39 Gate 1 paths (circle.cljc, protocol/dns.cljc, shell/blob_fs.clj) map cleanly with diff-coverage == 1.0 and block on failure"
+    (let [w39-paths ["src/bitecho/core/circle.cljc"
+                     "src/bitecho/core/protocol/dns.cljc"
+                     "src/bitecho/shell/blob_fs.clj"
+                     "src/bitecho/full_node_main.cljs"
+                     "src/bitecho/shell/server_shared.cljc"
+                     "src/bitecho/rpc/envelope_v2.cljc"]
+          res (tc/quick-check
+               30
+               (prop/for-all [subset (gen/not-empty (gen/vector (gen/elements w39-paths)))
+                              inject-fail? gen/boolean]
+                             (let [req-ids (sg/required-scenarios-for-paths subset)
+                                   target-id (first req-ids)
+                                   scen-res (if (and inject-fail? target-id)
+                                              (assoc all-passing-results target-id {:status :fail :error :injected})
+                                              all-passing-results)
+                                   dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths subset
+                                         :scenario-results scen-res
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry healthy-telemetry
+                                         :elapsed-min 20
+                                         :elapsed-epochs 120})]
+                               (and (seq req-ids)
+                                    (if inject-fail?
+                                      (and (false? (:promote? dec))
+                                           (boolean (some #{target-id} (:failed-scenarios dec))))
+                                      (and (= 1.0 (:diff-coverage dec))
+                                           (true? (:promote? dec)))))))
+               :seed 20261225)]
+      (is (:pass? res) (pr-str res)))))
