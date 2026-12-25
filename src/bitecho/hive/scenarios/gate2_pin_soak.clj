@@ -446,37 +446,39 @@
         dg0 (long (or (get e2-before "env2_would_reject_downgrade_count") 0))
         ep1 (long (or (get s-before "finalized_epoch") ep0))
         ;; 1. Pin via authenticated :v 2 frame
-        bcast-inner-v2 {:bitecho/type :p2p-broadcast
-                        :type :p2p-broadcast
-                        :subnet-id "bitecho.org/welcome-01"
-                        :sender (:spki-hex seat)
-                        :seq 1
-                        :msg-id (format "%064x" (System/nanoTime))
-                        :text "g2-live-2 ephemeral v2 pin probe"
-                        :epoch ep1}
-        v1-gossip-for-v2 (hub-common/build-gossip-envelope
-                          (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload bcast-inner-v2) 0 "bitecho.org/welcome-01")
-        v2-wire (core-mesh/encode-agent-envelope-wire
-                 (:event v1-gossip-for-v2)
-                 (:spki-hex seat)
-                 (:ed-priv seat)
-                 nil
-                 {:envelope-v2-emit? true
-                  :mldsa65-signer {:signer-alg :mldsa65
-                                   :signer-pk (:public-key (:dsa-kp seat))
-                                   :signer-sk (:private-key (:dsa-kp seat))
-                                   :principal-id (:principal-id seat)}
-                  :peer-supports-v2? true
-                  :net-uri "devnet.bitecho.org"
-                  :epoch ep1})
+        req-id (str "g2-live-2-v2-" (System/currentTimeMillis))
+        v2-sres (env2/sign-envelope-v2
+                 {:v 2
+                  :t :rpc/call
+                  :net env2/default-net-uri
+                  :id req-id
+                  :to {:kind :validator :id "ns3"}
+                  :from (:principal-id seat)
+                  :ts-ms (System/currentTimeMillis)
+                  :body {:id req-id
+                         :op :chain-state
+                         :payload {:subnet "bitecho.org/dev"}}}
+                 {:principal-id (:principal-id seat)
+                  :signer-alg :mldsa65
+                  :signer-pk (:public-key (:dsa-kp seat))
+                  :signer-sk (:private-key (:dsa-kp seat))})
+        _ (when-not (:ok? v2-sres)
+            (throw (ex-info "sign-envelope-v2 failed in G2-LIVE-2" v2-sres)))
+        v2-wire (env2/canonical-envelope-v2-bytes (:envelope v2-sres))
         _ (http-post-fressian send-url v2-wire)
         s-after-v2 (:json (http-get-json statusz-url))
         e2-v2 (or (get s-after-v2 "envelope_v2") {})
         rx-delta (- (long (or (get e2-v2 "env2_rx_count") 0)) rx0)
         dg-after-v2 (long (or (get e2-v2 "env2_would_reject_downgrade_count") 0))
         ;; 2. Send authenticated :v 1 D5 mixed-subnet gossip from rotated Ed25519 key -> +0 downgrade
-        bcast-inner-v1 (assoc bcast-inner-v2 :seq 2 :msg-id (format "%064x" (inc (System/nanoTime)))
-                              :text "g2-live-2 ephemeral v1 mixed gossip probe")
+        bcast-inner-v1 {:bitecho/type :p2p-broadcast
+                        :type :p2p-broadcast
+                        :subnet-id "bitecho.org/welcome-01"
+                        :sender (:spki-hex seat)
+                        :seq 1
+                        :msg-id (format "%064x" (inc (System/nanoTime)))
+                        :text "g2-live-2 ephemeral v1 mixed gossip probe"
+                        :epoch ep1}
         v1-gossip-env (hub-common/build-gossip-envelope
                        (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload bcast-inner-v1) 0 "bitecho.org/welcome-01")
         _ (http-post-fressian send-url (fressian/encode-wire v1-gossip-env))
