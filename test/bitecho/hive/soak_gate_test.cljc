@@ -642,3 +642,52 @@
                                            (true? (:promote? dec)))))))
                :seed 20261225)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-wave40-diff-paths-mapped-and-non-vacuous-test
+  (testing "Wave 40 diff paths (spend_dac, core/record, bridge/fx, crypto/pqc, memento/*, rpc/pipeline, statusz_dashboard) map cleanly with diff-coverage == 1.0 and block on failure"
+    (let [w40-paths ["src/bitecho/bridge/fx.cljc"
+                     "src/bitecho/browser_main.cljs"
+                     "src/bitecho/config.cljc"
+                     "src/bitecho/core/data.cljc"
+                     "src/bitecho/core/mesh.cljc"
+                     "src/bitecho/core/record.cljc"
+                     "src/bitecho/core/record_codec.cljc"
+                     "src/bitecho/crypto/pqc.cljc"
+                     "src/bitecho/economy/cell_shadow.cljc"
+                     "src/bitecho/economy/spend_dac.cljc"
+                     "src/bitecho/hub/federation.cljc"
+                     "src/bitecho/index/datalog.cljc"
+                     "src/bitecho/index/statusz_dashboard.cljc"
+                     "src/bitecho/light_node/runtime.cljc"
+                     "src/bitecho/memento/circles.cljc"
+                     "src/bitecho/memento/rolodex.cljc"
+                     "src/bitecho/observability/core.cljc"
+                     "src/bitecho/rpc/pipeline.cljc"
+                     "src/bitecho/shell/browser.cljc"
+                     "src/bitecho/shell/light_node_shared.cljc"
+                     "src/bitecho/transport/rpc.cljc"]
+          res (tc/quick-check
+               40
+               (prop/for-all [subset (gen/not-empty (gen/vector (gen/elements w40-paths)))
+                              inject-fail? gen/boolean]
+                             (let [req-ids (sg/required-scenarios-for-paths subset)
+                                   target-id (first req-ids)
+                                   scen-res (if (and inject-fail? target-id)
+                                              (assoc all-passing-results target-id {:status :fail :error :injected})
+                                              all-passing-results)
+                                   dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths subset
+                                         :scenario-results scen-res
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry healthy-telemetry
+                                         :elapsed-min 20
+                                         :elapsed-epochs 120})]
+                               (and (seq req-ids)
+                                    (if inject-fail?
+                                      (and (false? (:promote? dec))
+                                           (boolean (some #{target-id} (:failed-scenarios dec))))
+                                      (and (= 1.0 (:diff-coverage dec))
+                                           (true? (:promote? dec)))))))
+               :seed 2026122502)]
+      (is (:pass? res) (pr-str res)))))

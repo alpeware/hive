@@ -49,8 +49,11 @@
                     "src/bitecho/core/data.cljc"
                     "src/bitecho/core/storage.cljc"
                     "src/bitecho/core/subnet.cljc"
+                    "src/bitecho/core/record.cljc"
                     "src/bitecho/core/record_codec.cljc"
                     "src/bitecho/index/datalog.cljc"
+                    "src/bitecho/memento/circles.cljc"
+                    "src/bitecho/memento/rolodex.cljc"
                     "src/bitecho/shell/acme.clj"
                     "src/bitecho/shell/blob_fs.clj"
                     "src/bitecho/shell/http.clj"
@@ -140,6 +143,7 @@
     :title "Faucet invite redemption, Spend-DAC gating & SC-4c keystore-state desync guard"
     :ratchet-ref "BIP-048-SC4c"
     :path-prefixes ["src/bitecho/core/protocol/faucet.cljc"
+                    "src/bitecho/economy/spend_dac.cljc"
                     "src/bitecho/crypto/key_provider.cljc"
                     "src/bitecho/shell/identity.clj"]}
 
@@ -172,7 +176,9 @@
                     "src/bitecho/economy/escrow.cljc"
                     "src/bitecho/economy/burn.cljc"
                     "src/bitecho/circles/vault.cljc"
+                    "src/bitecho/bridge/fx.cljc"
                     "src/bitecho/bridge/htlc.cljc"
+                    "src/bitecho/rpc/pipeline.cljc"
                     "src/bitecho/state_machine.cljc"
                     "src/bitecho/snapshot/core.cljc"
                     "src/bitecho/browser_sci.cljs"]}
@@ -183,6 +189,7 @@
     :title "Envelope v2 mixed v1/v2 rolling upgrade, pin-after-first-v2, bounded Fressian & JCS edge preservation"
     :ratchet-ref "BIP-059-S5"
     :path-prefixes ["src/bitecho/rpc/envelope_v2.cljc"
+                    "src/bitecho/crypto/pqc.cljc"
                     "src/bitecho/fressian.cljc"
                     "src/bitecho/config/flags.cljc"
                     "src/bitecho/core/mesh.cljc"
@@ -210,7 +217,8 @@
                     "src/bitecho/shell/tracker_fold.clj"
                     "src/bitecho/shell/http.clj"
                     "src/bitecho/observability/core.cljc"
-                    "src/bitecho/observability/telemetry_archive.cljc"]}
+                    "src/bitecho/observability/telemetry_archive.cljc"
+                    "src/bitecho/index/statusz_dashboard.cljc"]}
 
    :s-envelope-v2-real-wire
    {:id :s-envelope-v2-real-wire
