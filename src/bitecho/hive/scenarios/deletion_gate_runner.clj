@@ -801,19 +801,26 @@
      :evaluation ev}))
 
 (defn run-s-gc-1-live-signed-tx-matrix!
-  "Executes live post-`G-A` `S-GC-1` signed micro-ECH `lock-intent -> settle-intent` and
-   `bounty-create -> bounty-settle` transactions between Vector (`state-dir`) and Greeter
-   (`peer-pubkey`), verifying `3/3` `ns1..ns3 /statusz` `cell_shadow` parity, `settled_cells`
-   & `nullifiers` advancement, and strict `shadow-read-only` Hard Hold (`0` errors)."
-  [{:keys [light-node-cjs state-dir pass-file relay-url peer-pubkey relays]
+  "Executes live post-`G-A` + `GATE-C1B-LIVE` `S-GC-1` signed micro-ECH `lock-intent -> settle-intent`,
+   `bounty-create -> bounty-settle`, and `htlc-lock -> htlc-claim` (`totals_by_origin.htlc` `0 -> >=200 -> 0`)
+   transactions between Vector (`state-dir`) and Greeter (`peer-state-dir`), verifying `3/3`
+   `ns1..ns3 /statusz` `cell_shadow` parity, `settled_cells` & `nullifiers` advancement, and strict
+   `shadow-read-only` Hard Hold (`0` errors)."
+  [{:keys [light-node-cjs state-dir pass-file relay-url peer-pubkey peer-principal-id
+           peer-state-dir peer-pass-file peer-relay-url relays]
     :or {light-node-cjs "/home/simonpure/.local/share/bitecho/bitecho-light-node.cjs"
          state-dir "/home/simonpure/.bitecho/light-node"
          pass-file "/home/simonpure/.bitecho/keystore.pass"
          relay-url "https://ns1.bitecho.org/relay/v1"
          peer-pubkey "302a300506032b6570032100a2858b25a34923a8302948914f9030f5fa00898212420bc785966a78c62f4949"
+         peer-principal-id "echp10gzhu8083fh55efgdxr2rxstt5qa3t983xqukg66dyy9fjldmwcssggulq"
+         peer-state-dir "/tmp/bitecho-greeter-node"
+         peer-pass-file "/tmp/bitecho-greeter-node/keystore.pass"
+         peer-relay-url "https://ns2.bitecho.org/relay/v1"
          relays default-relays}}]
   (let [t0 (System/nanoTime)
         pre (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
+        cur-ep (long (or (:epoch (first (get-in pre [:evaluation :nodes]))) 370000))
         ctl! (fn [& extra]
                (run-cli-cmd! (into ["node" light-node-cjs "ctl"
                                     "--state-dir" state-dir
@@ -821,45 +828,73 @@
                                     "--relay-url" relay-url]
                                    extra)
                              15000))
-        preimage (str "gc1-live-" (System/currentTimeMillis))
+        peer-ctl! (fn [& extra]
+                    (run-cli-cmd! (into ["node" light-node-cjs "ctl"
+                                         "--state-dir" peer-state-dir
+                                         "--keystore-passphrase-file" peer-pass-file
+                                         "--relay-url" peer-relay-url]
+                                        extra)
+                                  15000))
+        ts (System/currentTimeMillis)
+        preimage (str "gc1-live-" ts)
         puz-hash (sha256-hex-of-str preimage)
-        esc-id (str "esc-gc1-" (System/currentTimeMillis))
-        bnt-id (str "bnt-gc1-" (System/currentTimeMillis))
+        htlc-pre-bytes (crypto/sha256 (.getBytes (str "htlc-live-" ts) "UTF-8"))
+        htlc-pre-hex (str/lower-case (basalt/bytes->hex htlc-pre-bytes))
+        htlc-hashlock (str/lower-case (basalt/bytes->hex (crypto/sha256 htlc-pre-bytes)))
+        esc-id (str "esc-gc1-" ts)
+        bnt-id (str "bnt-gc1-" ts)
+        htlc-id (str "htlc-gc1-" ts)
         lock-res (ctl! "lock-intent"
                        "--escrow-id" esc-id
                        "--receiver" peer-pubkey
                        "--amount" "200"
                        "--puzzle-hash" puz-hash
                        "--ttl-epochs" "40")
-        _ (Thread/sleep 3500)
-        mid (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
-        rel-res (ctl! "settle-intent"
-                      "--escrow-id" esc-id
-                      "--preimage" preimage)
+        htlc-l-res (ctl! "htlc-lock"
+                         "--htlc-id" htlc-id
+                         "--receiver" peer-principal-id
+                         "--amount" "200"
+                         "--hashlock" htlc-hashlock
+                         "--timelock-epoch" (str (+ cur-ep 35)))
         bnt-c-res (ctl! "bounty-create"
                         "--bounty-id" bnt-id
                         "--gross-amount" "200")
-        _ (Thread/sleep 3500)
+        _ (Thread/sleep 12000)
+        mid (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
+        mid-htlc (long (get-in mid [:evaluation :nodes 0 :origins "htlc"] 0))
+        rel-res (ctl! "settle-intent"
+                      "--escrow-id" esc-id
+                      "--preimage" preimage)
+        htlc-c-res (peer-ctl! "htlc-claim"
+                              "--htlc-id" htlc-id
+                              "--preimage" htlc-pre-hex)
         bnt-s-res (ctl! "bounty-settle"
                         "--bounty-id" bnt-id
                         "--winner" peer-pubkey)
-        _ (Thread/sleep 4000)
+        _ (Thread/sleep 12000)
         post (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
         ok? (and (= :pass (:status pre))
                  (= :pass (:status mid))
                  (= :pass (:status post))
+                 (>= mid-htlc 200)
                  (:ok? lock-res)
                  (:ok? rel-res)
+                 (:ok? htlc-l-res)
+                 (:ok? htlc-c-res)
                  (:ok? bnt-c-res)
                  (:ok? bnt-s-res))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
      :behavioral? true
      :duration-ms dur-ms
+     :mid-htlc-locked-ech mid-htlc
      :txs {:escrow-id esc-id
            :bounty-id bnt-id
+           :htlc-id htlc-id
            :lock lock-res
            :release rel-res
+           :htlc-lock htlc-l-res
+           :htlc-claim htlc-c-res
            :bounty-create bnt-c-res
            :bounty-settle bnt-s-res}
      :pre pre
