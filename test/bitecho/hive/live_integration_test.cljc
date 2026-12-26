@@ -274,3 +274,45 @@
                                                         (:hard-hold-violations ev))))))))
                :seed 20261227)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-fleet-parity-expect-fleet-pre-auth-cookie-enforce-opt-in-test
+  (testing "Opt-in :expect-fleet-pre-auth-cookie-enforce? true (Gate 4) requires pre-auth-cookie-enforce=true on relays while failing closed without opt-in and ALWAYS blocking cell-shadow"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [opt-in? gen/boolean
+                              pre-auth-enf? gen/boolean
+                              cell-on? gen/boolean]
+                             (let [mk (fn [relay]
+                                        (assoc healthy-relay-base
+                                               :relay relay
+                                               :cell-shadow-active? cell-on?
+                                               :pre-auth-cookie-enforce? pre-auth-enf?
+                                               :envelope-v2 {:read-enabled? true
+                                                             :emit-enabled? true
+                                                             :pin-enforce? true
+                                                             :pin-persist? true
+                                                             :tx-v2 2}))
+                                   samples [(mk "https://ns1.bitecho.org")
+                                            (mk "https://ns2.bitecho.org")
+                                            (mk "https://ns3.bitecho.org")]
+                                   ev (li/evaluate-fleet-parity
+                                       samples
+                                       {:expect-env2-emit? true
+                                        :expect-fleet-env2-pin-persist? true
+                                        :expect-fleet-env2-pin-enforce? true
+                                        :expect-fleet-pre-auth-cookie-enforce? opt-in?})
+                                   expected-ok? (and (= opt-in? pre-auth-enf?)
+                                                     (not cell-on?))]
+                               (and (= expected-ok? (:ok? ev))
+                                    (= cell-on?
+                                       (boolean (some #{:cell-shadow-active}
+                                                      (:hard-hold-violations ev))))
+                                    (if opt-in?
+                                      (= (not pre-auth-enf?)
+                                         (boolean (some #{:pre-auth-cookie-enforce-expected-true}
+                                                        (:hard-hold-violations ev))))
+                                      (= pre-auth-enf?
+                                         (boolean (some #{:pre-auth-cookie-enforce-enabled}
+                                                        (:hard-hold-violations ev))))))))
+               :seed 20261228)]
+      (is (:pass? res) (pr-str res)))))

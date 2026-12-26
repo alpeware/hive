@@ -229,13 +229,14 @@
       (is (= 7 (get-in r-flip-expected [:details :samples 0 :envelope-v2 :tx-v2]))))))
 
 (deftest live-int-cli-flag-inventory-and-fleet-pin-persist-opt-in-test
-  (testing "Rule 6 CLI flag inventory covers all LIVE-INT opt-in flags and Gate 2/Gate 3 pin-persist/pin-enforce opt-ins fail closed without explicit flags"
+  (testing "Rule 6 CLI flag inventory covers all LIVE-INT opt-in flags and Gate 2/Gate 3/Gate 4 opt-ins fail closed without explicit flags"
     (is (= ["--require-env2-positive"
             "--expect-env2-emit"
             "--expect-env2-pin-persist"
             "--expect-fleet-env2-pin-persist"
             "--expect-env2-pin-enforce"
-            "--expect-fleet-env2-pin-enforce"]
+            "--expect-fleet-env2-pin-enforce"
+            "--expect-fleet-pre-auth-cookie-enforce"]
            runner/cli-flag-inventory))
     (let [mk-body (fn [pin-per? pin-enf?]
                     (json/write-str
@@ -312,4 +313,47 @@
       (is (= :fail (:status r-enforce-missing)))
       (is (= [:envelope-v2-pin-enforce-expected-true] (get-in r-enforce-missing [:details :hard-hold-violations])))
       (is (= :pass (:status r5-enforce-optin)))
-      (is (= :fail (:status r5-enforce-missing))))))
+      (is (= :fail (:status r5-enforce-missing))))
+    (let [mk-preauth-get (fn [pre-enf?]
+                           (fn [url _]
+                             (if (str/ends-with? url "/healthz")
+                               {:ok? true :status 200 :body "{\"ok\":true}"}
+                               {:ok? true :status 200
+                                :body (json/write-str
+                                       {"finalized_epoch" 365000
+                                        "version" "0.23.28"
+                                        "stalled" false
+                                        "latency" {"state_save_latency_ms" {"p95" 0.0}
+                                                   "event_loop_lag_ms" {"p95" 12.0}}
+                                        "memory" {"heap-used-bytes" 48000000}
+                                        "security_flags" {"subnet_id" "bitecho.org/infra"
+                                                          "require_pqc" true
+                                                          "require_pqc_validator_qc" true
+                                                          "validator_pqc_qc_ready" true
+                                                          "env2_read" true
+                                                          "env2_emit" true
+                                                          "env2_pin_enforce" true
+                                                          "env2_pin_persist" true
+                                                          "pre_auth_cookie_enforce" pre-enf?}
+                                        "defense" {"phase2" {"enforce" pre-enf?}}
+                                        "envelope_v2" {"env2_tx_count" 3 "env2_rx_count" 12}
+                                        "diagnostics" {"runtime" {"diagnostics-counts" {}}}})})))
+          r-pa-blocked (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-preauth-get true)
+                                                            :expect-env2-emit? true
+                                                            :expect-fleet-env2-pin-persist? true
+                                                            :expect-fleet-env2-pin-enforce? true})
+          r-pa-optin (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-preauth-get true)
+                                                          :expect-env2-emit? true
+                                                          :expect-fleet-env2-pin-persist? true
+                                                          :expect-fleet-env2-pin-enforce? true
+                                                          :expect-fleet-pre-auth-cookie-enforce? true})
+          r-pa-missing (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-preauth-get false)
+                                                            :expect-env2-emit? true
+                                                            :expect-fleet-env2-pin-persist? true
+                                                            :expect-fleet-env2-pin-enforce? true
+                                                            :expect-fleet-pre-auth-cookie-enforce? true})]
+      (is (= :fail (:status r-pa-blocked)))
+      (is (= [:pre-auth-cookie-enforce-enabled] (get-in r-pa-blocked [:details :hard-hold-violations])))
+      (is (= :pass (:status r-pa-optin)))
+      (is (= :fail (:status r-pa-missing)))
+      (is (= [:pre-auth-cookie-enforce-expected-true] (get-in r-pa-missing [:details :hard-hold-violations]))))))

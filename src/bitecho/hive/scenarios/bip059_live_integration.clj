@@ -55,7 +55,8 @@
    "--expect-env2-pin-persist"
    "--expect-fleet-env2-pin-persist"
    "--expect-env2-pin-enforce"
-   "--expect-fleet-env2-pin-enforce"])
+   "--expect-fleet-env2-pin-enforce"
+   "--expect-fleet-pre-auth-cookie-enforce"])
 
 (defn- http-get-string
   [url timeout-ms]
@@ -178,6 +179,8 @@
          :validator-pqc-qc-ready? (boolean (get sf "validator_pqc_qc_ready"))
          :cell-shadow-active? (boolean (and (map? cs)
                                             (not (#{"disabled" nil false} (get cs "mode")))))
+         :pre-auth-cookie-enforce? (boolean (or (get sf "pre_auth_cookie_enforce")
+                                                (get-in d ["defense" "phase2" "enforce"])))
          :envelope-v2 (let [merged (merge (when (map? sf) sf)
                                           (when (map? e2) e2))]
                         (when (or (map? e2)
@@ -202,10 +205,11 @@
    Wave 15B 2-sample lag gate (`Axiom 2971`): rechecks any relay with first-sample lag
    exceeding `:max-event-loop-lag-p95-ms` after `recheck-delay-ms` via `sg/resolve-two-sample-lag-ms`."
   [{:keys [relays http-get-fn timeout-ms max-epoch-skew recheck-delay-ms sleep-fn
-           expect-env2-emit? expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?]
+           expect-env2-emit? expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?
+           expect-fleet-pre-auth-cookie-enforce?]
     :or {relays default-relays timeout-ms 10000 max-epoch-skew 2 recheck-delay-ms 2000
          expect-env2-emit? false expect-fleet-env2-pin-persist? false
-         expect-fleet-env2-pin-enforce? false}}]
+         expect-fleet-env2-pin-enforce? false expect-fleet-pre-auth-cookie-enforce? false}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn http-get-string)
         sleep! (or sleep-fn #(Thread/sleep (long %)))
@@ -236,7 +240,8 @@
                                               :min-relays (count relays)
                                               :expect-env2-emit? (boolean expect-env2-emit?)
                                               :expect-fleet-env2-pin-persist? (boolean expect-fleet-env2-pin-persist?)
-                                              :expect-fleet-env2-pin-enforce? (boolean expect-fleet-env2-pin-enforce?)})
+                                              :expect-fleet-env2-pin-enforce? (boolean expect-fleet-env2-pin-enforce?)
+                                              :expect-fleet-pre-auth-cookie-enforce? (boolean expect-fleet-pre-auth-cookie-enforce?)})
         ok? (and (:ok? ev) all-healthz-ok?)
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
@@ -613,7 +618,7 @@
   [{:keys [wave-sha light-node-bin state-dir relays endpoints timeout-ms
            require-env2-positive? expect-env2-emit? expect-env2-pin-persist?
            expect-fleet-env2-pin-persist? expect-env2-pin-enforce?
-           expect-fleet-env2-pin-enforce?
+           expect-fleet-env2-pin-enforce? expect-fleet-pre-auth-cookie-enforce?
            exec-fn http-get-fn http-get-bytes-fn http-head-fn http-post-fn]
     :or {wave-sha "live"
          relays default-relays
@@ -624,7 +629,8 @@
          expect-env2-pin-persist? false
          expect-fleet-env2-pin-persist? false
          expect-env2-pin-enforce? false
-         expect-fleet-env2-pin-enforce? false}}]
+         expect-fleet-env2-pin-enforce? false
+         expect-fleet-pre-auth-cookie-enforce? false}}]
   (let [bin (or light-node-bin (soak/default-light-node-bin))
         sd (or state-dir (str (System/getProperty "user.home") "/.bitecho/light-node"))
         r1 (run-live-int-1-fleet-parity {:relays relays
@@ -632,7 +638,8 @@
                                          :timeout-ms timeout-ms
                                          :expect-env2-emit? expect-env2-emit?
                                          :expect-fleet-env2-pin-persist? expect-fleet-env2-pin-persist?
-                                         :expect-fleet-env2-pin-enforce? expect-fleet-env2-pin-enforce?})
+                                         :expect-fleet-env2-pin-enforce? expect-fleet-env2-pin-enforce?
+                                         :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth-cookie-enforce?})
         r2 (run-live-int-2-artifact-lifecycle {:light-node-bin bin :state-dir sd :exec-fn exec-fn})
         r3 (run-live-int-3-canary-active-sri {:endpoints endpoints
                                               :http-get-fn http-get-fn
@@ -667,7 +674,7 @@
     (assoc verdict :markdown-report (li/render-markdown-report verdict))))
 
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist] [--expect-fleet-env2-pin-persist] [--expect-env2-pin-enforce] [--expect-fleet-env2-pin-enforce]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist] [--expect-fleet-env2-pin-persist] [--expect-env2-pin-enforce] [--expect-fleet-env2-pin-enforce] [--expect-fleet-pre-auth-cookie-enforce]`"
   [& args]
   (let [pos-args (remove #(str/starts-with? (str %) "--") args)
         wave-sha (or (first pos-args) "live")
@@ -678,13 +685,15 @@
         expect-fleet-pin-persist? (boolean (some #{"--expect-fleet-env2-pin-persist"} args))
         expect-pin-enforce? (boolean (some #{"--expect-env2-pin-enforce"} args))
         expect-fleet-pin-enforce? (boolean (some #{"--expect-fleet-env2-pin-enforce"} args))
+        expect-fleet-pre-auth? (boolean (some #{"--expect-fleet-pre-auth-cookie-enforce"} args))
         res (run-bip059-live-integration! {:wave-sha wave-sha
                                            :require-env2-positive? req-env2?
                                            :expect-env2-emit? expect-emit?
                                            :expect-env2-pin-persist? expect-pin-persist?
                                            :expect-fleet-env2-pin-persist? expect-fleet-pin-persist?
                                            :expect-env2-pin-enforce? expect-pin-enforce?
-                                           :expect-fleet-env2-pin-enforce? expect-fleet-pin-enforce?})]
+                                           :expect-fleet-env2-pin-enforce? expect-fleet-pin-enforce?
+                                           :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth?})]
     (when out-path
       (spit out-path (:markdown-report res)))
     (println (:markdown-report res))

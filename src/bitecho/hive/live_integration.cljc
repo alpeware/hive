@@ -39,12 +39,16 @@
    When `:expect-fleet-env2-pin-persist?` is truthy (opt-in `--expect-fleet-env2-pin-persist`
    for separate full-node pin-persist shadow flip), requires `:pin-persist? true`.
    When `:expect-fleet-env2-pin-enforce?` is truthy (opt-in `--expect-fleet-env2-pin-enforce`
-   for Gate 3 enforcement), requires `:pin-enforce? true` while ALWAYS strictly holding
+   for Gate 3 enforcement), requires `:pin-enforce? true`.
+   When `:expect-fleet-pre-auth-cookie-enforce?` is truthy (opt-in `--expect-fleet-pre-auth-cookie-enforce`
+   for Gate 4 enforcement), requires `:pre-auth-cookie-enforce? true` while ALWAYS strictly holding
    cell-shadow OFF."
   [samples & [{:keys [max-epoch-skew min-relays expect-env2-emit?
-                      expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?]
+                      expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?
+                      expect-fleet-pre-auth-cookie-enforce?]
                :or {max-epoch-skew 2 min-relays 3 expect-env2-emit? false
-                    expect-fleet-env2-pin-persist? false expect-fleet-env2-pin-enforce? false}}]]
+                    expect-fleet-env2-pin-persist? false expect-fleet-env2-pin-enforce? false
+                    expect-fleet-pre-auth-cookie-enforce? false}}]]
   (let [xs (vec (or samples []))
         ok-xs (vec (filter :ok? xs))
         unreachable (vec (keep #(when-not (:ok? %) (or (:relay %) :unknown)) xs))
@@ -82,6 +86,8 @@
              (let [e2 (:envelope-v2 s)]
                (cond-> []
                  (true? (:cell-shadow-active? s)) (conj :cell-shadow-active)
+                 (and (not expect-fleet-pre-auth-cookie-enforce?) (true? (:pre-auth-cookie-enforce? s))) (conj :pre-auth-cookie-enforce-enabled)
+                 (and (true? expect-fleet-pre-auth-cookie-enforce?) (not (true? (:pre-auth-cookie-enforce? s)))) (conj :pre-auth-cookie-enforce-expected-true)
                  (and (not expect-env2-emit?) (true? (:emit-enabled? e2))) (conj :envelope-v2-emit-enabled)
                  (and (true? expect-env2-emit?) (not (true? (:emit-enabled? e2)))) (conj :envelope-v2-emit-expected-true)
                  (and (not expect-fleet-env2-pin-enforce?) (true? (:pin-enforce? e2))) (conj :envelope-v2-pin-enforce-enabled)

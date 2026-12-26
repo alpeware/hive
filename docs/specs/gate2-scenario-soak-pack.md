@@ -54,3 +54,7 @@ clojure -M -m bitecho.hive.scenarios.bip059-live-integration \
   --expect-env2-pin-enforce \
   --expect-fleet-env2-pin-enforce
 ```
+
+For Gate 4 (`--pre-auth-cookie-enforce=true` across `ns1..ns3`, while Cell-Shadow remains `:disabled`),
+add `--expect-fleet-pre-auth-cookie-enforce` (without that opt-in flag, `LIVE-INT-1` fails closed on
+any relay reporting `pre_auth_cookie_enforce=true` / `defense.phase2.enforce=true`).
