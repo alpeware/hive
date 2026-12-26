@@ -592,9 +592,9 @@
   [{:keys [chrome-bin app-url target-cid target-subnet timeout-ms]
     :or {chrome-bin "/usr/bin/google-chrome-stable"
          app-url "https://ns1.bitecho.org/app/"
-         target-cid "ddf14cc2115146667a1261632dc4a04a06ea4aac4b70969b249afc994f51896a"
-         target-subnet "bitecho.org/dev"
-         timeout-ms 25000}}]
+         target-cid "d9d2e52e93da00a6a0742613861921cb1718bd7f71a7292cc3c8505d34aa2cbc"
+         target-subnet "bitecho.org/infra"
+         timeout-ms 30000}}]
   (let [chrome-file (io/file chrome-bin)]
     (if-not (.canExecute chrome-file)
       {:ok? false :error :chrome-binary-not-found :chrome-bin chrome-bin}
@@ -648,21 +648,31 @@
                            (.buildAsync (URI/create ws-url) listener)
                            (.get 5000 TimeUnit/MILLISECONDS))
                     js-expr (str "(async () => {"
+                                 "  const consoleErrors = [];"
+                                 "  const origErr = console.error;"
+                                 "  console.error = (...args) => { consoleErrors.push(args.map(String).join(' ')); origErr.apply(console, args); };"
                                  "  const deadline = Date.now() + 14000;"
                                  "  while (Date.now() < deadline && (!window.BitechoBrowser || !window.BitechoLightNode)) {"
                                  "    await new Promise(r => setTimeout(r, 200));"
                                  "  }"
                                  "  if (!window.BitechoBrowser) return JSON.stringify({ok: false, error: 'BitechoBrowser-missing'});"
-                                 "  let st = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
-                                 "  if (!st || !st.address) {"
+                                 "  let st0 = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
+                                 "  if (!st0 || !st0.address) {"
                                  "    try { await window.BitechoBrowser.initNode({relayUrl: 'https://ns1.bitecho.org/relay/v1', relayOnly: true}); } catch (e) {}"
                                  "    await new Promise(r => setTimeout(r, 1200));"
-                                 "    st = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
                                  "  }"
                                  "  let art = null;"
                                  "  if (window.BitechoLightNode && window.BitechoLightNode.getArtifact) {"
                                  "    try { art = await window.BitechoLightNode.getArtifact({subnet: '" target-subnet "', cid: '" target-cid "', relayUrl: 'https://ns1.bitecho.org'}); } catch (e) { art = {ok: false, error: String(e)}; }"
                                  "  }"
+                                 "  let bput = null, brest = null;"
+                                 "  if (window.BitechoLightNode && window.BitechoLightNode.backupPut) {"
+                                 "    try { bput = await window.BitechoLightNode.backupPut({subnet: 'bitecho.org/welcome-01', relayUrl: 'https://ns1.bitecho.org'}); } catch (e) { bput = {ok: false, error: String(e)}; }"
+                                 "  }"
+                                 "  if (bput && bput.ok && window.BitechoLightNode.backupRestore) {"
+                                 "    try { brest = await window.BitechoLightNode.backupRestore({subnet: 'bitecho.org/welcome-01', relayUrl: 'https://ns1.bitecho.org'}); } catch (e) { brest = {ok: false, error: String(e)}; }"
+                                 "  }"
+                                 "  const st = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
                                  "  const trk = await fetch('/app/tracker/', {method: 'GET'}).then(r => r.status).catch(() => 0);"
                                  "  return JSON.stringify({"
                                  "    ok: true,"
@@ -672,9 +682,16 @@
                                  "    sig_alg: st && st.sig_alg,"
                                  "    sec_principal_id: st && st.security_flags && st.security_flags.principal_id,"
                                  "    sec_sig_alg: st && st.security_flags && st.security_flags.sig_alg,"
-                                 "    env2_emit: st && st.security_flags && st.security_flags.envelope_v2_emit,"
-                                 "    env2_pin_status: st && st.envelope_v2 && st.envelope_v2.env2_pin_status,"
+                                 "    env2_emit: st && st.security_flags && st.security_flags.env2_emit,"
+                                 "    env2_pin_status: st && st.security_flags && st.security_flags.env2_pin_status,"
                                  "    tracker_http_status: trk,"
+                                 "    console_error_count: consoleErrors.length,"
+                                 "    console_errors: consoleErrors,"
+                                 "    backup_put_ok: !!(bput && bput.ok),"
+                                 "    backup_put_cid: (bput && (bput.cid || bput.last_cid)) || null,"
+                                 "    backup_put_error: (bput && bput.error) || null,"
+                                 "    backup_restore_ok: !!(brest && brest.ok),"
+                                 "    backup_restore_error: (brest && brest.error) || null,"
                                  "    artifact: art ? {ok: !!art.ok, cid: art.cid || null, error: art.error || null, reason: art.reason || null, transport: art.transport || null, size: art.bytes ? art.bytes.length : 0} : null"
                                  "  });"
                                  "})()")
@@ -746,6 +763,7 @@
                                      (str/starts-with? (str (:sec_principal_id cdp)) "echp1")
                                      (= "mldsa65" (:sec_sig_alg cdp))
                                      (true? (get-in cdp [:artifact :ok]))
+                                     (some? (get-in cdp [:artifact :transport]))
                                      (pos? (long (or (get-in cdp [:artifact :size]) 0)))))
         ev (dg/evaluate-gate-a-v2-cutover-probe
             {:zero-flag-emit-v2? zero-flag-v2?
@@ -812,27 +830,35 @@
      :wait-zero-keystore wait-cli
      :evaluation ev}))
 
+(defn- ctl-json-ok?
+  [cli-res]
+  (and (:ok? cli-res)
+       (let [out (str/trim (str (:output cli-res)))
+             m (try (json/read-str out) (catch Exception _ nil))]
+         (and (map? m) (true? (get m "ok"))))))
+
 (defn run-s-gc-1-live-signed-tx-matrix!
-  "Executes live post-`G-A` + `GATE-C1B-LIVE` `S-GC-1` signed micro-ECH `lock-intent -> settle-intent`,
-   `bounty-create -> bounty-settle`, and `htlc-lock -> htlc-claim` (`totals_by_origin.htlc` `0 -> >=200 -> 0`)
-   transactions between Vector (`state-dir`) and Greeter (`peer-state-dir`), verifying `3/3`
-   `ns1..ns3 /statusz` `cell_shadow` parity, `settled_cells` & `nullifiers` advancement, and strict
-   `shadow-read-only` Hard Hold (`0` errors)."
-  [{:keys [light-node-cjs state-dir pass-file relay-url peer-pubkey peer-principal-id
+  "Executes live post-`G-A` + `GATE-C1B-LIVE` `S-GC-1` signed micro-ECH `lock-intent -> release-intent`,
+   `bounty-create -> bounty-settle`, `htlc-lock -> htlc-claim` (`totals_by_origin.htlc` `0 -> >=200 -> 0`),
+   and `vault-create` (`totals_by_origin.vault` `+1000`) transactions between Vector (`state-dir`) and
+   Greeter (`peer-state-dir`), verifying `3/3` `ns1..ns3 /statusz` `cell_shadow` parity, `settled_cells` &
+   `nullifiers` advancement, and strict `shadow-read-only` Hard Hold (`0` errors)."
+  [{:keys [light-node-cjs state-dir pass-file relay-url peer-principal-id auditor-pubkey
            peer-state-dir peer-pass-file peer-relay-url relays]
     :or {light-node-cjs "/home/simonpure/.local/share/bitecho/bitecho-light-node.cjs"
          state-dir "/home/simonpure/.bitecho/light-node"
          pass-file "/home/simonpure/.bitecho/keystore.pass"
          relay-url "https://ns1.bitecho.org/relay/v1"
-         peer-pubkey "302a300506032b6570032100a2858b25a34923a8302948914f9030f5fa00898212420bc785966a78c62f4949"
          peer-principal-id "echp10gzhu8083fh55efgdxr2rxstt5qa3t983xqukg66dyy9fjldmwcssggulq"
+         auditor-pubkey "302a300506032b6570032100ccc35a321c00d0f05a056228a5d0682038235aea817a4a0bd4d6c681f5c970de"
          peer-state-dir "/tmp/bitecho-greeter-node"
          peer-pass-file "/tmp/bitecho-greeter-node/keystore.pass"
          peer-relay-url "https://ns2.bitecho.org/relay/v1"
          relays default-relays}}]
   (let [t0 (System/nanoTime)
         pre (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
-        cur-ep (long (or (:epoch (first (get-in pre [:evaluation :nodes]))) 370000))
+        cur-ep (long (or (:epoch (first (get-in pre [:evaluation :nodes]))) 370670))
+        pre-origins (or (get-in pre [:evaluation :nodes 0 :origins]) {})
         ctl! (fn [& extra]
                (run-cli-cmd! (into ["node" light-node-cjs "ctl"
                                     "--state-dir" state-dir
@@ -850,18 +876,20 @@
         ts (System/currentTimeMillis)
         preimage (str "gc1-live-" ts)
         puz-hash (sha256-hex-of-str preimage)
+        patch-cid (sha256-hex-of-str (str "gc1-bounty-patch-" ts))
         htlc-pre-bytes (crypto/sha256 (.getBytes (str "htlc-live-" ts) "UTF-8"))
         htlc-pre-hex (str/lower-case (basalt/bytes->hex htlc-pre-bytes))
         htlc-hashlock (str/lower-case (basalt/bytes->hex (crypto/sha256 htlc-pre-bytes)))
         esc-id (str "esc-gc1-" ts)
         bnt-id (str "bnt-gc1-" ts)
         htlc-id (str "htlc-gc1-" ts)
+        vlt-id (str "vlt-gc1-" ts)
         lock-res (ctl! "lock-intent"
                        "--escrow-id" esc-id
-                       "--receiver" peer-pubkey
+                       "--receiver" peer-principal-id
                        "--amount" "200"
-                       "--puzzle-hash" puz-hash
-                       "--ttl-epochs" "40")
+                       "--deliverable-hash" puz-hash
+                       "--expires-epoch" (str (+ cur-ep 40)))
         htlc-l-res (ctl! "htlc-lock"
                          "--htlc-id" htlc-id
                          "--receiver" peer-principal-id
@@ -871,44 +899,82 @@
         bnt-c-res (ctl! "bounty-create"
                         "--bounty-id" bnt-id
                         "--gross-amount" "200")
-        _ (Thread/sleep 12000)
-        mid (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
-        mid-htlc (long (get-in mid [:evaluation :nodes 0 :origins "htlc"] 0))
-        rel-res (ctl! "settle-intent"
-                      "--escrow-id" esc-id
-                      "--preimage" preimage)
+        vlt-c-res (ctl! "vault-create"
+                        "--vault-id" vlt-id
+                        "--amount" "1000")
+        await-parity! (fn [pred max-attempts]
+                        (loop [attempt 1]
+                          (Thread/sleep 6000)
+                          (let [snap (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
+                                orgs (or (get-in snap [:evaluation :nodes 0 :origins]) {})]
+                            (if (or (pred orgs) (>= attempt max-attempts))
+                              snap
+                              (recur (inc attempt))))))
+        mid (await-parity!
+             (fn [orgs]
+               (and (>= (long (get orgs "htlc" 0)) (+ (long (get pre-origins "htlc" 0)) 200))
+                    (>= (long (get orgs "escrow" 0)) (+ (long (get pre-origins "escrow" 0)) 200))
+                    (>= (long (get orgs "bounty_escrow" 0)) (+ (long (get pre-origins "bounty_escrow" 0)) 200))
+                    (>= (long (get orgs "vault" 0)) (+ (long (get pre-origins "vault" 0)) 1000))))
+             7)
+        mid-origins (or (get-in mid [:evaluation :nodes 0 :origins]) {})
+        mid-htlc (long (get mid-origins "htlc" 0))
+        mid-escrow (long (get mid-origins "escrow" 0))
+        mid-bounty (long (get mid-origins "bounty_escrow" 0))
+        rel-res (peer-ctl! "release-intent"
+                           "--escrow-id" esc-id
+                           "--preimage" preimage)
         htlc-c-res (peer-ctl! "htlc-claim"
                               "--htlc-id" htlc-id
                               "--preimage" htlc-pre-hex)
         bnt-s-res (ctl! "bounty-settle"
                         "--bounty-id" bnt-id
-                        "--winner" peer-pubkey)
-        _ (Thread/sleep 12000)
-        post (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
+                        "--builder" peer-principal-id
+                        "--auditor" auditor-pubkey
+                        "--patch-cid" patch-cid)
+        post (await-parity!
+              (fn [orgs]
+                (and (<= (long (get orgs "htlc" 0)) (- mid-htlc 200))
+                     (<= (long (get orgs "escrow" 0)) (- mid-escrow 200))
+                     (<= (long (get orgs "bounty_escrow" 0)) (- mid-bounty 200))))
+              7)
+        post-origins (or (get-in post [:evaluation :nodes 0 :origins]) {})
         ok? (and (= :pass (:status pre))
                  (= :pass (:status mid))
                  (= :pass (:status post))
-                 (>= mid-htlc 200)
-                 (:ok? lock-res)
-                 (:ok? rel-res)
-                 (:ok? htlc-l-res)
-                 (:ok? htlc-c-res)
-                 (:ok? bnt-c-res)
-                 (:ok? bnt-s-res))
+                 (>= mid-htlc (+ (long (get pre-origins "htlc" 0)) 200))
+                 (<= (long (get post-origins "htlc" 0)) (- mid-htlc 200))
+                 (>= mid-escrow (+ (long (get pre-origins "escrow" 0)) 200))
+                 (<= (long (get post-origins "escrow" 0)) (- mid-escrow 200))
+                 (>= mid-bounty (+ (long (get pre-origins "bounty_escrow" 0)) 200))
+                 (<= (long (get post-origins "bounty_escrow" 0)) (- mid-bounty 200))
+                 (>= (long (get post-origins "vault" 0)) (+ (long (get pre-origins "vault" 0)) 1000))
+                 (ctl-json-ok? lock-res)
+                 (ctl-json-ok? rel-res)
+                 (ctl-json-ok? htlc-l-res)
+                 (ctl-json-ok? htlc-c-res)
+                 (ctl-json-ok? bnt-c-res)
+                 (ctl-json-ok? bnt-s-res)
+                 (ctl-json-ok? vlt-c-res))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
      :behavioral? true
      :duration-ms dur-ms
+     :origins-progression {:pre pre-origins
+                           :mid mid-origins
+                           :post post-origins}
      :mid-htlc-locked-ech mid-htlc
      :txs {:escrow-id esc-id
            :bounty-id bnt-id
            :htlc-id htlc-id
+           :vault-id vlt-id
            :lock lock-res
            :release rel-res
            :htlc-lock htlc-l-res
            :htlc-claim htlc-c-res
            :bounty-create bnt-c-res
-           :bounty-settle bnt-s-res}
+           :bounty-settle bnt-s-res
+           :vault-create vlt-c-res}
      :pre pre
      :mid mid
      :post post}))
