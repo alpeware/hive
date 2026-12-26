@@ -151,12 +151,44 @@
                          (empty? (:failed verdict))
                          (empty? (:hard-hold-violations verdict)))))))
 
+(defspec ^{:doc "Property: Option B storage-preserving genesis reset evaluator passes iff 100% of CAS blobs & signed pointers match byte-for-byte, chain epoch resets to 0 under a fresh genesis CID, light-node chain cache clears while preserving identity/petnames/keyboxes, and fails closed with counted :diagnose on any dropped pointer or stale epoch leak."}
+  prop-option-b-storage-preserving-genesis-reset-evaluator 50
+  (prop/for-all [blob-cnt (gen/choose 10 5000)
+                 ptr-cnt (gen/choose 5 200)
+                 drop-ptr? gen/boolean
+                 leak-old-epoch? gen/boolean]
+                (let [res (dg/evaluate-storage-preserving-genesis-reset
+                           {:pre-blobs-count blob-cnt
+                            :post-blobs-count blob-cnt
+                            :pre-pointers-digest "aaaa1111"
+                            :post-pointers-digest (if drop-ptr? "bbbb2222" "aaaa1111")
+                            :pointers-verified-count ptr-cnt
+                            :pre-genesis-cid "00001111"
+                            :post-genesis-cid "22223333"
+                            :post-chain-epoch (if leak-old-epoch? 369400 0)
+                            :light-node-chain-cache-cleared? (not leak-old-epoch?)
+                            :light-node-identity-and-keyboxes-preserved? true
+                            :post-reset-tx-seq0-accepted? true
+                            :rollback-under-60s-verified? true})]
+                  (if (or drop-ptr? leak-old-epoch?)
+                    (and (false? (:ok? res))
+                         (seq (:effects res))
+                         (every? #(= :diagnose (:effect %)) (:effects res)))
+                    (and (true? (:ok? res))
+                         (empty? (:issues res))
+                         (empty? (:effects res)))))))
+
 #?(:clj
    (deftest g-c1-in-memory-500-op-multi-ledger-gauntlet-test
      (testing "S-GC-3: 500-op multi-ledger Cell-Shadow gauntlet (escrows, bounties, vaults + puzzle rotation + bootstrap sunset, rollup voucher channels, mid-run snapshot re-hydration, bit-identical checkpoint digests)"
-       (let [res (runner/run-s-gc-3-model-based-gauntlet! {:seed 20261226 :ops 200})]
+       (let [res (runner/run-s-gc-3-model-based-gauntlet! {:seed 20261226 :ops 200})
+             vopr (runner/run-s-gc-3-vopr-multi-seed! {:base-seed 20261226 :seeds 12 :ops-per-seed 60})]
          (is (= :pass (:status res)) (pr-str res))
          (is (true? (:behavioral? res)))
          (is (zero? (get-in res [:summary :divergences] -1)))
          (is (zero? (get-in res [:summary :digest-mismatches] -1)))
-         (is (pos? (get-in res [:summary :rehydrations] 0)))))))
+         (is (pos? (get-in res [:summary :rehydrations] 0)))
+         (is (= :pass (:status vopr)) (pr-str vopr))
+         (is (= 12 (get-in vopr [:summary :seeds-executed])))
+         (is (zero? (get-in vopr [:summary :total-divergences] -1)))
+         (is (zero? (get-in vopr [:summary :total-digest-mismatches] -1)))))))

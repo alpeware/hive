@@ -300,3 +300,47 @@
      :missing missing
      :hard-hold-violations holds
      :effects effects}))
+
+(defn evaluate-storage-preserving-genesis-reset
+  "Pure Sans-IO evaluator for Option B (`S-GEN-STOR-1..4` — `Axiom 3257`, `Vector 2019/2020`, `Lumen 795`):
+   Verifies that a Storage-Preserving Genesis Reset preserves 100% of CAS blobs (`post >= pre > 0`)
+   and signed pointer manifest digests, domain-separates `post-genesis-cid != pre-genesis-cid`,
+   resets consensus `post-chain-epoch == 0`, clears light-node cached chain fields while preserving
+   `identity/`, `petnames`, `env2` pins & E2EE keyboxes, accepts `tx` at `seq 0`, and verifies
+   `<60s` rollback. Emits counted `:diagnose` effects on any violation (Rules 2 & 5)."
+  [{:keys [pre-blobs-count post-blobs-count pre-pointers-digest post-pointers-digest
+           pointers-verified-count pre-genesis-cid post-genesis-cid post-chain-epoch
+           light-node-chain-cache-cleared? light-node-identity-and-keyboxes-preserved?
+           post-reset-tx-seq0-accepted? rollback-under-60s-verified?]}]
+  (let [pre-b (long0 pre-blobs-count)
+        post-b (long0 post-blobs-count)
+        ptr-cnt (long0 pointers-verified-count)
+        post-ep (long (if (integer? post-chain-epoch) post-chain-epoch -1))
+        blobs-lost? (or (<= pre-b 0) (< post-b pre-b))
+        ptr-mismatch? (or (str/blank? (str pre-pointers-digest))
+                          (not= (str pre-pointers-digest) (str post-pointers-digest))
+                          (<= ptr-cnt 0))
+        same-genesis? (or (str/blank? (str post-genesis-cid))
+                          (= (str pre-genesis-cid) (str post-genesis-cid)))
+        bad-epoch? (not= 0 post-ep)
+        effects (cond-> []
+                  blobs-lost?
+                  (conj {:effect :diagnose :reason :genesis-reset-cas-blobs-lost :pre pre-b :post post-b})
+                  ptr-mismatch?
+                  (conj {:effect :diagnose :reason :genesis-reset-pointers-digest-mismatch
+                         :pre pre-pointers-digest :post post-pointers-digest :count ptr-cnt})
+                  same-genesis?
+                  (conj {:effect :diagnose :reason :genesis-reset-missing-new-genesis-cid})
+                  bad-epoch?
+                  (conj {:effect :diagnose :reason :genesis-reset-chain-epoch-not-zero :epoch post-ep})
+                  (not (true? light-node-chain-cache-cleared?))
+                  (conj {:effect :diagnose :reason :light-node-stale-chain-cache-not-cleared})
+                  (not (true? light-node-identity-and-keyboxes-preserved?))
+                  (conj {:effect :diagnose :reason :light-node-identity-or-keybox-lost})
+                  (not (true? post-reset-tx-seq0-accepted?))
+                  (conj {:effect :diagnose :reason :post-reset-tx-seq0-rejected})
+                  (not (true? rollback-under-60s-verified?))
+                  (conj {:effect :diagnose :reason :genesis-reset-rollback-unverified}))]
+    {:ok? (empty? effects)
+     :issues (mapv :reason effects)
+     :effects effects}))

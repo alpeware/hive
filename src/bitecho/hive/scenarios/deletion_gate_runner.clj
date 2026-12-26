@@ -437,14 +437,51 @@
      :skill-legacy-asset-offenders skill-offenders
      :relay-keystore-tiers ks-tiers}))
 
+(defn run-s-gc-3-vopr-multi-seed!
+  "Executes `S-GC-3` VOPR/Jepsen multi-seed parallel gauntlet across `seeds` independent PRNG
+   universes (default `1,000` seeds x `120` ops = `120,000` multi-ledger Cell-Shadow + vault
+   puzzle rotation + bootstrap sunset + snapshot strip/re-hydration + checkpoint digest transitions).
+   Asserts `0` divergences and `0` checkpoint digest mismatches across every single seed."
+  [{:keys [base-seed seeds ops-per-seed]
+    :or {base-seed 20261226 seeds 1000 ops-per-seed 120}}]
+  (let [t0 (System/nanoTime)
+        n-seeds (max 1 (long seeds))
+        n-ops (max 20 (long ops-per-seed))
+        results (vec (pmap (fn [idx]
+                             (let [sd (+ (long base-seed) (* 7919 (long idx)))
+                                   r (run-s-gc-3-model-based-gauntlet! {:seed sd :ops n-ops})]
+                               {:seed sd
+                                :status (:status r)
+                                :summary (:summary r)}))
+                           (range n-seeds)))
+        tot-div (reduce + 0 (map #(long (get-in % [:summary :divergences] 0)) results))
+        tot-dig (reduce + 0 (map #(long (get-in % [:summary :digest-mismatches] 0)) results))
+        tot-reh (reduce + 0 (map #(long (get-in % [:summary :rehydrations] 0)) results))
+        sun-cnt (count (filter #(true? (get-in % [:summary :sunset-triggered?])) results))
+        failed-seeds (vec (keep #(when (not= :pass (:status %)) (:seed %)) results))
+        ok? (and (empty? failed-seeds) (zero? tot-div) (zero? tot-dig) (= n-seeds sun-cnt))
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :behavioral? true
+     :duration-ms dur-ms
+     :summary {:seeds-executed n-seeds
+               :ops-per-seed n-ops
+               :total-ops (* n-seeds n-ops)
+               :total-divergences tot-div
+               :total-digest-mismatches tot-dig
+               :total-rehydrations tot-reh
+               :sunsets-verified sun-cnt
+               :failed-seeds failed-seeds}}))
+
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|census]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|vopr-1000|census]`"
   [& args]
   (let [cmd (or (first args) "g-c1")
         res (case cmd
               "census" (run-s-gb-1-legacy-census! {})
               "g-c1" {:s-gc-1 (run-s-gc-1-live-devnet-shadow-parity! {})
                       :s-gc-3 (run-s-gc-3-model-based-gauntlet! {:seed 20261226 :ops 500})}
+              "vopr-1000" (run-s-gc-3-vopr-multi-seed! {:base-seed 20261226 :seeds 1000 :ops-per-seed 120})
               "all" {:s-gb-1 (run-s-gb-1-legacy-census! {})
                      :s-gc-1 (run-s-gc-1-live-devnet-shadow-parity! {})
                      :s-gc-3 (run-s-gc-3-model-based-gauntlet! {:seed 20261226 :ops 500})}
