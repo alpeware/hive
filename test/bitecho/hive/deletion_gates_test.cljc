@@ -288,10 +288,24 @@
                          (seq (:issues res))
                          (every? #(= :diagnose (:effect %)) (:effects res)))))))
 
+(defspec ^{:doc "Property: Option B genesis-reset probe voucher epochs never clamp to gen-1 370k floors or underflow below 0 when current-epoch resets to 0..N."}
+  prop-probe-voucher-epochs-option-b-epoch-zero-safe 60
+  (prop/for-all [cur-ep (gen/one-of [(gen/choose -5 25)
+                                     (gen/choose 0 500000)])
+                 ttl (gen/choose 10 100)]
+                (let [{:keys [effective-epoch issued-epoch expiry-epoch]}
+                      (dg/compute-probe-voucher-epochs cur-ep ttl)
+                      clamped (max 0 (long cur-ep))]
+                  (and (= clamped effective-epoch)
+                       (<= 0 issued-epoch effective-epoch)
+                       (<= (- effective-epoch issued-epoch) 2)
+                       (= (+ clamped ttl) expiry-epoch)
+                       (> expiry-epoch effective-epoch)))))
+
 #?(:clj
    (deftest deletion-gate-runner-cli-inventory-test
      (testing "Rule 6 automated CLI verb inventory for deletion-gate-runner"
-       (is (= #{"all" "census" "g-a" "g-b1-b2" "g-c1" "g-c1-live-tx" "g-c2a" "g-d" "s-gen-stor" "vopr-1000"}
+       (is (= #{"all" "census" "g-a" "g-b1-b2" "g-b3" "g-c1" "g-c1-live-tx" "g-c2a" "g-d" "s-gen-stor" "vopr-1000"}
               (set runner/cli-command-inventory))))))
 
 #?(:clj

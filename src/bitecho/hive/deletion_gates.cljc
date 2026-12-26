@@ -473,6 +473,20 @@
      :issues (mapv :reason effects)
      :effects effects}))
 
+(defn compute-probe-voucher-epochs
+  "Pure Sans-IO Option B epoch-0-safe voucher window calculator for live probes.
+   Clamps `cur-ep` at `>= 0` (never clamping to gen-1 `370k` epoch floors) and ensures
+   `0 <= issued-epoch <= effective-epoch < expiry-epoch` even immediately after an
+   Option B genesis reset (`epoch == 0..2`)."
+  ([cur-ep]
+   (compute-probe-voucher-epochs cur-ep 40))
+  ([cur-ep ttl-epochs]
+   (let [ep (max 0 (long (if (integer? cur-ep) cur-ep 0)))
+         ttl (max 1 (long (if (integer? ttl-epochs) ttl-epochs 40)))]
+     {:effective-epoch ep
+      :issued-epoch (max 0 (- ep 2))
+      :expiry-epoch (+ ep ttl)})))
+
 (defn evaluate-gate-b3-pqc-genesis-key-migration-probe
   "Pure Sans-IO evaluator for Gate `G-B3` (`Axiom 3278` PQC-Only `302a30 -> echp1` Key Migration):
    Verifies `0` unmigrated legacy `302a30...` genesis/quorum/validator authority roots remain,

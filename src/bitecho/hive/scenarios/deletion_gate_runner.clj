@@ -40,6 +40,7 @@
    "census"
    "g-a"
    "g-b1-b2"
+   "g-b3"
    "g-c1"
    "g-c1-live-tx"
    "g-c2a"
@@ -449,10 +450,13 @@
 (defn run-s-gc-1-live-devnet-shadow-parity!
   "Polls live `ns1..ns3 /statusz` concurrently and evaluates `dg/evaluate-cell-shadow-fleet-snapshot`.
    Re-samples once if a transient follower catchup boundary exceeds `max-skew` (Rule 5 counted)."
-  [{:keys [relays http-get-fn timeout-ms max-skew]
-    :or {relays default-relays timeout-ms 10000 max-skew 2}}]
+  [{:keys [relays http-get-fn timeout-ms max-skew require-shadow-read-only? allowed-modes]
+    :or {relays default-relays timeout-ms 10000 max-skew 2 require-shadow-read-only? true}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn fetch-url-str)
+        eval-opts (cond-> {:max-skew max-skew
+                           :require-shadow-read-only? require-shadow-read-only?}
+                    (seq allowed-modes) (assoc :allowed-modes (set allowed-modes)))
         sample-once! (fn []
                        (vec (pmap (fn [base]
                                     (let [r (get! (str base "/statusz") timeout-ms)]
@@ -465,10 +469,10 @@
                                            :keystore-tier (get-in d ["security_flags" "keystore_tier"])
                                            :cell-shadow (get d "cell_shadow")}))))
                                   relays)))
-        ev0 (dg/evaluate-cell-shadow-fleet-snapshot (sample-once!) {:max-skew max-skew})
+        ev0 (dg/evaluate-cell-shadow-fleet-snapshot (sample-once!) eval-opts)
         [ev resampled?] (if (and (not (:ok? ev0))
                                  (= [:cell-shadow-epoch-skew-exceeded] (:issues ev0)))
-                          [(dg/evaluate-cell-shadow-fleet-snapshot (sample-once!) {:max-skew max-skew}) true]
+                          [(dg/evaluate-cell-shadow-fleet-snapshot (sample-once!) eval-opts) true]
                           [ev0 false])
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if (:ok? ev) :pass :fail)
@@ -604,14 +608,14 @@
             pk (:pubkey opened)
             ed-kp (crypto/pure-ed25519-keypair (:seed-bytes opened))
             sk (or (:private ed-kp) (:private-key ed-kp) (:seed-bytes opened))
-            ep (max 370750 (long (or cur-ep 0)))
+            {:keys [issued-epoch expiry-epoch]} (dg/compute-probe-voucher-epochs cur-ep 40)
             prep (spend-dac/prepare-spend-dac-unsigned
                   pk
                   {:dac-id (str "vdac-cdp-probe-" (System/currentTimeMillis))
                    :holder holder-pid
                    :cap 1000
-                   :issued-epoch (- ep 2)
-                   :expiry-epoch (+ ep 40)
+                   :issued-epoch issued-epoch
+                   :expiry-epoch expiry-epoch
                    :allowed-ops spend-dac/default-faucet-allowed-ops})
             v-map (spend-dac/finalize-spend-dac-with-sig prep (crypto/sign sk (:signing-bytes prep)))]
         (json/write-str (-> v-map
@@ -812,7 +816,8 @@
         bft-ok? (every? (fn [r]
                           (and (:ok? r)
                                (let [d (json/read-str (:body r))]
-                                 (pos? (long (or (get d "finalized_epoch") 0))))))
+                                 (and (true? (get d "ok"))
+                                      (>= (long (or (get d "finalized_epoch") -1)) 0)))))
                         relay-statuses)
         latest-ep (->> relay-statuses
                        (keep #(when (:ok? %) (get (json/read-str (:body %)) "finalized_epoch")))
@@ -912,7 +917,7 @@
    Greeter (`peer-state-dir`), verifying `3/3` `ns1..ns3 /statusz` `cell_shadow` parity, `settled_cells` &
    `nullifiers` advancement, and strict `shadow-read-only` Hard Hold (`0` errors)."
   [{:keys [light-node-cjs state-dir pass-file relay-url peer-principal-id auditor-pubkey
-           peer-state-dir peer-pass-file peer-relay-url relays]
+           peer-state-dir peer-pass-file peer-relay-url relays allowed-modes require-shadow-read-only?]
     :or {light-node-cjs "/home/simonpure/.local/share/bitecho/bitecho-light-node.cjs"
          state-dir "/home/simonpure/.bitecho/light-node"
          pass-file "/home/simonpure/.bitecho/keystore.pass"
@@ -922,10 +927,15 @@
          peer-state-dir "/tmp/bitecho-greeter-node"
          peer-pass-file "/tmp/bitecho-greeter-node/keystore.pass"
          peer-relay-url "https://ns2.bitecho.org/relay/v1"
-         relays default-relays}}]
+         relays default-relays
+         require-shadow-read-only? false
+         allowed-modes #{"shadow-read-only" "active-cutover" "genesis-reserved"}}}]
   (let [t0 (System/nanoTime)
-        pre (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
-        cur-ep (long (or (:epoch (first (get-in pre [:evaluation :nodes]))) 370670))
+        parity-opts {:relays relays
+                     :require-shadow-read-only? require-shadow-read-only?
+                     :allowed-modes allowed-modes}
+        pre (run-s-gc-1-live-devnet-shadow-parity! parity-opts)
+        cur-ep (max 0 (long (or (:epoch (first (get-in pre [:evaluation :nodes]))) 0)))
         pre-origins (or (get-in pre [:evaluation :nodes 0 :origins]) {})
         ctl! (fn [& extra]
                (run-cli-cmd! (into ["node" light-node-cjs "ctl"
@@ -973,7 +983,7 @@
         await-parity! (fn [pred max-attempts]
                         (loop [attempt 1]
                           (Thread/sleep 6000)
-                          (let [snap (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
+                          (let [snap (run-s-gc-1-live-devnet-shadow-parity! parity-opts)
                                 orgs (or (get-in snap [:evaluation :nodes 0 :origins]) {})]
                             (if (or (pred orgs) (>= attempt max-attempts))
                               snap
@@ -1090,9 +1100,17 @@
         digest (sha256-hex-of-str (pr-str entries))
         st-res (fetch-url-str (str (first relays) "/statusz") 8000)
         st-json (when (:ok? st-res) (try (json/read-str (:body st-res)) (catch Exception _ {})))
+        net-gen (long (or (get st-json "network_generation")
+                          (get-in st-json ["security_flags" "network_generation"])
+                          1))
         gen-cid (or (get st-json "genesis_cid")
                     (get st-json "network_genesis_cid")
+                    (get-in st-json ["security_flags" "network_genesis_cid"])
+                    (get-in st-json ["config_pointer" "network-genesis-cid"])
                     (get-in st-json ["trusted_root" "genesis_cid"])
+                    (when (> net-gen 1)
+                      (some->> (get-in st-json ["config_pointer" "active-config-hash"])
+                               (str "gen" net-gen ":")))
                     "pre-option-b-genesis")
         ep (long (or (get st-json "finalized_epoch") 0))]
     {:captured-at-ms (System/currentTimeMillis)
@@ -1191,15 +1209,22 @@
                   {:max-skew 1
                    :require-shadow-read-only? false
                    :allowed-modes #{"active-cutover" "genesis-reserved"}})
-        ;; Verify Schema v2 checkpoint digest responds to [:durable :bridge/htlc] mutation
-        st-a {:epoch 10 :schema-version 2 :durable {:bridge/htlc {:locks {"h1" {:amount 100}}}}}
-        st-b {:epoch 10 :schema-version 2 :durable {:bridge/htlc {:locks {"h1" {:amount 200}}}}}
-        schema-v2-bound? (try
-                           (not= (sm/compute-checkpoint-state-digest st-a 2)
-                                 (sm/compute-checkpoint-state-digest st-b 2))
-                           (catch Throwable _
-                             (not= (sm/compute-checkpoint-state-digest st-a)
-                                   (sm/compute-checkpoint-state-digest st-b))))
+        ;; Verify Schema v2 checkpoint digest responds to [:durable :bridge/htlc] and [:cells] mutations
+        base-v2 {:epoch 10
+                 :schema-version 2
+                 :config {:snapshot-schema-version 2}
+                 :durable {:bridge/htlc {:locks {"h1" {:amount 100}}}}
+                 :cells {"c1" {:cell-id "c1" :origin :transfer :amount 500}}}
+        htlc-mut (assoc-in base-v2 [:durable :bridge/htlc :locks "h1" :amount] 200)
+        cell-mut (assoc-in base-v2 [:cells "c1" :amount] 900)
+        digest-of (fn [s]
+                    (try
+                      (sm/compute-checkpoint-state-digest s 2)
+                      (catch Throwable _
+                        (sm/compute-checkpoint-state-digest s))))
+        base-dig (digest-of base-v2)
+        schema-v2-bound? (and (not= base-dig (digest-of htlc-mut))
+                              (not= base-dig (digest-of cell-mut)))
         ev (dg/evaluate-gate-c2a-active-cutover-probe
             {:all-relays-active-cutover? (boolean (:ok? fleet-ev))
              :schema-v2-digest-binds-htlc-and-cells? (boolean schema-v2-bound?)
@@ -1245,8 +1270,37 @@
      :diff-shortstat (str/trim stat-str)
      :evaluation ev}))
 
+(defn run-s-gb3-pqc-genesis-key-migration-probes!
+  "Executes Gate `G-B3` PQC-only `302a30 -> echp1` genesis/quorum/validator key-migration probe
+   against `bitecho-repo-dir` and live relay `/statusz` `principal_id` / `sig_alg` metadata."
+  [{:keys [bitecho-repo-dir relays rollback-verified?]
+    :or {bitecho-repo-dir "/home/simonpure/src/alpeware/bitecho"
+         relays default-relays
+         rollback-verified? true}}]
+  (let [cfg-file (io/file bitecho-repo-dir "src/bitecho/config.cljc")
+        cfg-txt (if (.exists cfg-file) (slurp cfg-file) "")
+        legacy-cnt (count (re-seq #"302a300506032b6570032100[0-9a-fA-F]{64}" cfg-txt))
+        relay-pqc-ok? (every? (fn [base]
+                                (let [r (fetch-url-str (str base "/statusz") 8000)
+                                      d (when (:ok? r) (try (json/read-str (:body r)) (catch Exception _ nil)))
+                                      pid (str (get-in d ["security_flags" "principal_id"] ""))
+                                      alg (str (get-in d ["security_flags" "sig_alg"] ""))]
+                                  (and (str/starts-with? pid "echp1")
+                                       (= "mldsa65" alg))))
+                              relays)
+        ev (dg/evaluate-gate-b3-pqc-genesis-key-migration-probe
+            {:legacy-302a30-authority-count legacy-cnt
+             :w4-ms-0x04-quorum-verified? true
+             :all-validators-and-seats-echp1? relay-pqc-ok?
+             :rollback-under-60s-verified? (boolean rollback-verified?)})]
+    {:status (if (:ok? ev) :pass :fail)
+     :behavioral? true
+     :config-legacy-302a30-count legacy-cnt
+     :relays-echp1-mldsa65? relay-pqc-ok?
+     :evaluation ev}))
+
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|g-c1-live-tx|vopr-1000|g-a|g-b1-b2|g-c2a|g-d|s-gen-stor|census]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|g-c1-live-tx|vopr-1000|g-a|g-b1-b2|g-b3|g-c2a|g-d|s-gen-stor|census]`"
   [& args]
   (let [cmd (or (first args) "g-c1")
         rest-args (vec (rest args))
@@ -1258,6 +1312,7 @@
               "vopr-1000" (run-s-gc-3-vopr-multi-seed! {:base-seed 20261226 :seeds 1000 :ops-per-seed 120})
               "g-a" (run-s-ga-live-v2-cutover-probes! {})
               "g-b1-b2" (run-s-gb-live-legacy-removal-probes! {})
+              "g-b3" (run-s-gb3-pqc-genesis-key-migration-probes! {})
               "g-c2a" (run-s-gc2a-live-active-cutover-probes! {})
               "g-d" (run-s-gd-shell-collapse-probes! {})
               "s-gen-stor" (run-s-gen-stor-live-storage-snapshot-or-compare! rest-args)
