@@ -58,7 +58,7 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest prop-g2-sim-2-alias-and-d5-matrix-test
-  (testing "G2-SIM-2: Findings A (full-node/light-node/browser rotated alias correlation) + B (D5 mixed-subnet gossip allowance vs unicast downgrade detection) + Authenticate-Before-Pin"
+  (testing "G2-SIM-2 (Wave 49 post-D5 deletion): Findings A (full-node/light-node/browser rotated alias correlation) + D5 hard-deletion (BOTH v1 gossip and v1 unicast from pinned v2 peer trigger downgrade detection; mixed_subnet_v1_gossip_allowed == 0) + Authenticate-Before-Pin"
     (let [res (tc/quick-check
                80
                (prop/for-all [unauth-v2-pins (gen/frequency [[3 (gen/return 0)] [1 (gen/return 1)]])
@@ -66,8 +66,8 @@
                               fn-unicast-dg (gen/frequency [[3 (gen/choose 1 2)] [1 (gen/return 0)]])
                               ln-unicast-dg (gen/frequency [[3 (gen/choose 1 2)] [1 (gen/return 0)]])
                               br-unicast-dg (gen/frequency [[3 (gen/choose 1 2)] [1 (gen/return 0)]])
-                              d5-gossip-dg (gen/frequency [[3 (gen/return 0)] [1 (gen/return 1)]])
-                              d5-gossip-counted (gen/frequency [[3 (gen/choose 1 2)] [1 (gen/return 0)]])]
+                              d5-gossip-dg (gen/frequency [[3 (gen/choose 1 2)] [1 (gen/return 0)]])
+                              d5-gossip-counted (gen/frequency [[3 (gen/return 0)] [1 (gen/choose 1 2)]])]
                              (let [ev (g2/evaluate-alias-and-d5-matrix
                                        {:unauth-v2-pins unauth-v2-pins
                                         :unauth-v1-downgrades unauth-v1-downgrades
@@ -85,8 +85,8 @@
                                                      (pos? fn-unicast-dg)
                                                      (pos? ln-unicast-dg)
                                                      (pos? br-unicast-dg)
-                                                     (zero? d5-gossip-dg)
-                                                     (pos? d5-gossip-counted))]
+                                                     (pos? d5-gossip-dg)
+                                                     (zero? d5-gossip-counted))]
                                (= expected-ok? (:ok? ev))))
                :seed 2026122511)]
       (is (:pass? res) (pr-str res)))))
@@ -198,11 +198,11 @@
       (is (:pass? res) (pr-str res)))))
 
 (deftest prop-g2-live-2-positive-and-negative-downgrade-probe-test
-  (testing "G2-LIVE-2: Ephemeral rotated probe must trigger >= +1 downgrade on unicast v1 with matching 16-char hash, +0 on D5 gossip, and 0 unexpected downgrades on real peers"
+  (testing "G2-LIVE-2 (Wave 49 post-D5 deletion): Ephemeral rotated probe must trigger >= +1 downgrade on BOTH v1 gossip and v1 unicast with matching 16-char hash, and 0 unexpected downgrades on real peers"
     (let [res (tc/quick-check
                80
                (prop/for-all [rx-v2-delta (gen/frequency [[3 (gen/choose 1 3)] [1 (gen/return 0)]])
-                              d5-gossip-dg-delta (gen/frequency [[3 (gen/return 0)] [1 (gen/return 1)]])
+                              d5-gossip-dg-delta (gen/frequency [[3 (gen/choose 1 2)] [1 (gen/return 0)]])
                               unicast-dg-delta (gen/frequency [[3 (gen/choose 1 2)] [1 (gen/return 0)]])
                               hash-matches? (gen/frequency [[3 (gen/return true)] [1 (gen/return false)]])
                               legit-peer-dg (gen/frequency [[3 (gen/return 0)] [1 (gen/return 1)]])]
@@ -216,7 +216,7 @@
                                         :observed-last-downgrade-peer-hash got-hash
                                         :legitimate-peers-downgrade-delta legit-peer-dg})
                                    expected-ok? (and (pos? rx-v2-delta)
-                                                     (zero? d5-gossip-dg-delta)
+                                                     (pos? d5-gossip-dg-delta)
                                                      (pos? unicast-dg-delta)
                                                      hash-matches?
                                                      (zero? legit-peer-dg))]

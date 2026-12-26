@@ -237,7 +237,7 @@
                      (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload inner-unicast) 100 "devnet.bitecho.org")
         wire-bcast (fressian/encode-wire env-bcast)
         wire-unicast (fressian/encode-wire env-unicast)
-        shadowed-ok? (false? (env2/v1-mixed-subnet-gossip-frame? {:type :broadcast :bitecho/type :rpc-req}))
+        d5-deleted-ok? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'v1-mixed-subnet-gossip-frame?))
         ;; 2. Full-Node (`server-shared` + `relay`)
         fn-pol (server-shared/resolve-server-shadow-pin-policy
                 {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}
@@ -279,17 +279,20 @@
                   br-node1 (assoc env-unicast :sender (:spki-hex seat)) :v1
                   core-mesh/record-shadow-pin-observation {:authenticated? true})
         br-c2 (browser/build-browser-env2-counters (:light-state br-node2))
+        fn-bcast-dg (long (get fn-bcast-stz "env2_would_reject_downgrade_count" 0))
+        ln-bcast-dg (long (get ln-e2-1 "env2_would_reject_downgrade_count" 0))
+        br-bcast-dg (long (get br-c1 "env2_would_reject_downgrade_count" 0))
         verdict (g2/evaluate-alias-and-d5-matrix
-                 {:unauth-v2-pins (if shadowed-ok? unauth-v2-pins 1)
+                 {:unauth-v2-pins (if d5-deleted-ok? unauth-v2-pins 1)
                   :unauth-v1-downgrades unauth-v1-dg
-                  :shells {:full-node {:rotated-unicast-downgrades (long (get fn-uni-stz "env2_would_reject_downgrade_count" 0))
-                                       :d5-mixed-gossip-downgrades (long (get fn-bcast-stz "env2_would_reject_downgrade_count" 0))
+                  :shells {:full-node {:rotated-unicast-downgrades (- (long (get fn-uni-stz "env2_would_reject_downgrade_count" 0)) fn-bcast-dg)
+                                       :d5-mixed-gossip-downgrades fn-bcast-dg
                                        :d5-mixed-gossip-observed (long (get fn-bcast-stz "env2_mixed_subnet_v1_gossip_allowed_count" 0))}
-                           :light-node {:rotated-unicast-downgrades (long (get ln-e2-2 "env2_would_reject_downgrade_count" 0))
-                                        :d5-mixed-gossip-downgrades (long (get ln-e2-1 "env2_would_reject_downgrade_count" 0))
+                           :light-node {:rotated-unicast-downgrades (- (long (get ln-e2-2 "env2_would_reject_downgrade_count" 0)) ln-bcast-dg)
+                                        :d5-mixed-gossip-downgrades ln-bcast-dg
                                         :d5-mixed-gossip-observed (long (get ln-e2-1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}
-                           :browser {:rotated-unicast-downgrades (long (get br-c2 "env2_would_reject_downgrade_count" 0))
-                                     :d5-mixed-gossip-downgrades (long (get br-c1 "env2_would_reject_downgrade_count" 0))
+                           :browser {:rotated-unicast-downgrades (- (long (get br-c2 "env2_would_reject_downgrade_count" 0)) br-bcast-dg)
+                                     :d5-mixed-gossip-downgrades br-bcast-dg
                                      :d5-mixed-gossip-observed (long (get br-c1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}}})
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if (:ok? verdict) :pass :fail)

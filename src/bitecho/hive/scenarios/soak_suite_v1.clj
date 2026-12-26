@@ -260,7 +260,8 @@
         mix1-ok? (and (= 12 (count gv-results))
                       (every? :ok? gv-results)
                       (= :v2 (env2/select-outbound-wire-version st-ns3 {:family :rpc/call :peer-id (:pid ns3)}))
-                      (= :v1 (env2/select-outbound-wire-version st-ns3 {:family :rpc/call :peer-id (:pid node1)})))
+                      (= :v2 (env2/select-outbound-wire-version st-ns3 {:family :rpc/call :peer-id (:pid node1)}))
+                      (= :v1 (env2/select-outbound-wire-version (assoc st-ns3 :emit-v2? false) {:family :rpc/call :peer-id (:pid ns3)})))
 
         ;; S5-MIX-2: 100 forged v2 (no poison) + Alias-Closure downgrade ban + 5,000 Sybil flood
         [st-forged forged-fx]
@@ -364,7 +365,7 @@
                        st-ns2 {:family :gossip/msg
                                :subnet-subscriber-ids [(:pid ns3) (:pid ns2)]})
         [st-unpin unpin-fx] (env2/apply-unpin-epoch st-ns2 122)
-        mix5-ok? (and (= :v1 gossip-mixed)
+        mix5-ok? (and (= :v2 gossip-mixed)
                       (= :v2 gossip-all-v2)
                       (nil? (env2/peer-pin-version st-unpin (:pid ns3)))
                       (nil? (env2/peer-pin-version st-unpin (:pid ns2) alias-reg))
@@ -1280,12 +1281,14 @@
           n1-ok? (and (some? unwrapped-v1)
                       (= :rpc-req (:type unwrapped-v1))
                       (= ed-pub-hex (:sender unwrapped-v1)))
-          ;; 4. Mixed-subnet gossip v1 downgrade safety
+          ;; 4. Wave 49 post-D5 deletion: emit-v2? true unconditionally selects :v2; emit-v2? false selects :v1
           mixed-sel (env2/select-outbound-wire-version
                      st-cap {:family :gossip/msg :subnet-subscriber-ids ["ns1" "legacy-v1-peer"]})
           pure-sel (env2/select-outbound-wire-version
                     st-cap {:family :gossip/msg :subnet-subscriber-ids ["ns1"]})
-          mixed-ok? (and (= :v1 mixed-sel) (= :v2 pure-sel))
+          off-sel (env2/select-outbound-wire-version
+                   (assoc st-cap :emit-v2? false) {:family :gossip/msg :subnet-subscriber-ids ["ns1"]})
+          mixed-ok? (and (= :v2 mixed-sel) (= :v2 pure-sel) (= :v1 off-sel))
           ;; 5. Naive Fressian backref wire bytes fail closed on v2 decoder
           bad-backref (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-wire v2-env) {:net-uri net-uri})
           backref-ok? (and (false? (:ok? bad-backref))
@@ -1702,7 +1705,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.14"
+    {:suite-version "soak-suite-v1.15"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet

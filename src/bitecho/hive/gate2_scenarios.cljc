@@ -62,13 +62,13 @@
      :breaches breaches}))
 
 (defn evaluate-alias-and-d5-matrix
-  "Pure evaluator for `G2-SIM-2` (Lumen S4 + Vector `seq 1937` Findings A & B):
+  "Pure evaluator for `G2-SIM-2` (Wave 49 post-D5 deletion):
    Verifies across all 3 shells (`:full-node`, `:light-node`, `:browser`):
    - Authenticate-Before-Pin: `unauth-v2-pins == 0` and `unauth-v1-downgrades == 0`;
    - Finding A: rotated ML-DSA-65 (`echp1...`) `:v 2` pin + rotated/classical (`302a30...` /
      `64-hex` / `ech1`) unicast/control `:v 1` frame positively increments downgrade count (`> 0`);
-   - Finding B: `D5` mixed-subnet `:v 1` gossip/broadcast from a pinned `:v 2` peer produces
-     `0` downgrades while emitting a positive counted observation (`Rule 5`, zero silent ignore)."
+   - Wave 49 `D5` hard-deletion: `:v 1` gossip/broadcast from a pinned `:v 2` peer ALSO positively
+     increments downgrade count (`> 0`) while `mixed_subnet_v1_gossip_allowed_count` remains `0`."
   [{:keys [unauth-v2-pins unauth-v1-downgrades shells]}]
   (let [u-v2 (long (or unauth-v2-pins -1))
         u-v1 (long (or unauth-v1-downgrades -1))
@@ -79,13 +79,13 @@
               (map (fn [sk]
                      (let [m (get sh-map sk)
                            uni-dg (long (or (:rotated-unicast-downgrades m) 0))
-                           d5-dg (long (or (:d5-mixed-gossip-downgrades m) -1))
-                           d5-obs (long (or (:d5-mixed-gossip-observed m) 0))
+                           d5-dg (long (or (:d5-mixed-gossip-downgrades m) 0))
+                           d5-obs (long (or (:d5-mixed-gossip-observed m) -1))
                            issues (cond-> []
                                     (not (map? m)) (conj :missing-shell-sample)
                                     (<= uni-dg 0) (conj :finding-a-rotated-unicast-downgrade-missed)
-                                    (not (zero? d5-dg)) (conj :finding-b-d5-mixed-gossip-false-downgrade)
-                                    (<= d5-obs 0) (conj :rule5-d5-mixed-gossip-uncounted))]
+                                    (<= d5-dg 0) (conj :wave49-d5-gossip-downgrade-missed)
+                                    (not (zero? d5-obs)) (conj :wave49-d5-mixed-gossip-exemption-not-deleted))]
                        [sk {:ok? (empty? issues)
                             :issues issues}]))
                    req-shells))
@@ -209,10 +209,10 @@
          [(diag-effect :unknown-lifecycle-event {:event-type type})]]))))
 
 (defn evaluate-live-downgrade-probe
-  "Pure evaluator for `G2-LIVE-2`:
+  "Pure evaluator for `G2-LIVE-2` (Wave 49 post-D5 deletion):
    Requires ephemeral throwaway rotated test keypair to prove:
    - `:v 2` pin reception (`ephemeral-v2-rx-delta > 0`),
-   - `0` downgrade on `D5` mixed-subnet `:v 1` gossip (`ephemeral-d5-gossip-downgrade-delta == 0`),
+   - positive `>= +1` downgrade detection on `:v 1` gossip (`ephemeral-d5-gossip-downgrade-delta > 0`),
    - positive `>= +1` downgrade detection on rotated-alias unicast `:v 1`
      (`ephemeral-unicast-downgrade-delta > 0`) with 16-char `observed-last-downgrade-peer-hash`
      matching `expected-peer-hash`, AND
@@ -221,7 +221,7 @@
            ephemeral-unicast-downgrade-delta expected-peer-hash
            observed-last-downgrade-peer-hash legitimate-peers-downgrade-delta]}]
   (let [rx-d (long (or ephemeral-v2-rx-delta 0))
-        d5-d (long (or ephemeral-d5-gossip-downgrade-delta -1))
+        d5-d (long (or ephemeral-d5-gossip-downgrade-delta 0))
         uni-d (long (or ephemeral-unicast-downgrade-delta 0))
         leg-d (long (or legitimate-peers-downgrade-delta -1))
         exp-h (when (string? expected-peer-hash) (str/lower-case (str/trim expected-peer-hash)))
@@ -230,7 +230,7 @@
         hash-ok? (boolean (and exp-h (= 16 (count exp-h)) (= exp-h obs-h)))
         breaches (cond-> []
                    (<= rx-d 0) (conj :ephemeral-v2-pin-not-observed)
-                   (not (zero? d5-d)) (conj :ephemeral-d5-gossip-triggered-false-downgrade)
+                   (<= d5-d 0) (conj :ephemeral-d5-gossip-downgrade-not-detected)
                    (<= uni-d 0) (conj :ephemeral-unicast-downgrade-not-detected)
                    (not hash-ok?) (conj :downgrade-peer-hash-mismatch)
                    (not (zero? leg-d)) (conj :legitimate-peer-false-downgrade))]
