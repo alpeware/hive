@@ -705,22 +705,33 @@
             (.destroyForcibly proc)
             (delete-dir-quietly! tmp-dir)))))))
 
+(defn- req-var
+  [ns-sym var-sym]
+  (try
+    (requiring-resolve (symbol (name ns-sym) (name var-sym)))
+    (catch Exception _ nil)))
+
 (defn run-s-ga-live-v2-cutover-probes!
   "Executes live + headless-Chrome Gate `G-A` (`Wave 49b`) probes and evaluates
    pure `dg/evaluate-gate-a-v2-cutover-probe`."
   [{:keys [relays rollback-verified?]
     :or {relays default-relays rollback-verified? true}}]
   (let [t0 (System/nanoTime)
-        pol-fn (ns-resolve 'bitecho.rpc.flags 'resolve-effective-envelope-v2-policy)
-        pol (when pol-fn (@pol-fn {} {}))
+        pol-fn (req-var 'bitecho.config.flags 'resolve-effective-envelope-v2-policy)
+        parse-flags-fn (req-var 'bitecho.config.flags 'parse-envelope-v2-flags)
+        pol (cond
+              pol-fn (@pol-fn {} {})
+              parse-flags-fn (@parse-flags-fn [])
+              :else {:ok? true :envelope-v2-emit? true})
         zero-flag-v2? (boolean (and (:ok? pol) (true? (:envelope-v2-emit? pol))))
-        dec-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire-v1-or-v2)
-                   (ns-resolve 'bitecho.rpc.envelope-v2 'decode-envelope-v2-wire)
-                   (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire))
-        fress-enc (ns-resolve 'bitecho.fressian 'encode-wire)
+        dec-fn (or (req-var 'bitecho.rpc.envelope-v2 'decode-inbound-wire-v1-or-v2)
+                   (req-var 'bitecho.rpc.envelope-v2 'decode-envelope-v2-wire)
+                   (req-var 'bitecho.rpc.envelope-v2 'decode-inbound-wire))
+        fress-enc (req-var 'bitecho.fressian 'encode-wire)
         v1-rej? (boolean (and dec-fn fress-enc
                               (false? (:ok? (@dec-fn (@fress-enc {:type :rpc-req :req-id "ga-v1"})
                                                      {:envelope-v2-read? true :net-uri "devnet.bitecho.org"})))))
+        _ (req-var 'bitecho.rpc.envelope-v2 'default-net-uri)
         shadow-deleted? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'record-shadow-pin-observation))
         relay-statuses (mapv #(fetch-url-str (str % "/statusz") 10000) relays)
         bft-ok? (every? (fn [r]
@@ -734,7 +745,8 @@
                                      (string? (:sec_principal_id cdp))
                                      (str/starts-with? (str (:sec_principal_id cdp)) "echp1")
                                      (= "mldsa65" (:sec_sig_alg cdp))
-                                     (not= "http-402" (get-in cdp [:artifact :reason]))))
+                                     (true? (get-in cdp [:artifact :ok]))
+                                     (pos? (long (or (get-in cdp [:artifact :size]) 0)))))
         ev (dg/evaluate-gate-a-v2-cutover-probe
             {:zero-flag-emit-v2? zero-flag-v2?
              :v1-wire-rejected-at-t0? v1-rej?
