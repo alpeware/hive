@@ -22,7 +22,19 @@
          :required-scenarios [:s-ga-1 :s-ga-2 :s-ga-3 :s-ga-4 :s-ga-5 :s-ga-6]}
    :g-b1-b2 {:id :g-b1-b2
              :title "Legacy Web Assets (legacy.{html,js}) & Pre-13-Verb CLI / Keystore Shims Deletion"
-             :required-scenarios [:s-gb-1 :s-gb-2 :s-gb-3]}})
+             :required-scenarios [:s-gb-1 :s-gb-2 :s-gb-3]}
+   :g-c2a {:id :g-c2a
+           :title "Active Cell Write Cutover + Option B Storage-Preserving Genesis Reset (Axiom 3276/3277)"
+           :required-scenarios [:s-gc2a-1 :s-gc2a-2 :s-gc2a-3 :s-gen-stor-1 :s-gen-stor-2 :s-gen-stor-3 :s-gen-stor-4]}
+   :g-c2b {:id :g-c2b
+           :title "Five Legacy Ledger Deletion Post-Active-Cutover Soak (Axiom 3276)"
+           :required-scenarios [:s-gc2b-1 :s-gc2b-2 :s-gc2b-3]}
+   :g-d {:id :g-d
+         :title "Mechanical Shell Collapse (Zero New Atoms, Net Negative LOC, CLI & Soak Parity — Axiom 3276)"
+         :required-scenarios [:s-gd-1 :s-gd-2 :s-gd-3]}
+   :g-b3 {:id :g-b3
+          :title "PQC-Only Genesis Key Migration (302a30 -> echp1 across Genesis/Quorum/Validators — Axiom 3278)"
+          :required-scenarios [:s-gb3-1 :s-gb3-2 :s-gb3-3]}})
 
 (def forbidden-cell-shadow-modes
   "Write-cutover modes strictly HELD OFF until explicit Simon Paramount GO (`G-C2a`)."
@@ -68,18 +80,21 @@
 
 (defn evaluate-cell-shadow-fleet-snapshot
   "Purely verifies cross-relay `cell_shadow` parity, zero error counters, and strict
-   enforcement of the Cell-Shadow write-cutover Hard Hold (`mode == \"shadow-read-only\"`).
+   enforcement of the Cell-Shadow mode (`mode == \"shadow-read-only\"` by default, or
+   explicit `allowed-modes` when `G-C2a` active write cutover is authorized).
    Returns `{:ok? bool :hard-hold-violations [...] :issues [...] :effects [...]}`."
   ([samples]
    (evaluate-cell-shadow-fleet-snapshot samples nil))
-  ([samples {:keys [max-skew require-shadow-read-only?]
+  ([samples {:keys [max-skew require-shadow-read-only? allowed-modes]
              :or {max-skew 1 require-shadow-read-only? true}}]
    (if (empty? samples)
      {:ok? false
       :hard-hold-violations []
       :issues [:empty-fleet-samples]
       :effects [{:effect :diagnose :reason :cell-shadow-empty-fleet-samples}]}
-     (let [per-node
+     (let [explicit-allowed (when (seq allowed-modes)
+                              (into #{} (map #(-> (str %) str/trim str/lower-case)) allowed-modes))
+           per-node
            (mapv (fn [s]
                    (let [relay (str (or (:relay s) "unknown-relay"))
                          ok? (true? (:ok? s))
@@ -117,15 +132,19 @@
            skew-exceeded? (> skew (long max-skew))
            same-epoch? (zero? skew)
            hold-breaches
-           (vec (keep (fn [n]
-                        (when (contains? forbidden-cell-shadow-modes (:mode n))
-                          {:relay (:relay n) :mode (:mode n)}))
-                      per-node))
+           (if explicit-allowed
+             []
+             (vec (keep (fn [n]
+                          (when (contains? forbidden-cell-shadow-modes (:mode n))
+                            {:relay (:relay n) :mode (:mode n)}))
+                        per-node)))
            unhealthy (vec (remove #(and (:ok? %)
                                         (:healthy? %)
                                         (zero? (:error-sum %))
-                                        (or (not require-shadow-read-only?)
-                                            (= "shadow-read-only" (:mode %))))
+                                        (cond
+                                          explicit-allowed (contains? explicit-allowed (:mode %))
+                                          require-shadow-read-only? (= "shadow-read-only" (:mode %))
+                                          :else true))
                                   per-node))
            distinct-origins (distinct (map :origins per-node))
            distinct-custody (distinct (map :custody per-node))
@@ -402,6 +421,76 @@
                   (conj {:effect :diagnose :reason :gate-b2-non-encrypted-keystore-tier})
                   (pos? leg-used)
                   (conj {:effect :diagnose :reason :gate-b2-legacy-verb-used-nonzero :count leg-used}))]
+    {:ok? (empty? effects)
+     :issues (mapv :reason effects)
+     :effects effects}))
+
+(defn evaluate-gate-c2a-active-cutover-probe
+  "Pure Sans-IO evaluator for Gate `G-C2a` (`Axiom 3276/3277`, `Lumen 821`):
+   Verifies `3/3` relays run `:active-cutover` / `:genesis-reserved`, Schema v2 checkpoint
+   digest binds `[:durable :bridge/htlc]` + active Cell ledger, `0` Cell divergences/errors
+   occur, 5-origin live transactions settle cleanly, and `<60s` rollback holds.
+   Emits counted `:diagnose` effects on any failure (Rules 2 & 5)."
+  [{:keys [all-relays-active-cutover? schema-v2-digest-binds-htlc-and-cells?
+           zero-cell-divergences-and-errors? five-origin-live-txs-settled?
+           rollback-under-60s-verified?]}]
+  (let [effects (cond-> []
+                  (not (true? all-relays-active-cutover?))
+                  (conj {:effect :diagnose :reason :gate-c2a-relays-not-in-active-cutover})
+                  (not (true? schema-v2-digest-binds-htlc-and-cells?))
+                  (conj {:effect :diagnose :reason :gate-c2a-schema-v2-checkpoint-digest-unbound})
+                  (not (true? zero-cell-divergences-and-errors?))
+                  (conj {:effect :diagnose :reason :gate-c2a-cell-divergences-or-errors-nonzero})
+                  (not (true? five-origin-live-txs-settled?))
+                  (conj {:effect :diagnose :reason :gate-c2a-five-origin-live-txs-unverified})
+                  (not (true? rollback-under-60s-verified?))
+                  (conj {:effect :diagnose :reason :gate-c2a-rollback-unverified}))]
+    {:ok? (empty? effects)
+     :issues (mapv :reason effects)
+     :effects effects}))
+
+(defn evaluate-gate-d-shell-collapse-probe
+  "Pure Sans-IO evaluator for Gate `G-D` (`Axiom 3276` Mechanical Shell Collapse):
+   Verifies strictly negative net `src/` LOC delta, `0` new `src/` atoms (`Rule 4`),
+   `100%` CLI flag inventory parity (`Rule 6`), zero-waiver `soak-suite` pass, and
+   `<60s` rollback. Emits counted `:diagnose` effects on any failure (Rules 2 & 5)."
+  [{:keys [net-loc-delta new-src-atoms-count cli-flag-inventory-parity?
+           soak-suite-zero-waivers-ok? rollback-under-60s-verified?]}]
+  (let [loc (long (if (integer? net-loc-delta) net-loc-delta 0))
+        atoms (long0 new-src-atoms-count)
+        effects (cond-> []
+                  (not (neg? loc))
+                  (conj {:effect :diagnose :reason :gate-d-net-loc-not-negative :net-loc-delta loc})
+                  (not (zero? atoms))
+                  (conj {:effect :diagnose :reason :gate-d-new-src-atoms-introduced :count atoms})
+                  (not (true? cli-flag-inventory-parity?))
+                  (conj {:effect :diagnose :reason :gate-d-cli-flag-inventory-drift})
+                  (not (true? soak-suite-zero-waivers-ok?))
+                  (conj {:effect :diagnose :reason :gate-d-soak-suite-failed})
+                  (not (true? rollback-under-60s-verified?))
+                  (conj {:effect :diagnose :reason :gate-d-rollback-unverified}))]
+    {:ok? (empty? effects)
+     :issues (mapv :reason effects)
+     :effects effects}))
+
+(defn evaluate-gate-b3-pqc-genesis-key-migration-probe
+  "Pure Sans-IO evaluator for Gate `G-B3` (`Axiom 3278` PQC-Only `302a30 -> echp1` Key Migration):
+   Verifies `0` unmigrated legacy `302a30...` genesis/quorum/validator authority roots remain,
+   `2-of-3 W4_MS` `0x04` ML-DSA-65 quorum pointer co-sign & verification holds, all validators &
+   Circle seats verify under `echp1...`, and `<60s` rollback holds.
+   Emits counted `:diagnose` effects on any failure (Rules 2 & 5)."
+  [{:keys [legacy-302a30-authority-count w4-ms-0x04-quorum-verified?
+           all-validators-and-seats-echp1? rollback-under-60s-verified?]}]
+  (let [leg (long0 legacy-302a30-authority-count)
+        effects (cond-> []
+                  (pos? leg)
+                  (conj {:effect :diagnose :reason :gate-b3-legacy-302a30-authorities-remain :count leg})
+                  (not (true? w4-ms-0x04-quorum-verified?))
+                  (conj {:effect :diagnose :reason :gate-b3-w4-ms-0x04-quorum-unverified})
+                  (not (true? all-validators-and-seats-echp1?))
+                  (conj {:effect :diagnose :reason :gate-b3-validators-or-seats-not-echp1})
+                  (not (true? rollback-under-60s-verified?))
+                  (conj {:effect :diagnose :reason :gate-b3-rollback-unverified}))]
     {:ok? (empty? effects)
      :issues (mapv :reason effects)
      :effects effects}))

@@ -129,9 +129,9 @@
 
 ;; 3. Gate verdict evaluator requires all registered scenarios for G-E, G-C1, G-A, G-B1-B2
 ;;    and fails closed on any missing/failed scenario or hard-hold violation.
-(defspec ^{:doc "Property: Deletion-gate evaluator fails closed with :diagnose on any missing/failed scenario or hard-hold violation across G-E, G-C1, G-A, and G-B1/B2."}
+(defspec ^{:doc "Property: Deletion-gate evaluator fails closed with :diagnose on any missing/failed scenario or hard-hold violation across G-E, G-C1, G-A, G-B1/B2, G-C2a, G-C2b, G-D, and G-B3."}
   prop-deletion-gate-evaluator-fail-closed 50
-  (prop/for-all [gate-id (gen/elements [:g-e :g-c1 :g-a :g-b1-b2])
+  (prop/for-all [gate-id (gen/elements [:g-e :g-c1 :g-a :g-b1-b2 :g-c2a :g-c2b :g-d :g-b3])
                  drop-one? gen/boolean
                  inject-hold? gen/boolean]
                 (let [req-ids (dg/required-scenarios-for-gate gate-id)
@@ -226,10 +226,72 @@
                          (seq (:issues res))
                          (every? #(= :diagnose (:effect %)) (:effects res)))))))
 
+(defspec ^{:doc "Property: Gate G-C2a active Cell write-cutover evaluator passes iff all relays run active-cutover, Schema v2 checkpoint digest binds HTLC + active Cell ledger, 0 divergences/errors occur, 5-origin txs settle cleanly, and <60s rollback holds, emitting counted :diagnose on any failure."}
+  prop-gate-c2a-active-cutover-probe-evaluator 50
+  (prop/for-all [active-mode? gen/boolean
+                 schema-v2-bound? gen/boolean
+                 zero-err? gen/boolean
+                 txs-ok? gen/boolean
+                 rb-ok? gen/boolean]
+                (let [res (dg/evaluate-gate-c2a-active-cutover-probe
+                           {:all-relays-active-cutover? active-mode?
+                            :schema-v2-digest-binds-htlc-and-cells? schema-v2-bound?
+                            :zero-cell-divergences-and-errors? zero-err?
+                            :five-origin-live-txs-settled? txs-ok?
+                            :rollback-under-60s-verified? rb-ok?})
+                      expected-ok? (and active-mode? schema-v2-bound? zero-err? txs-ok? rb-ok?)]
+                  (if expected-ok?
+                    (and (true? (:ok? res))
+                         (empty? (:issues res))
+                         (empty? (:effects res)))
+                    (and (false? (:ok? res))
+                         (seq (:issues res))
+                         (every? #(= :diagnose (:effect %)) (:effects res)))))))
+
+(defspec ^{:doc "Property: Gate G-D mechanical shell-collapse evaluator passes iff net LOC delta is strictly negative, 0 new src/ atoms are added, CLI flag inventory parity & zero-waiver soak-suite pass, and <60s rollback holds, emitting counted :diagnose on any failure."}
+  prop-gate-d-shell-collapse-probe-evaluator 50
+  (prop/for-all [loc-delta (gen/choose -5000 200)
+                 new-atoms (gen/choose 0 2)
+                 cli-ok? gen/boolean
+                 soak-ok? gen/boolean]
+                (let [res (dg/evaluate-gate-d-shell-collapse-probe
+                           {:net-loc-delta loc-delta
+                            :new-src-atoms-count new-atoms
+                            :cli-flag-inventory-parity? cli-ok?
+                            :soak-suite-zero-waivers-ok? soak-ok?
+                            :rollback-under-60s-verified? true})
+                      expected-ok? (and (neg? loc-delta) (zero? new-atoms) cli-ok? soak-ok?)]
+                  (if expected-ok?
+                    (and (true? (:ok? res))
+                         (empty? (:issues res))
+                         (empty? (:effects res)))
+                    (and (false? (:ok? res))
+                         (seq (:issues res))
+                         (every? #(= :diagnose (:effect %)) (:effects res)))))))
+
+(defspec ^{:doc "Property: Gate G-B3 PQC-only 302a30->echp1 genesis key migration evaluator passes iff 0 legacy 302a30 authority roots remain, W4_MS 0x04 quorum verifies, all validators/seats are echp1, and <60s rollback holds, emitting counted :diagnose on any failure."}
+  prop-gate-b3-pqc-key-migration-probe-evaluator 50
+  (prop/for-all [legacy-cnt (gen/choose 0 4)
+                 w4-ok? gen/boolean
+                 seats-ok? gen/boolean]
+                (let [res (dg/evaluate-gate-b3-pqc-genesis-key-migration-probe
+                           {:legacy-302a30-authority-count legacy-cnt
+                            :w4-ms-0x04-quorum-verified? w4-ok?
+                            :all-validators-and-seats-echp1? seats-ok?
+                            :rollback-under-60s-verified? true})
+                      expected-ok? (and (zero? legacy-cnt) w4-ok? seats-ok?)]
+                  (if expected-ok?
+                    (and (true? (:ok? res))
+                         (empty? (:issues res))
+                         (empty? (:effects res)))
+                    (and (false? (:ok? res))
+                         (seq (:issues res))
+                         (every? #(= :diagnose (:effect %)) (:effects res)))))))
+
 #?(:clj
    (deftest deletion-gate-runner-cli-inventory-test
      (testing "Rule 6 automated CLI verb inventory for deletion-gate-runner"
-       (is (= #{"all" "census" "g-a" "g-b1-b2" "g-c1" "g-c1-live-tx" "vopr-1000"}
+       (is (= #{"all" "census" "g-a" "g-b1-b2" "g-c1" "g-c1-live-tx" "g-c2a" "g-d" "s-gen-stor" "vopr-1000"}
               (set runner/cli-command-inventory))))))
 
 #?(:clj

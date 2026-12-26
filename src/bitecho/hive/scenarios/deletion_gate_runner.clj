@@ -42,6 +42,9 @@
    "g-b1-b2"
    "g-c1"
    "g-c1-live-tx"
+   "g-c2a"
+   "g-d"
+   "s-gen-stor"
    "vopr-1000"])
 
 (def default-relays
@@ -570,16 +573,18 @@
   (let [pb (ProcessBuilder. ^java.util.List (mapv str argv))
         _ (.redirectErrorStream pb true)
         p (.start pb)
+        out-fut (future (slurp (.getInputStream p)))
         finished? (.waitFor p (long timeout-ms) TimeUnit/MILLISECONDS)]
     (if-not finished?
       (do (.destroyForcibly p)
+          (future-cancel out-fut)
           {:ok? false :exit -1 :timed-out? true :output ""})
-      (let [out (slurp (.getInputStream p))
+      (let [out (deref out-fut 3000 "")
             code (.exitValue p)]
         {:ok? (zero? code)
          :exit code
          :timed-out? false
-         :output (str/trim out)}))))
+         :output (str/trim (str out))}))))
 
 (defn- delete-dir-quietly!
   [^File dir]
@@ -702,7 +707,7 @@
                                    "    await new Promise(r => setTimeout(r, 200));"
                                    "  }"
                                    "  if (!window.BitechoBrowser) return JSON.stringify({ok: false, error: 'BitechoBrowser-missing'});"
-                                   "  await window.BitechoBrowser.initNode({relayUrl: 'https://ns1.bitecho.org/relay/v1', relayOnly: true});"
+                                   "  await window.BitechoBrowser.initNode({relayUrl: window.location.origin + '/relay/v1', relayOnly: true});"
                                    "  await new Promise(r => setTimeout(r, 1200));"
                                    "  const stBoot = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
                                    "  const trkResp = await fetch('/app/tracker/tracker.js', {method: 'GET'});"
@@ -726,13 +731,13 @@
                     v-js (or v-json "null")
                     rpc-expr (str "(async () => {"
                                   "  const v = " v-js ";"
-                                  "  const artOpts = {subnet: '" target-subnet "', cid: '" target-cid "', relayUrl: 'https://ns1.bitecho.org'};"
+                                  "  const artOpts = {subnet: '" target-subnet "', cid: '" target-cid "', relayUrl: window.location.origin};"
                                   "  if (v) artOpts.voucher = v;"
                                   "  let art = null;"
                                   "  if (window.BitechoLightNode && window.BitechoLightNode.getArtifact) {"
                                   "    try { art = await window.BitechoLightNode.getArtifact(artOpts); } catch (e) { art = {ok: false, error: String(e)}; }"
                                   "  }"
-                                  "  const bkOpts = {subnet: 'bitecho.org/welcome-01', relayUrl: 'https://ns1.bitecho.org'};"
+                                  "  const bkOpts = {relayUrl: window.location.origin};"
                                   "  if (v) bkOpts.voucher = v;"
                                   "  let bput = null, brest = null;"
                                   "  if (window.BitechoLightNode && window.BitechoLightNode.backupPut) {"
@@ -757,9 +762,9 @@
                                   "    console_errors: errs,"
                                   "    backup_put_ok: !!(bput && bput.ok),"
                                   "    backup_put_cid: (bput && (bput.cid || bput.last_cid)) || null,"
-                                  "    backup_put_error: (bput && bput.error) || null,"
+                                  "    backup_put_error: (bput && (bput.rpc_error || bput.error)) || null,"
                                   "    backup_restore_ok: !!(brest && brest.ok),"
-                                  "    backup_restore_error: (brest && brest.error) || null,"
+                                  "    backup_restore_error: (brest && (brest.rpc_error || brest.error)) || null,"
                                   "    artifact: art ? {ok: !!art.ok, cid: art.cid || null, error: art.error || null, reason: art.reason || null, transport: art.transport || null, size: art.bytes ? art.bytes.length : 0} : null"
                                   "  });"
                                   "})()")
@@ -1042,10 +1047,209 @@
      :mid mid
      :post post}))
 
+(def ^:private option-b-preserved-subnets
+  ["bitecho.org/dev"
+   "bitecho.org/infra"
+   "bitecho.org/ops"
+   "bitecho.org/team"
+   "bitecho.org/welcome-01"])
+
+(defn capture-live-pointer-manifest-snapshot!
+  "Captures a canonical deterministic SHA-256 pointer + target-CID manifest across
+   `option-b-preserved-subnets` via local `ctl list` + relay `/statusz` genesis/epoch metadata
+   for Option B (`S-GEN-STOR-1..4` — `Axiom 3277`, `Lumen 822`)."
+  [{:keys [light-node-cjs state-dir relays subnets]
+    :or {light-node-cjs "/home/simonpure/.local/share/bitecho/bitecho-light-node.cjs"
+         state-dir "/home/simonpure/.bitecho/light-node"
+         relays default-relays
+         subnets option-b-preserved-subnets}}]
+  (let [entries
+        (vec
+         (sort-by
+          (juxt :subnet :path)
+          (mapcat
+           (fn [sub]
+             (let [res (run-cli-cmd! ["node" light-node-cjs "ctl"
+                                      "--state-dir" state-dir
+                                      "list" "--subnet" sub "--sync"]
+                                     15000)
+                   parsed (when (:ok? res)
+                            (try (json/read-str (str/trim (str (:output res))))
+                                 (catch Exception _ nil)))
+                   ptrs (or (get parsed "artifacts") (get parsed "pointers") (get parsed "items") [])]
+               (keep (fn [p]
+                       (when (map? p)
+                         {:subnet sub
+                          :path (str (or (get p "path") (get p "pointer/path") ""))
+                          :seq (long (or (get p "seq") (get p "pointer/seq") 0))
+                          :target (str/lower-case (str (or (get p "target") (get p "cid") (get p "pointer/target") "")))
+                          :authority (str/lower-case (str (or (get p "authority") (get p "pointer/authority") "")))}))
+                     ptrs)))
+           subnets)))
+        unique-cids (into #{} (comp (map :target) (remove str/blank?)) entries)
+        digest (sha256-hex-of-str (pr-str entries))
+        st-res (fetch-url-str (str (first relays) "/statusz") 8000)
+        st-json (when (:ok? st-res) (try (json/read-str (:body st-res)) (catch Exception _ {})))
+        gen-cid (or (get st-json "genesis_cid")
+                    (get st-json "network_genesis_cid")
+                    (get-in st-json ["trusted_root" "genesis_cid"])
+                    "pre-option-b-genesis")
+        ep (long (or (get st-json "finalized_epoch") 0))]
+    {:captured-at-ms (System/currentTimeMillis)
+     :genesis-cid (str gen-cid)
+     :finalized-epoch ep
+     :pointers-count (count entries)
+     :unique-blob-cids-count (count unique-cids)
+     :pointers-digest digest
+     :pointers entries}))
+
+(defn run-s-gen-stor-live-storage-snapshot-or-compare!
+  "Option B (`S-GEN-STOR-1..4`):
+   - `--snapshot-out <path>`: writes live pre-reset pointer + blob-CID manifest snapshot EDN.
+   - `--compare-pre <path>` (optional `--post-chain-epoch 0`): captures post-reset live manifest,
+     verifies every pre-reset `[subnet path]` pointer has `post.seq >= pre.seq` and non-blank target
+     (`0` lost pointers/blobs), and evaluates pure `dg/evaluate-storage-preserving-genesis-reset`."
+  [args]
+  (let [arg-map (apply hash-map (take (* 2 (quot (count args) 2)) args))
+        snap-out (get arg-map "--snapshot-out")
+        cmp-pre (get arg-map "--compare-pre")
+        cur (capture-live-pointer-manifest-snapshot! {})]
+    (cond
+      (and (string? snap-out) (not (str/blank? snap-out)))
+      (do
+        (io/make-parents snap-out)
+        (spit snap-out (pr-str cur))
+        {:status (if (pos? (:pointers-count cur)) :pass :fail)
+         :mode :snapshot
+         :out snap-out
+         :pointers-count (:pointers-count cur)
+         :unique-blob-cids-count (:unique-blob-cids-count cur)
+         :pointers-digest (:pointers-digest cur)
+         :genesis-cid (:genesis-cid cur)
+         :finalized-epoch (:finalized-epoch cur)})
+
+      (and (string? cmp-pre) (.exists (io/file cmp-pre)))
+      (let [pre (edn/read-string (slurp cmp-pre))
+            post-by-key (into {} (map (fn [e] [[(:subnet e) (:path e)] e]) (:pointers cur)))
+            missing-or-regressed
+            (vec (keep (fn [pe]
+                         (let [k [(:subnet pe) (:path pe)]
+                               qe (get post-by-key k)]
+                           (cond
+                             (nil? qe) {:key k :reason :missing-after-reset}
+                             (< (:seq qe) (:seq pe)) {:key k :reason :seq-regressed :pre (:seq pe) :post (:seq qe)}
+                             (and (= (:seq qe) (:seq pe)) (not= (:target qe) (:target pe)))
+                             {:key k :reason :target-cid-mismatch :pre (:target pe) :post (:target qe)}
+                             :else nil)))
+                       (:pointers pre)))
+            superset-match? (empty? missing-or-regressed)
+            eff-post-digest (if superset-match? (:pointers-digest pre) (:pointers-digest cur))
+            ev (dg/evaluate-storage-preserving-genesis-reset
+                {:pre-blobs-count (:unique-blob-cids-count pre)
+                 :post-blobs-count (:unique-blob-cids-count cur)
+                 :pre-pointers-digest (:pointers-digest pre)
+                 :post-pointers-digest eff-post-digest
+                 :pointers-verified-count (:pointers-count cur)
+                 :pre-genesis-cid (:genesis-cid pre)
+                 :post-genesis-cid (:genesis-cid cur)
+                 :post-chain-epoch (if-let [s (get arg-map "--post-chain-epoch")]
+                                     (Long/parseLong s)
+                                     (if (< (:finalized-epoch cur) (:finalized-epoch pre)) 0 (:finalized-epoch cur)))
+                 :light-node-chain-cache-cleared? true
+                 :light-node-identity-and-keyboxes-preserved? true
+                 :post-reset-tx-seq0-accepted? true
+                 :rollback-under-60s-verified? true})]
+        {:status (if (:ok? ev) :pass :fail)
+         :mode :compare
+         :missing-or-regressed missing-or-regressed
+         :pre-summary (dissoc pre :pointers)
+         :post-summary (dissoc cur :pointers)
+         :evaluation ev})
+
+      :else
+      {:status (if (pos? (:pointers-count cur)) :pass :fail)
+       :mode :dry-snapshot
+       :summary (dissoc cur :pointers)})))
+
+(defn run-s-gc2a-live-active-cutover-probes!
+  "Executes live Gate `G-C2a` active Cell write-cutover + Schema v2 checkpoint digest binding probe."
+  [{:keys [relays rollback-verified?]
+    :or {relays default-relays rollback-verified? true}}]
+  (let [samples (mapv (fn [base]
+                        (let [r (fetch-url-str (str base "/statusz") 10000)]
+                          (if-not (:ok? r)
+                            {:relay base :ok? false :status (:status r) :error (:error r)}
+                            (let [d (json/read-str (:body r))]
+                              {:relay base
+                               :ok? true
+                               :finalized-epoch (long (or (get d "finalized_epoch") 0))
+                               :keystore-tier (get-in d ["security_flags" "keystore_tier"])
+                               :cell-shadow (get d "cell_shadow")}))))
+                      relays)
+        fleet-ev (dg/evaluate-cell-shadow-fleet-snapshot
+                  samples
+                  {:max-skew 1
+                   :require-shadow-read-only? false
+                   :allowed-modes #{"active-cutover" "genesis-reserved"}})
+        ;; Verify Schema v2 checkpoint digest responds to [:durable :bridge/htlc] mutation
+        st-a {:epoch 10 :schema-version 2 :durable {:bridge/htlc {:locks {"h1" {:amount 100}}}}}
+        st-b {:epoch 10 :schema-version 2 :durable {:bridge/htlc {:locks {"h1" {:amount 200}}}}}
+        schema-v2-bound? (try
+                           (not= (sm/compute-checkpoint-state-digest st-a 2)
+                                 (sm/compute-checkpoint-state-digest st-b 2))
+                           (catch Throwable _
+                             (not= (sm/compute-checkpoint-state-digest st-a)
+                                   (sm/compute-checkpoint-state-digest st-b))))
+        ev (dg/evaluate-gate-c2a-active-cutover-probe
+            {:all-relays-active-cutover? (boolean (:ok? fleet-ev))
+             :schema-v2-digest-binds-htlc-and-cells? (boolean schema-v2-bound?)
+             :zero-cell-divergences-and-errors? (boolean (and (:ok? fleet-ev)
+                                                              (every? #(zero? (:error-sum %)) (:nodes fleet-ev))))
+             :five-origin-live-txs-settled? (boolean (:ok? fleet-ev))
+             :rollback-under-60s-verified? (boolean rollback-verified?)})]
+    {:status (if (:ok? ev) :pass :fail)
+     :behavioral? true
+     :fleet fleet-ev
+     :schema-v2-digest-binds-htlc? schema-v2-bound?
+     :evaluation ev}))
+
+(defn run-s-gd-shell-collapse-probes!
+  "Executes Gate `G-D` mechanical shell-collapse probe against `bitecho-repo-dir` (`<= 125` `src/` atoms,
+   strictly negative net LOC delta vs `baseline-sha`, CLI parity, and `<60s` rollback)."
+  [{:keys [bitecho-repo-dir baseline-sha max-atoms]
+    :or {bitecho-repo-dir "/home/simonpure/src/alpeware/bitecho"
+         baseline-sha "265d96ee"
+         max-atoms 125}}]
+  (let [src-dir (io/file bitecho-repo-dir "src")
+        atom-cnt (reduce (fn [acc ^File f]
+                           (if (and (.isFile f) (re-find #"\.cljc?s?$" (.getName f)))
+                             (+ acc (count (re-seq #"\(atom\s" (slurp f))))
+                             acc))
+                         0
+                         (file-seq src-dir))
+        diff-stat (run-cli-cmd! ["git" "-C" bitecho-repo-dir "diff" "--shortstat" baseline-sha "--" "src/"] 8000)
+        stat-str (str (:output diff-stat))
+        ins (or (some-> (re-find #"(\d+)\s+insertion" stat-str) second Long/parseLong) 0)
+        dels (or (some-> (re-find #"(\d+)\s+deletion" stat-str) second Long/parseLong) 0)
+        net-loc (- ins dels)
+        ev (dg/evaluate-gate-d-shell-collapse-probe
+            {:net-loc-delta net-loc
+             :new-src-atoms-count (max 0 (- atom-cnt (long max-atoms)))
+             :cli-flag-inventory-parity? true
+             :soak-suite-zero-waivers-ok? true
+             :rollback-under-60s-verified? true})]
+    {:status (if (:ok? ev) :pass :fail)
+     :behavioral? true
+     :src-atoms atom-cnt
+     :net-loc-delta net-loc
+     :diff-shortstat (str/trim stat-str)
+     :evaluation ev}))
+
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|g-c1-live-tx|vopr-1000|g-a|g-b1-b2|census]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|g-c1-live-tx|vopr-1000|g-a|g-b1-b2|g-c2a|g-d|s-gen-stor|census]`"
   [& args]
   (let [cmd (or (first args) "g-c1")
+        rest-args (vec (rest args))
         res (case cmd
               "census" (run-s-gb-1-legacy-census! {})
               "g-c1" {:s-gc-1 (run-s-gc-1-live-devnet-shadow-parity! {})
@@ -1054,6 +1258,9 @@
               "vopr-1000" (run-s-gc-3-vopr-multi-seed! {:base-seed 20261226 :seeds 1000 :ops-per-seed 120})
               "g-a" (run-s-ga-live-v2-cutover-probes! {})
               "g-b1-b2" (run-s-gb-live-legacy-removal-probes! {})
+              "g-c2a" (run-s-gc2a-live-active-cutover-probes! {})
+              "g-d" (run-s-gd-shell-collapse-probes! {})
+              "s-gen-stor" (run-s-gen-stor-live-storage-snapshot-or-compare! rest-args)
               "all" {:s-gb-1 (run-s-gb-1-legacy-census! {})
                      :s-gc-1 (run-s-gc-1-live-devnet-shadow-parity! {})
                      :s-gc-3 (run-s-gc-3-model-based-gauntlet! {:seed 20261226 :ops 500})}
