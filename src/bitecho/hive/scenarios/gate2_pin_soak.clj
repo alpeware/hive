@@ -16,7 +16,6 @@
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.shell.server-shared :as server-shared]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -116,8 +115,8 @@
                                     v0-pid (assoc v0-pid pid))}}))
 
 (defn- env2-var [sym] (ns-resolve 'bitecho.rpc.envelope-v2 sym))
-(defn- ss-var [sym] (ns-resolve 'bitecho.shell.server-shared sym))
-(defn- hp-var [sym] (ns-resolve 'bitecho.hub.persistence sym))
+(defn- ss-var [sym] (try (requiring-resolve (symbol "bitecho.shell.server-shared" (name sym))) (catch Exception _ nil)))
+(defn- hp-var [sym] (try (requiring-resolve (symbol "bitecho.hub.persistence" (name sym))) (catch Exception _ nil)))
 (defn- cm-var [sym] (ns-resolve 'bitecho.core.mesh sym))
 
 (defn run-g2-sim-1-ttl-unpin-saturation!
@@ -215,6 +214,10 @@
         rec-fn (env2-var 'record-shadow-pin-observation)
         sum-fn (env2-var 'shadow-pin-status-summary)
         pol-fn (ss-var 'resolve-server-shadow-pin-policy)
+        ss-init-fn (ss-var 'init-server-env2-metrics)
+        ss-rec-fn (ss-var 'record-server-env2-metric)
+        ss-auth-v1-fn (ss-var 'auth-src->v1-metric-event)
+        ss-stz-fn (ss-var 'server-env2-metrics->statusz-map)
         cm-rec-fn (cm-var 'record-shadow-pin-observation)
         inner-bcast {:bitecho/type :p2p-encrypted-broadcast
                      :type :p2p-encrypted-broadcast
@@ -237,7 +240,7 @@
         wire-unicast (fressian/encode-wire env-unicast)
         d5-deleted-ok? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'v1-mixed-subnet-gossip-frame?))
         verdict
-        (if (and init-fn rec-fn sum-fn pol-fn cm-rec-fn)
+        (if (and init-fn rec-fn sum-fn pol-fn ss-init-fn ss-rec-fn ss-auth-v1-fn ss-stz-fn cm-rec-fn)
           (let [[st-unauth-v2 _] (@rec-fn
                                   (@init-fn {:pin-persist? true})
                                   {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? false
@@ -256,17 +259,17 @@
                         {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}
                          :relay-state {:rotation-registry rot-reg :epoch 510}}
                         {:last-executed-finalized-epoch 510 :rotation-registry {}})
-                fn-m0 (-> (server-shared/init-server-env2-metrics)
-                          (server-shared/record-server-env2-metric
+                fn-m0 (-> (@ss-init-fn)
+                          (@ss-rec-fn
                            {:type :rx-v2 :peer-id (:principal-id seat) :authenticated? true} fn-pol))
                 fn-src-bcast (relay/extract-authenticated-relay-send-source wire-bcast "127.0.0.1")
-                fn-m1 (server-shared/record-server-env2-metric
-                       fn-m0 (server-shared/auth-src->v1-metric-event fn-src-bcast) fn-pol)
-                fn-bcast-stz (server-shared/server-env2-metrics->statusz-map fn-m1)
+                fn-m1 (@ss-rec-fn
+                       fn-m0 (@ss-auth-v1-fn fn-src-bcast) fn-pol)
+                fn-bcast-stz (@ss-stz-fn fn-m1)
                 fn-src-uni (relay/extract-authenticated-relay-send-source wire-unicast "127.0.0.1")
-                fn-m2 (server-shared/record-server-env2-metric
-                       fn-m1 (server-shared/auth-src->v1-metric-event fn-src-uni) fn-pol)
-                fn-uni-stz (server-shared/server-env2-metrics->statusz-map fn-m2)
+                fn-m2 (@ss-rec-fn
+                       fn-m1 (@ss-auth-v1-fn fn-src-uni) fn-pol)
+                fn-uni-stz (@ss-stz-fn fn-m2)
                 ln-st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
                         :subnet-id "devnet.bitecho.org"
                         :subscribed-subnets #{"chat/simon-nexus-axiom" "devnet.bitecho.org"}
@@ -330,20 +333,22 @@
   (let [t0 (System/nanoTime)
         exp-fn (ss-var 'export-server-env2-pins)
         hyd-fn (ss-var 'hydrate-server-env2-pins)
+        ss-init-fn (ss-var 'init-server-env2-metrics)
+        ss-rec-fn (ss-var 'record-server-env2-metric)
         sum-fn (env2-var 'shadow-pin-status-summary)
         hp-exp-fn (hp-var 'export-persisted-env2-pins)
         hp-hyd-fn (hp-var 'hydrate-persisted-env2-pins)
         tmp-dir (.toFile (Files/createTempDirectory "hive-g2-live1-" (into-array FileAttribute [])))]
     (try
-      (if (and exp-fn hyd-fn sum-fn hp-exp-fn hp-hyd-fn)
+      (if (and exp-fn hyd-fn ss-init-fn ss-rec-fn sum-fn hp-exp-fn hp-hyd-fn)
         (let [seat1 (make-rotated-seat "g2-live1-s1")
               seat2 (make-rotated-seat "g2-live1-s2")
               pol-on {:pin-persist? true :epoch 362000 :alias-registry (:rotation-registry seat1)}
               pol-off {:pin-persist? false :epoch 362010}
-              m0 (server-shared/init-server-env2-metrics)
-              m1 (server-shared/record-server-env2-metric
+              m0 (@ss-init-fn)
+              m1 (@ss-rec-fn
                   m0 {:type :rx-v2 :peer-id (:principal-id seat1) :authenticated? true} pol-on)
-              m2 (server-shared/record-server-env2-metric
+              m2 (@ss-rec-fn
                   m1 {:type :rx-v2 :peer-id (:principal-id seat2) :authenticated? true} pol-on)
               exported (@exp-fn m2 pol-on)
               pin-file (io/file tmp-dir "env2-shadow-pins.edn")
@@ -354,14 +359,14 @@
                             (Files/getPosixFilePermissions (.toPath pin-file) (into-array LinkOption [])))
               perms-0600? (= "rw-------" actual-perms)
               disk-parsed (edn/read-string (slurp pin-file))
-              m-clean (@hyd-fn (server-shared/init-server-env2-metrics) disk-parsed {:pin-persist? true :current-epoch 362005})
+              m-clean (@hyd-fn (@ss-init-fn) disk-parsed {:pin-persist? true :current-epoch 362005})
               clean-cnt (:persisted-count (@sum-fn (:env2-state m-clean)))
               _ (spit pin-file "{:corrupt-truncated ")
               corrupt-read (try (edn/read-string (slurp pin-file)) (catch Exception _ :corrupt))
-              m-corrupt (@hyd-fn (server-shared/init-server-env2-metrics) (when (map? corrupt-read) corrupt-read) {:pin-persist? true :current-epoch 362006})
+              m-corrupt (@hyd-fn (@ss-init-fn) (when (map? corrupt-read) corrupt-read) {:pin-persist? true :current-epoch 362006})
               corrupt-safe? (and (= :corrupt corrupt-read)
                                  (zero? (:persisted-count (@sum-fn (:env2-state m-corrupt)))))
-              m-flip-off (@hyd-fn (server-shared/init-server-env2-metrics) disk-parsed (assoc pol-off :current-epoch 362010))
+              m-flip-off (@hyd-fn (@ss-init-fn) disk-parsed (assoc pol-off :current-epoch 362010))
               flip-off-zero? (zero? (:persisted-count (@sum-fn (:env2-state m-flip-off))))
               ln-e2 (get m2 :env2-state)
               ln-exported (@hp-exp-fn {:env2-state ln-e2} {:pin-persist? true})

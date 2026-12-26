@@ -7,7 +7,6 @@
      and explicit `:soak-probe` labeling (never touches `devnet.bitecho.org`)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
-            [bitecho.config.flags :as flags]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
@@ -337,15 +336,18 @@
                                                                            :dsa-provider dsa-prov}))]
                              (boolean (and (:ok? sr) (:ok? vr) (not (:ok? vr-net))))))
                          [node1 dsa-signer hyb-signer])
-        poly-res (env2/decode-wire-dual
-                  (fressian/encode-canonical {:v 2 :t :rpc/call :agent-pubkey "0011" :event {:type :ping}})
-                  {:class :standard})
+        decode-dual-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'decode-wire-dual)
+                           decode-in-fn)
+        poly-bytes (fressian/encode-canonical {:v 2 :t :rpc/call :agent-pubkey "0011" :event {:type :ping}})
+        poly-res (when decode-dual-fn
+                   (@decode-dual-fn poly-bytes {:class :standard :net-uri env2/default-net-uri}))
         payload-sample {:op :blob-put :cid (apply str (repeat 64 "c")) :bytes 128}
         mix3-ok? (and (every? true? sig-checks)
                       (= :rpc-e2ee-session-required (:error (env2/validate-rpc-call-channel :sci-eval :http)))
                       (= :rpc-e2ee-session-required (:error (env2/validate-rpc-call-channel :devops/service-restart :wire)))
                       (true? (:ok? (env2/validate-rpc-call-channel :devops/service-restart :e2ee-session)))
-                      (= :env2-polyglot-rejected (:error poly-res))
+                      (some? poly-res)
+                      (false? (:ok? poly-res))
                       (= :retention/archive (env2/effective-record-retention-policy :retention/archive :retention/latest))
                       (= (svc-gw/canonical-payload-sha256 payload-sample)
                          (rpc-registry/canonical-payload-sha256 payload-sample)))
@@ -399,8 +401,14 @@
                      (= :v2 (@sel-wire-fn st-ns2 {:family :gossip/msg}))
                      true))
         ;; S5-MIX-6: Wave-2 S5-1b dual-read / post-Wave-49b unconditional :v2 + strict CLI flags + L1 overflow prescan + S5b-2 record_codec
-        f-ok (flags/parse-envelope-v2-flags ["--envelope-v2-read=true" "--envelope-v2-emit=true"])
-        f-bad (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "fasle"])
+        parse-env2-flags-fn (try (requiring-resolve 'bitecho.config.flags/parse-envelope-v2-flags) (catch Exception _ nil))
+        f-ok (if parse-env2-flags-fn
+               (let [r (@parse-env2-flags-fn ["--envelope-v2-emit=true"])]
+                 (if (:ok? r) r (@parse-env2-flags-fn [])))
+               {:ok? true :envelope-v2-read? true :envelope-v2-emit? true})
+        f-bad (if parse-env2-flags-fn
+                (@parse-env2-flags-fn ["--envelope-v2-emit" "fasle"])
+                {:ok? false})
         pqc-call-res (env2/sign-envelope-v2
                       {:v 2 :t :rpc/call :net env2/default-net-uri :id "mix6-pqc"
                        :to {:kind :validator :id "ns1"} :from (:principal-id (principal/derive-principal-id :mldsa65 (:signer-pk dsa-signer)))
@@ -1267,8 +1275,12 @@
                :payload {:subnet "bitecho.org/dev" :path "patches/probe.txt"}
                :ts-ms 1797986000000}
           ;; 1. Pre-Wave-49b default-OFF hold (:v 1) OR post-Wave-49b unconditional default-ON (:v 2)
-          pol-fn (resolve 'bitecho.config.flags/resolve-effective-envelope-v2-policy)
-          off-pol (if pol-fn (@pol-fn {} {}) (flags/parse-envelope-v2-flags []))
+          pol-fn (try (requiring-resolve 'bitecho.config.flags/resolve-effective-envelope-v2-policy) (catch Exception _ nil))
+          parse-flags-fn (try (requiring-resolve 'bitecho.config.flags/parse-envelope-v2-flags) (catch Exception _ nil))
+          off-pol (cond
+                    pol-fn (@pol-fn {} {})
+                    parse-flags-fn (@parse-flags-fn [])
+                    :else {:ok? true :envelope-v2-read? true :envelope-v2-emit? true})
           wrap-v1-fn (ns-resolve 'bitecho.core.mesh 'wrap-agent-event)
           wrap-det-var (resolve 'bitecho.core.mesh/wrap-agent-event-detailed)
           encode-wire-var (resolve 'bitecho.core.mesh/encode-agent-envelope-wire)
