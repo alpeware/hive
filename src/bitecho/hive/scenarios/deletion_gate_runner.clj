@@ -539,9 +539,10 @@
         tot-div (reduce + 0 (map #(long (get-in % [:summary :divergences] 0)) results))
         tot-dig (reduce + 0 (map #(long (get-in % [:summary :digest-mismatches] 0)) results))
         tot-reh (reduce + 0 (map #(long (get-in % [:summary :rehydrations] 0)) results))
+        tot-htlc (reduce + 0 (map #(long (get-in % [:summary :htlc-ops] 0)) results))
         sun-cnt (count (filter #(true? (get-in % [:summary :sunset-triggered?])) results))
         failed-seeds (vec (keep #(when (not= :pass (:status %)) (:seed %)) results))
-        ok? (and (empty? failed-seeds) (zero? tot-div) (zero? tot-dig) (= n-seeds sun-cnt))
+        ok? (and (empty? failed-seeds) (zero? tot-div) (zero? tot-dig) (= n-seeds sun-cnt) (pos? tot-htlc))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
      :behavioral? true
@@ -549,6 +550,7 @@
      :summary {:seeds-executed n-seeds
                :ops-per-seed n-ops
                :total-ops (* n-seeds n-ops)
+               :total-htlc-ops tot-htlc
                :total-divergences tot-div
                :total-digest-mismatches tot-dig
                :total-rehydrations tot-reh
