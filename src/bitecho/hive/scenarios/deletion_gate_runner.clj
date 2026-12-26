@@ -16,10 +16,13 @@
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.key-provider :as kp]
             [bitecho.economy.cell-shadow :as cell]
+            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.hive.deletion-gates :as dg]
             [bitecho.state-machine :as sm]
             [clojure.data.json :as json]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.io File]
@@ -584,16 +587,44 @@
     (doseq [^File f (reverse (file-seq dir))]
       (.delete f))))
 
+(defn- mint-probe-spend-dac-json
+  "Mints a short-lived Circle-anchor Spend-DAC voucher JSON string for `holder-pid` (`echp1...`)
+   using local light-node keystore when available (exercising `B1` `:holder-id` + `B2` JS string-keyed
+   `explicit-voucher` normalization in real Chromium)."
+  [keystore-file pass-file holder-pid cur-ep]
+  (let [kf (io/file keystore-file)
+        pf (io/file pass-file)]
+    (when (and (.exists kf) (.exists pf) (string? holder-pid) (not (str/blank? holder-pid)))
+      (let [opened (kp/open-keystore-edn (edn/read-string (slurp kf)) (str/trim (slurp pf)))
+            pk (:pubkey opened)
+            ed-kp (crypto/pure-ed25519-keypair (:seed-bytes opened))
+            sk (or (:private ed-kp) (:private-key ed-kp) (:seed-bytes opened))
+            ep (max 370750 (long (or cur-ep 0)))
+            prep (spend-dac/prepare-spend-dac-unsigned
+                  pk
+                  {:dac-id (str "vdac-cdp-probe-" (System/currentTimeMillis))
+                   :holder holder-pid
+                   :cap 1000
+                   :issued-epoch (- ep 2)
+                   :expiry-epoch (+ ep 40)
+                   :allowed-ops spend-dac/default-faucet-allowed-ops})
+            v-map (spend-dac/finalize-spend-dac-with-sig prep (crypto/sign sk (:signing-bytes prep)))]
+        (json/write-str (-> v-map
+                            (assoc :type "spend-dac")
+                            (update :allowed-ops #(mapv name %))))))))
+
 (defn run-headless-chrome-app-probe!
-  "Executes a real headless-Chrome CDP probe against `app-url` (`Axiom 3263`):
-   boots `/app/`, evaluates `window.BitechoBrowser` & `window.BitechoLightNode` inside
-   Chromium (`getStatus()`, `security_flags.principal_id`/`sig_alg`, `getArtifact`),
-   and tears down the browser deterministically."
-  [{:keys [chrome-bin app-url target-cid target-subnet timeout-ms]
+  "Executes a real headless-Chrome CDP probe against `app-url` (`Axiom 3263` + `B1/B2/B3`):
+   boots `/app/`, verifies eager boot `principal_id`/`sig_alg` (`B1`), string-keyed JS voucher
+   `getArtifact` on `bitecho.org/dev` (`ddf14cc2...`) + `backupPut`/`backupRestore` (`B2`),
+   standalone `/app/tracker/tracker.js` `403` unlock-bridge UX (`B3`), and `0` console errors."
+  [{:keys [chrome-bin app-url target-cid target-subnet keystore-file pass-file current-epoch timeout-ms]
     :or {chrome-bin "/usr/bin/google-chrome-stable"
          app-url "https://ns1.bitecho.org/app/"
-         target-cid "d9d2e52e93da00a6a0742613861921cb1718bd7f71a7292cc3c8505d34aa2cbc"
-         target-subnet "bitecho.org/infra"
+         target-cid "ddf14cc2115146667a1261632dc4a04a06ea4aac4b70969b249afc994f51896a"
+         target-subnet "bitecho.org/dev"
+         keystore-file "/home/simonpure/.bitecho/light-node/identity/keystore.enc.edn"
+         pass-file "/home/simonpure/.bitecho/keystore.pass"
          timeout-ms 30000}}]
   (let [chrome-file (io/file chrome-bin)]
     (if-not (.canExecute chrome-file)
@@ -647,74 +678,96 @@
                            (.newWebSocketBuilder)
                            (.buildAsync (URI/create ws-url) listener)
                            (.get 5000 TimeUnit/MILLISECONDS))
-                    js-expr (str "(async () => {"
-                                 "  const consoleErrors = [];"
-                                 "  const origErr = console.error;"
-                                 "  console.error = (...args) => { consoleErrors.push(args.map(String).join(' ')); origErr.apply(console, args); };"
-                                 "  const deadline = Date.now() + 14000;"
-                                 "  while (Date.now() < deadline && (!window.BitechoBrowser || !window.BitechoLightNode)) {"
-                                 "    await new Promise(r => setTimeout(r, 200));"
-                                 "  }"
-                                 "  if (!window.BitechoBrowser) return JSON.stringify({ok: false, error: 'BitechoBrowser-missing'});"
-                                 "  let st0 = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
-                                 "  if (!st0 || !st0.address) {"
-                                 "    try { await window.BitechoBrowser.initNode({relayUrl: 'https://ns1.bitecho.org/relay/v1', relayOnly: true}); } catch (e) {}"
-                                 "    await new Promise(r => setTimeout(r, 1200));"
-                                 "  }"
-                                 "  let art = null;"
-                                 "  if (window.BitechoLightNode && window.BitechoLightNode.getArtifact) {"
-                                 "    try { art = await window.BitechoLightNode.getArtifact({subnet: '" target-subnet "', cid: '" target-cid "', relayUrl: 'https://ns1.bitecho.org'}); } catch (e) { art = {ok: false, error: String(e)}; }"
-                                 "  }"
-                                 "  let bput = null, brest = null;"
-                                 "  if (window.BitechoLightNode && window.BitechoLightNode.backupPut) {"
-                                 "    try { bput = await window.BitechoLightNode.backupPut({subnet: 'bitecho.org/welcome-01', relayUrl: 'https://ns1.bitecho.org'}); } catch (e) { bput = {ok: false, error: String(e)}; }"
-                                 "  }"
-                                 "  if (bput && bput.ok && window.BitechoLightNode.backupRestore) {"
-                                 "    try { brest = await window.BitechoLightNode.backupRestore({subnet: 'bitecho.org/welcome-01', relayUrl: 'https://ns1.bitecho.org'}); } catch (e) { brest = {ok: false, error: String(e)}; }"
-                                 "  }"
-                                 "  const st = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
-                                 "  const trk = await fetch('/app/tracker/', {method: 'GET'}).then(r => r.status).catch(() => 0);"
-                                 "  return JSON.stringify({"
-                                 "    ok: true,"
-                                 "    version: window.BitechoBrowser.version || (st && st.version),"
-                                 "    address: st && st.address,"
-                                 "    principal_id: st && st.principal_id,"
-                                 "    sig_alg: st && st.sig_alg,"
-                                 "    sec_principal_id: st && st.security_flags && st.security_flags.principal_id,"
-                                 "    sec_sig_alg: st && st.security_flags && st.security_flags.sig_alg,"
-                                 "    env2_emit: st && st.security_flags && st.security_flags.env2_emit,"
-                                 "    env2_pin_status: st && st.security_flags && st.security_flags.env2_pin_status,"
-                                 "    tracker_http_status: trk,"
-                                 "    console_error_count: consoleErrors.length,"
-                                 "    console_errors: consoleErrors,"
-                                 "    backup_put_ok: !!(bput && bput.ok),"
-                                 "    backup_put_cid: (bput && (bput.cid || bput.last_cid)) || null,"
-                                 "    backup_put_error: (bput && bput.error) || null,"
-                                 "    backup_restore_ok: !!(brest && brest.ok),"
-                                 "    backup_restore_error: (brest && brest.error) || null,"
-                                 "    artifact: art ? {ok: !!art.ok, cid: art.cid || null, error: art.error || null, reason: art.reason || null, transport: art.transport || null, size: art.bytes ? art.bytes.length : 0} : null"
-                                 "  });"
-                                 "})()")
-                    eval-once! (fn [req-id]
-                                 (let [fut (CompletableFuture.)
-                                       _ (swap! pending assoc req-id fut)
-                                       cdp-cmd (json/write-str {"id" req-id
-                                                                "method" "Runtime.evaluate"
-                                                                "params" {"expression" js-expr
-                                                                          "awaitPromise" true
-                                                                          "returnByValue" true}})]
-                                   (.get (.sendText ws cdp-cmd true) 5000 TimeUnit/MILLISECONDS)
-                                   (.get fut (long timeout-ms) TimeUnit/MILLISECONDS)))
-                    cdp-res (loop [attempt 1]
-                              (let [r (eval-once! attempt)]
-                                (if (and (< attempt 8)
-                                         (some? (get r "error")))
-                                  (do (Thread/sleep 400) (recur (inc attempt)))
-                                  r)))
+                    eval-expr! (fn [base-id expr]
+                                 (loop [attempt 0]
+                                   (let [req-id (+ base-id attempt)
+                                         fut (CompletableFuture.)
+                                         _ (swap! pending assoc req-id fut)
+                                         cdp-cmd (json/write-str {"id" req-id
+                                                                  "method" "Runtime.evaluate"
+                                                                  "params" {"expression" expr
+                                                                            "awaitPromise" true
+                                                                            "returnByValue" true}})]
+                                     (.get (.sendText ws cdp-cmd true) 5000 TimeUnit/MILLISECONDS)
+                                     (let [r (.get fut (long timeout-ms) TimeUnit/MILLISECONDS)]
+                                       (if (and (< attempt 8) (some? (get r "error")))
+                                         (do (Thread/sleep 400) (recur (inc attempt)))
+                                         r)))))
+                    boot-expr (str "(async () => {"
+                                   "  window.__cdpErrors = [];"
+                                   "  const origErr = console.error;"
+                                   "  console.error = (...args) => { window.__cdpErrors.push(args.map(String).join(' ')); origErr.apply(console, args); };"
+                                   "  const deadline = Date.now() + 14000;"
+                                   "  while (Date.now() < deadline && (!window.BitechoBrowser || !window.BitechoLightNode)) {"
+                                   "    await new Promise(r => setTimeout(r, 200));"
+                                   "  }"
+                                   "  if (!window.BitechoBrowser) return JSON.stringify({ok: false, error: 'BitechoBrowser-missing'});"
+                                   "  await window.BitechoBrowser.initNode({relayUrl: 'https://ns1.bitecho.org/relay/v1', relayOnly: true});"
+                                   "  await new Promise(r => setTimeout(r, 1200));"
+                                   "  const stBoot = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
+                                   "  const trkResp = await fetch('/app/tracker/tracker.js', {method: 'GET'});"
+                                   "  const trkTxt = trkResp.ok ? await trkResp.text() : '';"
+                                   "  return JSON.stringify({"
+                                   "    ok: true,"
+                                   "    boot_principal_id: stBoot && stBoot.security_flags && stBoot.security_flags.principal_id,"
+                                   "    boot_sig_alg: stBoot && stBoot.security_flags && stBoot.security_flags.sig_alg,"
+                                   "    finalized_epoch: (stBoot && stBoot.finalized_epoch) || 0,"
+                                   "    tracker_http_status: trkResp.status,"
+                                   "    tracker_403_ux_present: trkTxt.includes('Unlock and connect your member identity in /app/')"
+                                   "  });"
+                                   "})()")
+                    boot-raw (eval-expr! 100 boot-expr)
+                    boot-str (get-in boot-raw ["result" "result" "value"])
+                    boot-map (when (string? boot-str) (json/read-str boot-str :key-fn keyword))
+                    v-json (mint-probe-spend-dac-json
+                            keystore-file pass-file
+                            (:boot_principal_id boot-map)
+                            (max (long (or current-epoch 0)) (long (or (:finalized_epoch boot-map) 0))))
+                    v-js (or v-json "null")
+                    rpc-expr (str "(async () => {"
+                                  "  const v = " v-js ";"
+                                  "  const artOpts = {subnet: '" target-subnet "', cid: '" target-cid "', relayUrl: 'https://ns1.bitecho.org'};"
+                                  "  if (v) artOpts.voucher = v;"
+                                  "  let art = null;"
+                                  "  if (window.BitechoLightNode && window.BitechoLightNode.getArtifact) {"
+                                  "    try { art = await window.BitechoLightNode.getArtifact(artOpts); } catch (e) { art = {ok: false, error: String(e)}; }"
+                                  "  }"
+                                  "  const bkOpts = {subnet: 'bitecho.org/welcome-01', relayUrl: 'https://ns1.bitecho.org'};"
+                                  "  if (v) bkOpts.voucher = v;"
+                                  "  let bput = null, brest = null;"
+                                  "  if (window.BitechoLightNode && window.BitechoLightNode.backupPut) {"
+                                  "    try { bput = await window.BitechoLightNode.backupPut(bkOpts); } catch (e) { bput = {ok: false, error: String(e)}; }"
+                                  "  }"
+                                  "  if (bput && bput.ok && window.BitechoLightNode.backupRestore) {"
+                                  "    try { brest = await window.BitechoLightNode.backupRestore(bkOpts); } catch (e) { brest = {ok: false, error: String(e)}; }"
+                                  "  }"
+                                  "  const st = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
+                                  "  const errs = window.__cdpErrors || [];"
+                                  "  return JSON.stringify({"
+                                  "    ok: true,"
+                                  "    version: window.BitechoBrowser.version || (st && st.version),"
+                                  "    address: st && st.address,"
+                                  "    principal_id: st && st.principal_id,"
+                                  "    sig_alg: st && st.sig_alg,"
+                                  "    sec_principal_id: st && st.security_flags && st.security_flags.principal_id,"
+                                  "    sec_sig_alg: st && st.security_flags && st.security_flags.sig_alg,"
+                                  "    env2_emit: st && st.security_flags && st.security_flags.env2_emit,"
+                                  "    env2_pin_status: st && st.security_flags && st.security_flags.env2_pin_status,"
+                                  "    console_error_count: errs.length,"
+                                  "    console_errors: errs,"
+                                  "    backup_put_ok: !!(bput && bput.ok),"
+                                  "    backup_put_cid: (bput && (bput.cid || bput.last_cid)) || null,"
+                                  "    backup_put_error: (bput && bput.error) || null,"
+                                  "    backup_restore_ok: !!(brest && brest.ok),"
+                                  "    backup_restore_error: (brest && brest.error) || null,"
+                                  "    artifact: art ? {ok: !!art.ok, cid: art.cid || null, error: art.error || null, reason: art.reason || null, transport: art.transport || null, size: art.bytes ? art.bytes.length : 0} : null"
+                                  "  });"
+                                  "})()")
+                    cdp-res (eval-expr! 200 rpc-expr)
                     val-str (get-in cdp-res ["result" "result" "value"])]
                 (try (.sendClose ws WebSocket/NORMAL_CLOSURE "done") (catch Exception _ nil))
                 (if (string? val-str)
-                  (json/read-str val-str :key-fn keyword)
+                  (merge (dissoc boot-map :ok) (json/read-str val-str :key-fn keyword))
                   {:ok? false :error :cdp-empty-result :raw cdp-res}))))
           (catch Exception e
             {:ok? false :error :cdp-probe-exception :message (.getMessage e)})
@@ -756,12 +809,22 @@
                                (let [d (json/read-str (:body r))]
                                  (pos? (long (or (get d "finalized_epoch") 0))))))
                         relay-statuses)
-        cdp (run-headless-chrome-app-probe! {})
+        latest-ep (->> relay-statuses
+                       (keep #(when (:ok? %) (get (json/read-str (:body %)) "finalized_epoch")))
+                       (reduce max 0))
+        cdp (run-headless-chrome-app-probe! {:current-epoch latest-ep})
         browser-v2-ok? (boolean (and (:ok cdp)
                                      (true? (:env2_emit cdp))
+                                     (string? (:boot_principal_id cdp))
+                                     (str/starts-with? (str (:boot_principal_id cdp)) "echp1")
+                                     (= "mldsa65" (:boot_sig_alg cdp))
                                      (string? (:sec_principal_id cdp))
                                      (str/starts-with? (str (:sec_principal_id cdp)) "echp1")
                                      (= "mldsa65" (:sec_sig_alg cdp))
+                                     (true? (:tracker_403_ux_present cdp))
+                                     (true? (:backup_put_ok cdp))
+                                     (true? (:backup_restore_ok cdp))
+                                     (zero? (long (or (:console_error_count cdp) 0)))
                                      (true? (get-in cdp [:artifact :ok]))
                                      (some? (get-in cdp [:artifact :transport]))
                                      (pos? (long (or (get-in cdp [:artifact :size]) 0)))))
