@@ -65,6 +65,7 @@
                (prop/for-all [path (gen/elements ["src/bitecho/light_node/args.cljc"
                                                   "src/bitecho/full_node_main.cljs"
                                                   "src/bitecho/node_main.cljs"
+                                                  "src/bitecho/hub/dispatch.cljc"
                                                   "src/bitecho/shell/browser_shell.cljs"
                                                   "resources/public/chat.js"])]
                              (let [req-ids (sg/required-scenarios-for-paths [path])
