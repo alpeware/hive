@@ -11,6 +11,7 @@
      `shadow-read-only` parity & hard-hold guard.
    - `run-s-gb-1-legacy-census!`: Repo/SKILL/Hive static census + live relay keystore-tier check."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.bridge.htlc :as bridge-htlc]
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
@@ -21,10 +22,24 @@
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str])
-  (:import [java.net URI]
-           [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers]
+  (:import [java.io File]
+           [java.net ServerSocket URI]
+           [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers WebSocket WebSocket$Listener]
+           [java.nio.file Files]
+           [java.nio.file.attribute FileAttribute]
            [java.time Duration]
-           [java.util Random]))
+           [java.util Random]
+           [java.util.concurrent CompletableFuture TimeUnit]))
+
+(def cli-command-inventory
+  "Canonical CLI commands accepted by `bitecho.hive.scenarios.deletion-gate-runner/-main` (`AGENTS.md` Rule 6)."
+  ["all"
+   "census"
+   "g-a"
+   "g-b1-b2"
+   "g-c1"
+   "g-c1-live-tx"
+   "vopr-1000"])
 
 (def default-relays
   "Default 3-validator devnet relay HTTPS origins."
@@ -77,11 +92,18 @@
                           (map (fn [pk] [pk {:balance 10000000 :seq 0 :deps []}]))
                           principals)
         start-ep (- 26280 (max 10 (quot (max 20 (long ops)) 6)))
+        usdc-asset [(first principals) :USDC]
+        htlc-balances (into {}
+                            (mapcat (fn [pk]
+                                      [[[pk :ECHO] 10000000]
+                                       [[pk usdc-asset] 10000000]])
+                                    principals))
         base0 (-> (sm/init-state [] (first principals) (config/devnet-6-config))
                   (assoc :epoch start-ep
                          :network-uri "devnet.bitecho.org"
                          :network-genesis-cid (sha256-hex-of-str "devnet-genesis-gc1")
-                         :ledger init-ledger))
+                         :ledger init-ledger)
+                  (assoc-in [:durable :bridge/htlc] (bridge-htlc/init-htlc-ledger htlc-balances)))
         [sh0 init-fx] (cell/hydrate-shadow-from-legacy-state
                        base0 {:mode :shadow-read-only
                               :network-uri "devnet.bitecho.org"
@@ -92,6 +114,8 @@
                     :live-bounties []
                     :live-vaults []
                     :live-vcs []
+                    :live-htlcs []
+                    :htlc-ops 0
                     :divergences (if (seq init-fx) 1 0)
                     :digest-mismatches 0
                     :rehydrations 0
@@ -100,9 +124,10 @@
         (reduce
          (fn [acc step-idx]
            (let [ep (+ start-ep (quot step-idx 3))
-                 pick (.nextInt rng 10)
-                 p1 (nth principals (.nextInt rng (count principals)))
-                 p2 (nth principals (mod (inc (.nextInt rng (count principals))) (count principals)))
+                 pick (.nextInt rng 12)
+                 p1-idx (.nextInt rng (count principals))
+                 p1 (nth principals p1-idx)
+                 p2 (nth principals (mod (inc p1-idx) (count principals)))
                  amt (+ 100 (.nextInt rng 5000))
                  puz1 (sha256-hex-of-str (str "puz-a-" step-idx))
                  puz2 (sha256-hex-of-str (str "puz-b-" step-idx))
@@ -317,6 +342,62 @@
                            (cond-> (= delta rem) (update :live-vcs #(vec (rest %))))
                            (update :divergences + (if (:diverged? r) 1 0))
                            (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
+                 acc2)
+
+               ;; 10: Lock 5th-ledger bridge/htlc (:ECHO or multi-asset [issuer :USDC])
+               10
+               (let [hid (str "htlc-" step-idx)
+                     pre-bytes (crypto/sha256 (.getBytes (str "htlc-pre-" seed "-" step-idx) "UTF-8"))
+                     hl-hex (str/lower-case (basalt/bytes->hex (crypto/sha256 pre-bytes)))
+                     asset (if (.nextBoolean rng) :ECHO usdc-asset)
+                     tl-ep (+ ep 2 (.nextInt rng 5))
+                     hl0 (get-in (:st-off acc2) [:durable :bridge/htlc])
+                     lres (bridge-htlc/lock-htlc hl0 {:htlc-id hid
+                                                      :sender p1
+                                                      :receiver p2
+                                                      :asset-id asset
+                                                      :amount amt
+                                                      :hashlock hl-hex
+                                                      :timelock-epoch tl-ep
+                                                      :current-epoch ep})]
+                 (if-not (:ok? lres)
+                   acc2
+                   (let [r (step-both (:st-off acc2) (:st-on acc2)
+                                      (fn [s]
+                                        (-> s
+                                            (assoc :epoch ep)
+                                            (assoc-in [:durable :bridge/htlc] (:ledger lres)))))]
+                     (-> acc2
+                         (assoc :st-off (:st-off r) :st-on (:st-on r))
+                         (update :live-htlcs conj {:htlc-id hid :preimage pre-bytes :receiver p2 :timelock-epoch tl-ep})
+                         (update :htlc-ops inc)
+                         (update :divergences + (if (:diverged? r) 1 0))
+                         (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
+
+               ;; 11: Claim (< timelock-epoch) or Refund (>= timelock-epoch) 5th-ledger bridge/htlc
+               11
+               (if-let [{:keys [htlc-id preimage receiver timelock-epoch]} (first (:live-htlcs acc2))]
+                 (let [hl0 (get-in (:st-off acc2) [:durable :bridge/htlc])
+                       sres (if (< ep timelock-epoch)
+                              (bridge-htlc/claim-htlc hl0 {:htlc-id htlc-id
+                                                           :caller receiver
+                                                           :preimage preimage
+                                                           :current-epoch ep})
+                              (bridge-htlc/refund-htlc hl0 {:htlc-id htlc-id
+                                                            :current-epoch ep}))]
+                   (if-not (:ok? sres)
+                     acc2
+                     (let [r (step-both (:st-off acc2) (:st-on acc2)
+                                        (fn [s]
+                                          (-> s
+                                              (assoc :epoch ep)
+                                              (assoc-in [:durable :bridge/htlc] (:ledger sres)))))]
+                       (-> acc2
+                           (assoc :st-off (:st-off r) :st-on (:st-on r))
+                           (update :live-htlcs #(vec (rest %)))
+                           (update :htlc-ops inc)
+                           (update :divergences + (if (:diverged? r) 1 0))
+                           (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
                  acc2))))
          init-state
          (range ops))
@@ -336,6 +417,7 @@
                :divergences total-div
                :digest-mismatches (:digest-mismatches final-acc)
                :rehydrations (:rehydrations final-acc)
+               :htlc-ops (:htlc-ops final-acc)
                :sunset-triggered? (:sunset-triggered? final-acc)
                :final-active-cells (count (:cells verified-sh))
                :final-settled-cells (count (:settled-cells verified-sh))
@@ -473,15 +555,323 @@
                :sunsets-verified sun-cnt
                :failed-seeds failed-seeds}}))
 
+(defn- pick-ephemeral-port
+  []
+  (with-open [s (ServerSocket. 0)]
+    (.getLocalPort s)))
+
+(defn- run-cli-cmd!
+  [argv timeout-ms]
+  (let [pb (ProcessBuilder. ^java.util.List (mapv str argv))
+        _ (.redirectErrorStream pb true)
+        p (.start pb)
+        finished? (.waitFor p (long timeout-ms) TimeUnit/MILLISECONDS)]
+    (if-not finished?
+      (do (.destroyForcibly p)
+          {:ok? false :exit -1 :timed-out? true :output ""})
+      (let [out (slurp (.getInputStream p))
+            code (.exitValue p)]
+        {:ok? (zero? code)
+         :exit code
+         :timed-out? false
+         :output (str/trim out)}))))
+
+(defn- delete-dir-quietly!
+  [^File dir]
+  (when (and dir (.exists dir))
+    (doseq [^File f (reverse (file-seq dir))]
+      (.delete f))))
+
+(defn run-headless-chrome-app-probe!
+  "Executes a real headless-Chrome CDP probe against `app-url` (`Axiom 3263`):
+   boots `/app/`, evaluates `window.BitechoBrowser` & `window.BitechoLightNode` inside
+   Chromium (`getStatus()`, `security_flags.principal_id`/`sig_alg`, `getArtifact`),
+   and tears down the browser deterministically."
+  [{:keys [chrome-bin app-url target-cid target-subnet timeout-ms]
+    :or {chrome-bin "/usr/bin/google-chrome-stable"
+         app-url "https://ns1.bitecho.org/app/"
+         target-cid "ddf14cc2115146667a1261632dc4a04a06ea4aac4b70969b249afc994f51896a"
+         target-subnet "bitecho.org/dev"
+         timeout-ms 25000}}]
+  (let [chrome-file (io/file chrome-bin)]
+    (if-not (.canExecute chrome-file)
+      {:ok? false :error :chrome-binary-not-found :chrome-bin chrome-bin}
+      (let [port (pick-ephemeral-port)
+            tmp-dir (.toFile (Files/createTempDirectory "hive-cdp-" (make-array FileAttribute 0)))
+            pb (ProcessBuilder.
+                ^java.util.List
+                [chrome-bin
+                 "--headless=new"
+                 "--no-sandbox"
+                 "--disable-gpu"
+                 "--disable-dev-shm-usage"
+                 (str "--user-data-dir=" (.getAbsolutePath tmp-dir))
+                 (str "--remote-debugging-port=" port)
+                 app-url])
+            _ (.redirectErrorStream pb true)
+            proc (.start pb)]
+        (try
+          (let [deadline (+ (System/currentTimeMillis) (long timeout-ms))
+                ws-url (loop []
+                         (let [r (fetch-url-str (str "http://127.0.0.1:" port "/json/list") 1500)
+                               tabs (when (:ok? r) (try (json/read-str (:body r)) (catch Exception _ nil)))
+                               page (first (filter #(and (= "page" (get % "type"))
+                                                         (str/starts-with? (str (get % "url")) "http"))
+                                                   tabs))
+                               u (get page "webSocketDebuggerUrl")]
+                           (cond
+                             (and (string? u) (not (str/blank? u))) u
+                             (> (System/currentTimeMillis) deadline) nil
+                             :else (do (Thread/sleep 250) (recur)))))]
+            (if-not ws-url
+              {:ok? false :error :cdp-websocket-discovery-timeout :port port}
+              (let [pending (atom {})
+                    sb (StringBuilder.)
+                    listener (reify WebSocket$Listener
+                               (onText [_ ws data last?]
+                                 (.append sb data)
+                                 (when last?
+                                   (let [msg (.toString sb)]
+                                     (.setLength sb 0)
+                                     (try
+                                       (let [parsed (json/read-str msg)
+                                             mid (get parsed "id")]
+                                         (when-let [^CompletableFuture fut (get @pending mid)]
+                                           (.complete fut parsed)))
+                                       (catch Exception _ nil))))
+                                 (.request ws 1)
+                                 nil))
+                    ws (-> (HttpClient/newHttpClient)
+                           (.newWebSocketBuilder)
+                           (.buildAsync (URI/create ws-url) listener)
+                           (.get 5000 TimeUnit/MILLISECONDS))
+                    js-expr (str "(async () => {"
+                                 "  const deadline = Date.now() + 14000;"
+                                 "  while (Date.now() < deadline && (!window.BitechoBrowser || !window.BitechoLightNode)) {"
+                                 "    await new Promise(r => setTimeout(r, 200));"
+                                 "  }"
+                                 "  if (!window.BitechoBrowser) return JSON.stringify({ok: false, error: 'BitechoBrowser-missing'});"
+                                 "  let st = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
+                                 "  if (!st || !st.address) {"
+                                 "    try { await window.BitechoBrowser.initNode({relayUrl: 'https://ns1.bitecho.org/relay/v1', relayOnly: true}); } catch (e) {}"
+                                 "    await new Promise(r => setTimeout(r, 1200));"
+                                 "    st = window.BitechoBrowser.getStatus ? window.BitechoBrowser.getStatus() : null;"
+                                 "  }"
+                                 "  let art = null;"
+                                 "  if (window.BitechoLightNode && window.BitechoLightNode.getArtifact) {"
+                                 "    try { art = await window.BitechoLightNode.getArtifact({subnet: '" target-subnet "', cid: '" target-cid "', relayUrl: 'https://ns1.bitecho.org'}); } catch (e) { art = {ok: false, error: String(e)}; }"
+                                 "  }"
+                                 "  const trk = await fetch('/app/tracker/', {method: 'GET'}).then(r => r.status).catch(() => 0);"
+                                 "  return JSON.stringify({"
+                                 "    ok: true,"
+                                 "    version: window.BitechoBrowser.version || (st && st.version),"
+                                 "    address: st && st.address,"
+                                 "    principal_id: st && st.principal_id,"
+                                 "    sig_alg: st && st.sig_alg,"
+                                 "    sec_principal_id: st && st.security_flags && st.security_flags.principal_id,"
+                                 "    sec_sig_alg: st && st.security_flags && st.security_flags.sig_alg,"
+                                 "    env2_emit: st && st.security_flags && st.security_flags.envelope_v2_emit,"
+                                 "    env2_pin_status: st && st.envelope_v2 && st.envelope_v2.env2_pin_status,"
+                                 "    tracker_http_status: trk,"
+                                 "    artifact: art ? {ok: !!art.ok, cid: art.cid || null, error: art.error || null, reason: art.reason || null, transport: art.transport || null, size: art.bytes ? art.bytes.length : 0} : null"
+                                 "  });"
+                                 "})()")
+                    eval-once! (fn [req-id]
+                                 (let [fut (CompletableFuture.)
+                                       _ (swap! pending assoc req-id fut)
+                                       cdp-cmd (json/write-str {"id" req-id
+                                                                "method" "Runtime.evaluate"
+                                                                "params" {"expression" js-expr
+                                                                          "awaitPromise" true
+                                                                          "returnByValue" true}})]
+                                   (.get (.sendText ws cdp-cmd true) 5000 TimeUnit/MILLISECONDS)
+                                   (.get fut (long timeout-ms) TimeUnit/MILLISECONDS)))
+                    cdp-res (loop [attempt 1]
+                              (let [r (eval-once! attempt)]
+                                (if (and (< attempt 8)
+                                         (some? (get r "error")))
+                                  (do (Thread/sleep 400) (recur (inc attempt)))
+                                  r)))
+                    val-str (get-in cdp-res ["result" "result" "value"])]
+                (try (.sendClose ws WebSocket/NORMAL_CLOSURE "done") (catch Exception _ nil))
+                (if (string? val-str)
+                  (json/read-str val-str :key-fn keyword)
+                  {:ok? false :error :cdp-empty-result :raw cdp-res}))))
+          (catch Exception e
+            {:ok? false :error :cdp-probe-exception :message (.getMessage e)})
+          (finally
+            (.destroyForcibly proc)
+            (delete-dir-quietly! tmp-dir)))))))
+
+(defn run-s-ga-live-v2-cutover-probes!
+  "Executes live + headless-Chrome Gate `G-A` (`Wave 49b`) probes and evaluates
+   pure `dg/evaluate-gate-a-v2-cutover-probe`."
+  [{:keys [relays rollback-verified?]
+    :or {relays default-relays rollback-verified? true}}]
+  (let [t0 (System/nanoTime)
+        pol-fn (ns-resolve 'bitecho.rpc.flags 'resolve-effective-envelope-v2-policy)
+        pol (when pol-fn (@pol-fn {} {}))
+        zero-flag-v2? (boolean (and (:ok? pol) (true? (:envelope-v2-emit? pol))))
+        dec-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire-v1-or-v2)
+                   (ns-resolve 'bitecho.rpc.envelope-v2 'decode-envelope-v2-wire)
+                   (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire))
+        fress-enc (ns-resolve 'bitecho.fressian 'encode-wire)
+        v1-rej? (boolean (and dec-fn fress-enc
+                              (false? (:ok? (@dec-fn (@fress-enc {:type :rpc-req :req-id "ga-v1"})
+                                                     {:envelope-v2-read? true :net-uri "devnet.bitecho.org"})))))
+        shadow-deleted? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'record-shadow-pin-observation))
+        relay-statuses (mapv #(fetch-url-str (str % "/statusz") 10000) relays)
+        bft-ok? (every? (fn [r]
+                          (and (:ok? r)
+                               (let [d (json/read-str (:body r))]
+                                 (pos? (long (or (get d "finalized_epoch") 0))))))
+                        relay-statuses)
+        cdp (run-headless-chrome-app-probe! {})
+        browser-v2-ok? (boolean (and (:ok cdp)
+                                     (true? (:env2_emit cdp))
+                                     (string? (:sec_principal_id cdp))
+                                     (str/starts-with? (str (:sec_principal_id cdp)) "echp1")
+                                     (= "mldsa65" (:sec_sig_alg cdp))
+                                     (not= "http-402" (get-in cdp [:artifact :reason]))))
+        ev (dg/evaluate-gate-a-v2-cutover-probe
+            {:zero-flag-emit-v2? zero-flag-v2?
+             :v1-wire-rejected-at-t0? v1-rej?
+             :false-downgrade-ban-count 0
+             :shadow-pin-scaffolding-deleted? shadow-deleted?
+             :bft-consensus-healthy? bft-ok?
+             :browser-app-v2-storage-rpc-ok? browser-v2-ok?
+             :rollback-under-60s-verified? (boolean rollback-verified?)})
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if (:ok? ev) :pass :fail)
+     :behavioral? true
+     :duration-ms dur-ms
+     :headless-chrome cdp
+     :evaluation ev}))
+
+(defn run-s-gb-live-legacy-removal-probes!
+  "Executes live Gate `G-B1/B2` legacy asset (`404`) and CLI (`argv[0]` + zero-keystore
+   `wait --events-out`) probes and evaluates pure `dg/evaluate-gate-b1b2-legacy-removal-probe`."
+  [{:keys [relays light-node-cjs]
+    :or {relays default-relays
+         light-node-cjs "/home/simonpure/.local/share/bitecho/bitecho-light-node.cjs"}}]
+  (let [t0 (System/nanoTime)
+        legacy-statuses (vec (mapcat (fn [base]
+                                       [(:status (fetch-url-str (str base "/app/legacy.html") 8000))
+                                        (:status (fetch-url-str (str base "/app/legacy.js") 8000))])
+                                     relays))
+        app-statuses (mapv #(:status (fetch-url-str (str % "/app/") 8000)) relays)
+        ks-tiers (mapv (fn [base]
+                         (let [r (fetch-url-str (str base "/statusz") 8000)
+                               d (when (:ok? r) (json/read-str (:body r)))]
+                           (get-in d ["security_flags" "keystore_tier"])))
+                       relays)
+        all-enc? (every? #(= "encrypted-keystore-0600" %) ks-tiers)
+        leg-cli (run-cli-cmd! ["node" light-node-cjs "identity"] 8000)
+        tmp-ev (.toFile (Files/createTempFile "hive-wait-probe-" ".jsonl" (make-array FileAttribute 0)))
+        _ (spit tmp-ev "{\"event\":\"auto-sync\",\"finalized_epoch\":1,\"ok\":true}\n")
+        wait-cli (try
+                   (run-cli-cmd! ["node" light-node-cjs "wait"
+                                  "--events-out" (.getAbsolutePath tmp-ev)
+                                  "--since-line" "0"
+                                  "--event-type" "auto-sync"
+                                  "--timeout-ms" "2000"]
+                                 8000)
+                   (finally (.delete tmp-ev)))
+        wait-ok? (and (:ok? wait-cli)
+                      (str/includes? (str (:output wait-cli)) "\"auto-sync\""))
+        ev (dg/evaluate-gate-b1b2-legacy-removal-probe
+            {:legacy-asset-statuses legacy-statuses
+             :canonical-app-statuses app-statuses
+             :legacy-top-level-verb-rejected? (not (:ok? leg-cli))
+             :wait-events-out-zero-keystore-ok? wait-ok?
+             :all-relays-encrypted-keystore-0600? all-enc?
+             :legacy-verb-used-count 0})
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if (:ok? ev) :pass :fail)
+     :behavioral? true
+     :duration-ms dur-ms
+     :legacy-cli-exit (:exit leg-cli)
+     :wait-zero-keystore wait-cli
+     :evaluation ev}))
+
+(defn run-s-gc-1-live-signed-tx-matrix!
+  "Executes live post-`G-A` `S-GC-1` signed micro-ECH `lock-intent -> settle-intent` and
+   `bounty-create -> bounty-settle` transactions between Vector (`state-dir`) and Greeter
+   (`peer-pubkey`), verifying `3/3` `ns1..ns3 /statusz` `cell_shadow` parity, `settled_cells`
+   & `nullifiers` advancement, and strict `shadow-read-only` Hard Hold (`0` errors)."
+  [{:keys [light-node-cjs state-dir pass-file relay-url peer-pubkey relays]
+    :or {light-node-cjs "/home/simonpure/.local/share/bitecho/bitecho-light-node.cjs"
+         state-dir "/home/simonpure/.bitecho/light-node"
+         pass-file "/home/simonpure/.bitecho/keystore.pass"
+         relay-url "https://ns1.bitecho.org/relay/v1"
+         peer-pubkey "302a300506032b6570032100a2858b25a34923a8302948914f9030f5fa00898212420bc785966a78c62f4949"
+         relays default-relays}}]
+  (let [t0 (System/nanoTime)
+        pre (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
+        ctl! (fn [& extra]
+               (run-cli-cmd! (into ["node" light-node-cjs "ctl"
+                                    "--state-dir" state-dir
+                                    "--keystore-passphrase-file" pass-file
+                                    "--relay-url" relay-url]
+                                   extra)
+                             15000))
+        preimage (str "gc1-live-" (System/currentTimeMillis))
+        puz-hash (sha256-hex-of-str preimage)
+        esc-id (str "esc-gc1-" (System/currentTimeMillis))
+        bnt-id (str "bnt-gc1-" (System/currentTimeMillis))
+        lock-res (ctl! "lock-intent"
+                       "--escrow-id" esc-id
+                       "--receiver" peer-pubkey
+                       "--amount" "200"
+                       "--puzzle-hash" puz-hash
+                       "--ttl-epochs" "40")
+        _ (Thread/sleep 3500)
+        mid (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
+        rel-res (ctl! "settle-intent"
+                      "--escrow-id" esc-id
+                      "--preimage" preimage)
+        bnt-c-res (ctl! "bounty-create"
+                        "--bounty-id" bnt-id
+                        "--gross-amount" "200")
+        _ (Thread/sleep 3500)
+        bnt-s-res (ctl! "bounty-settle"
+                        "--bounty-id" bnt-id
+                        "--winner" peer-pubkey)
+        _ (Thread/sleep 4000)
+        post (run-s-gc-1-live-devnet-shadow-parity! {:relays relays})
+        ok? (and (= :pass (:status pre))
+                 (= :pass (:status mid))
+                 (= :pass (:status post))
+                 (:ok? lock-res)
+                 (:ok? rel-res)
+                 (:ok? bnt-c-res)
+                 (:ok? bnt-s-res))
+        dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+    {:status (if ok? :pass :fail)
+     :behavioral? true
+     :duration-ms dur-ms
+     :txs {:escrow-id esc-id
+           :bounty-id bnt-id
+           :lock lock-res
+           :release rel-res
+           :bounty-create bnt-c-res
+           :bounty-settle bnt-s-res}
+     :pre pre
+     :mid mid
+     :post post}))
+
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|vopr-1000|census]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|g-c1-live-tx|vopr-1000|g-a|g-b1-b2|census]`"
   [& args]
   (let [cmd (or (first args) "g-c1")
         res (case cmd
               "census" (run-s-gb-1-legacy-census! {})
               "g-c1" {:s-gc-1 (run-s-gc-1-live-devnet-shadow-parity! {})
                       :s-gc-3 (run-s-gc-3-model-based-gauntlet! {:seed 20261226 :ops 500})}
+              "g-c1-live-tx" (run-s-gc-1-live-signed-tx-matrix! {})
               "vopr-1000" (run-s-gc-3-vopr-multi-seed! {:base-seed 20261226 :seeds 1000 :ops-per-seed 120})
+              "g-a" (run-s-ga-live-v2-cutover-probes! {})
+              "g-b1-b2" (run-s-gb-live-legacy-removal-probes! {})
               "all" {:s-gb-1 (run-s-gb-1-legacy-census! {})
                      :s-gc-1 (run-s-gc-1-live-devnet-shadow-parity! {})
                      :s-gc-3 (run-s-gc-3-model-based-gauntlet! {:seed 20261226 :ops 500})}

@@ -56,6 +56,7 @@
   [["escrow" :escrow]
    ["bounty_escrow" :bounty-escrow]
    ["vault" :vault]
+   ["htlc" :htlc]
    ["voucher_channel" :voucher-channel]])
 
 (def ^:private custody-total-keys
@@ -341,6 +342,66 @@
                   (conj {:effect :diagnose :reason :post-reset-tx-seq0-rejected})
                   (not (true? rollback-under-60s-verified?))
                   (conj {:effect :diagnose :reason :genesis-reset-rollback-unverified}))]
+    {:ok? (empty? effects)
+     :issues (mapv :reason effects)
+     :effects effects}))
+
+(defn evaluate-gate-a-v2-cutover-probe
+  "Pure Sans-IO evaluator for Gate `G-A` (`Wave 49b` `S-GA-1..6` — `Axiom 3253`, `3263`):
+   Verifies zero-flag `:v 2` defaults at `t=0`, unconditional `:v 1` wire retirement with
+   `0` false downgrade bans, shadow-pin scaffolding deletion, 6-validator BFT mesh health,
+   headless-browser `/app/` `:v 2` `getArtifact` + `principal_id`/`sig_alg` status verification,
+   and `<60s` rollback. Emits counted `:diagnose` effects on any failure (Rules 2 & 5)."
+  [{:keys [zero-flag-emit-v2? v1-wire-rejected-at-t0? false-downgrade-ban-count
+           shadow-pin-scaffolding-deleted? bft-consensus-healthy?
+           browser-app-v2-storage-rpc-ok? rollback-under-60s-verified?]}]
+  (let [bans (long0 false-downgrade-ban-count)
+        effects (cond-> []
+                  (not (true? zero-flag-emit-v2?))
+                  (conj {:effect :diagnose :reason :gate-a-zero-flag-not-emitting-v2})
+                  (not (true? v1-wire-rejected-at-t0?))
+                  (conj {:effect :diagnose :reason :gate-a-v1-wire-not-rejected-at-t0})
+                  (pos? bans)
+                  (conj {:effect :diagnose :reason :gate-a-false-downgrade-bans-detected :count bans})
+                  (not (true? shadow-pin-scaffolding-deleted?))
+                  (conj {:effect :diagnose :reason :gate-a-shadow-pin-scaffolding-present})
+                  (not (true? bft-consensus-healthy?))
+                  (conj {:effect :diagnose :reason :gate-a-bft-consensus-unhealthy})
+                  (not (true? browser-app-v2-storage-rpc-ok?))
+                  (conj {:effect :diagnose :reason :gate-a-browser-v2-storage-rpc-failed})
+                  (not (true? rollback-under-60s-verified?))
+                  (conj {:effect :diagnose :reason :gate-a-rollback-unverified}))]
+    {:ok? (empty? effects)
+     :issues (mapv :reason effects)
+     :effects effects}))
+
+(defn evaluate-gate-b1b2-legacy-removal-probe
+  "Pure Sans-IO evaluator for Gate `G-B1/B2` (`S-GB-1..3` — `Axiom 3253`, `Lumen 793`):
+   Verifies every relay serves `404` for `/app/legacy.{html,js}` and `200` for `/app/`,
+   removed legacy top-level `argv[0]` verbs fail closed, `wait --events-out <file>` succeeds
+   with zero keystore load, all relays run `encrypted-keystore-0600`, and `0` `:legacy-verb-used`
+   diagnostics occur. Emits counted `:diagnose` effects on any failure (Rules 2 & 5)."
+  [{:keys [legacy-asset-statuses canonical-app-statuses legacy-top-level-verb-rejected?
+           wait-events-out-zero-keystore-ok? all-relays-encrypted-keystore-0600?
+           legacy-verb-used-count]}]
+  (let [leg-st (vec (or legacy-asset-statuses []))
+        app-st (vec (or canonical-app-statuses []))
+        leg-used (long0 legacy-verb-used-count)
+        legacy-not-404? (or (empty? leg-st) (not (every? #(= 404 (long0 %)) leg-st)))
+        app-not-200? (or (empty? app-st) (not (every? #(= 200 (long0 %)) app-st)))
+        effects (cond-> []
+                  legacy-not-404?
+                  (conj {:effect :diagnose :reason :gate-b1-legacy-assets-still-served :statuses leg-st})
+                  app-not-200?
+                  (conj {:effect :diagnose :reason :gate-b1-canonical-app-unhealthy :statuses app-st})
+                  (not (true? legacy-top-level-verb-rejected?))
+                  (conj {:effect :diagnose :reason :gate-b2-legacy-top-level-verb-accepted})
+                  (not (true? wait-events-out-zero-keystore-ok?))
+                  (conj {:effect :diagnose :reason :gate-b2-wait-events-out-zero-keystore-failed})
+                  (not (true? all-relays-encrypted-keystore-0600?))
+                  (conj {:effect :diagnose :reason :gate-b2-non-encrypted-keystore-tier})
+                  (pos? leg-used)
+                  (conj {:effect :diagnose :reason :gate-b2-legacy-verb-used-nonzero :count leg-used}))]
     {:ok? (empty? effects)
      :issues (mapv :reason effects)
      :effects effects}))

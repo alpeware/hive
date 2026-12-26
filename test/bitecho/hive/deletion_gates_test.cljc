@@ -178,6 +178,60 @@
                          (empty? (:issues res))
                          (empty? (:effects res)))))))
 
+(defspec ^{:doc "Property: Gate G-A (:v 2 cutover & :v 1 deletion) pure probe evaluator passes iff zero-flag :v 2 defaults, t=0 :v 1 rejection (0 false bans), shadow-pin deletion, BFT health, browser :v 2 Storage-RPC, and <60s rollback all hold, emitting counted :diagnose on any failure."}
+  prop-gate-a-v2-cutover-probe-evaluator 50
+  (prop/for-all [zero-flag-v2? gen/boolean
+                 v1-rejected? gen/boolean
+                 false-bans (gen/choose 0 3)
+                 bft-ok? gen/boolean]
+                (let [res (dg/evaluate-gate-a-v2-cutover-probe
+                           {:zero-flag-emit-v2? zero-flag-v2?
+                            :v1-wire-rejected-at-t0? v1-rejected?
+                            :false-downgrade-ban-count false-bans
+                            :shadow-pin-scaffolding-deleted? true
+                            :bft-consensus-healthy? bft-ok?
+                            :browser-app-v2-storage-rpc-ok? true
+                            :rollback-under-60s-verified? true})
+                      expected-ok? (and zero-flag-v2? v1-rejected? (zero? false-bans) bft-ok?)]
+                  (if expected-ok?
+                    (and (true? (:ok? res))
+                         (empty? (:issues res))
+                         (empty? (:effects res)))
+                    (and (false? (:ok? res))
+                         (seq (:issues res))
+                         (every? #(= :diagnose (:effect %)) (:effects res)))))))
+
+(defspec ^{:doc "Property: Gate G-B1/B2 legacy asset & CLI shim removal evaluator passes iff all relays serve 404 for legacy.{html,js} and 200 for /app/, legacy top-level verbs fail closed, wait --events-out works with zero keystore, and 0 legacy-verb-used diagnostics fire."}
+  prop-gate-b1b2-legacy-removal-probe-evaluator 50
+  (prop/for-all [legacy-status (gen/elements [200 404])
+                 verb-rejected? gen/boolean
+                 wait-no-ks-ok? gen/boolean
+                 legacy-used-cnt (gen/choose 0 2)]
+                (let [res (dg/evaluate-gate-b1b2-legacy-removal-probe
+                           {:legacy-asset-statuses [legacy-status 404 404]
+                            :canonical-app-statuses [200 200 200]
+                            :legacy-top-level-verb-rejected? verb-rejected?
+                            :wait-events-out-zero-keystore-ok? wait-no-ks-ok?
+                            :all-relays-encrypted-keystore-0600? true
+                            :legacy-verb-used-count legacy-used-cnt})
+                      expected-ok? (and (= 404 legacy-status)
+                                        verb-rejected?
+                                        wait-no-ks-ok?
+                                        (zero? legacy-used-cnt))]
+                  (if expected-ok?
+                    (and (true? (:ok? res))
+                         (empty? (:issues res))
+                         (empty? (:effects res)))
+                    (and (false? (:ok? res))
+                         (seq (:issues res))
+                         (every? #(= :diagnose (:effect %)) (:effects res)))))))
+
+#?(:clj
+   (deftest deletion-gate-runner-cli-inventory-test
+     (testing "Rule 6 automated CLI verb inventory for deletion-gate-runner"
+       (is (= #{"all" "census" "g-a" "g-b1-b2" "g-c1" "g-c1-live-tx" "vopr-1000"}
+              (set runner/cli-command-inventory))))))
+
 #?(:clj
    (deftest g-c1-in-memory-500-op-multi-ledger-gauntlet-test
      (testing "S-GC-3: 500-op multi-ledger Cell-Shadow gauntlet (escrows, bounties, vaults + puzzle rotation + bootstrap sunset, rollup voucher channels, mid-run snapshot re-hydration, bit-identical checkpoint digests)"
