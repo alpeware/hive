@@ -229,11 +229,13 @@
       (is (= 7 (get-in r-flip-expected [:details :samples 0 :envelope-v2 :tx-v2]))))))
 
 (deftest live-int-cli-flag-inventory-and-fleet-pin-persist-opt-in-test
-  (testing "Rule 6 CLI flag inventory covers all LIVE-INT opt-in flags and --expect-fleet-env2-pin-persist fails closed on pin_enforce"
+  (testing "Rule 6 CLI flag inventory covers all LIVE-INT opt-in flags and Gate 2/Gate 3 pin-persist/pin-enforce opt-ins fail closed without explicit flags"
     (is (= ["--require-env2-positive"
             "--expect-env2-emit"
             "--expect-env2-pin-persist"
-            "--expect-fleet-env2-pin-persist"]
+            "--expect-fleet-env2-pin-persist"
+            "--expect-env2-pin-enforce"
+            "--expect-fleet-env2-pin-enforce"]
            runner/cli-flag-inventory))
     (let [mk-body (fn [pin-per? pin-enf?]
                     (json/write-str
@@ -251,7 +253,7 @@
                                         "env2_emit" true
                                         "env2_pin_enforce" pin-enf?
                                         "env2_pin_persist" pin-per?
-                                        "env2_pin_status" (if pin-per? "shadow-active" "shadow-disabled")}
+                                        "env2_pin_status" (cond pin-enf? "enforcing" pin-per? "shadow-active" :else "shadow-disabled")}
                       "envelope_v2" {"env2_tx_count" 3 "env2_rx_count" 12}
                       "diagnostics" {"runtime" {"diagnostics-counts" {}}}}))
           mk-get (fn [pin-per? pin-enf?]
@@ -259,14 +261,55 @@
                      (if (str/ends-with? url "/healthz")
                        {:ok? true :status 200 :body "{\"ok\":true}"}
                        {:ok? true :status 200 :body (mk-body pin-per? pin-enf?)})))
+          sha "dcfddada5ce1951a37c816962032768fbaefd9e8e2332d2b69c86070a0f63025"
+          mk-exec (fn [pin-per? pin-enf?]
+                    (fn [& args]
+                      (let [av (vec args)]
+                        (cond
+                          (some #{"--require-pqc=0" "--envelope-v2-emit=yes" "fasle" "-5" "--after-cursor" "--autonomous=0"} av)
+                          {:exit 1 :out "invalid-cli-flag" :err ""}
+                          (some #{"status"} av)
+                          {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha
+                                                         "security_flags" {"env2_read" true "env2_emit" true
+                                                                           "env2_pin_enforce" pin-enf? "env2_pin_persist" pin-per?}}) :err ""}
+                          (some #{"wait-event"} av)
+                          {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
+                          :else {:exit 1 :out "" :err "unexpected"}))))
           r-blocked (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true false)
                                                          :expect-env2-emit? true})
           r-optin (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true false)
                                                        :expect-env2-emit? true
                                                        :expect-fleet-env2-pin-persist? true})
-          r-enforce (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true true)
-                                                         :expect-env2-emit? true
-                                                         :expect-fleet-env2-pin-persist? true})]
+          r-enforce-blocked (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true true)
+                                                                 :expect-env2-emit? true
+                                                                 :expect-fleet-env2-pin-persist? true})
+          r-enforce-optin (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true true)
+                                                               :expect-env2-emit? true
+                                                               :expect-fleet-env2-pin-persist? true
+                                                               :expect-fleet-env2-pin-enforce? true})
+          r-enforce-missing (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true false)
+                                                                 :expect-env2-emit? true
+                                                                 :expect-fleet-env2-pin-persist? true
+                                                                 :expect-fleet-env2-pin-enforce? true})
+          r5-enforce-optin (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
+                                                                  :state-dir "/tmp/fake"
+                                                                  :expected-binary-sha256 sha
+                                                                  :expect-env2-emit? true
+                                                                  :expect-env2-pin-persist? true
+                                                                  :expect-env2-pin-enforce? true
+                                                                  :exec-fn (mk-exec true true)})
+          r5-enforce-missing (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
+                                                                    :state-dir "/tmp/fake"
+                                                                    :expected-binary-sha256 sha
+                                                                    :expect-env2-emit? true
+                                                                    :expect-env2-pin-persist? true
+                                                                    :expect-env2-pin-enforce? true
+                                                                    :exec-fn (mk-exec true false)})]
       (is (= :fail (:status r-blocked)))
       (is (= :pass (:status r-optin)))
-      (is (= :fail (:status r-enforce))))))
+      (is (= :fail (:status r-enforce-blocked)))
+      (is (= :pass (:status r-enforce-optin)))
+      (is (= :fail (:status r-enforce-missing)))
+      (is (= [:envelope-v2-pin-enforce-expected-true] (get-in r-enforce-missing [:details :hard-hold-violations])))
+      (is (= :pass (:status r5-enforce-optin)))
+      (is (= :fail (:status r5-enforce-missing))))))

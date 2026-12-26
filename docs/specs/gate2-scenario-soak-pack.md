@@ -33,8 +33,24 @@ clojure -M -m bitecho.hive.scenarios.gate2-pin-soak \
 
 Unknown `--*` flags or missing flag values fail closed with exit code `1`.
 
-## 3. Gate 3 (`env2_pin_enforce=true`) Exit Guardrail
+## 3. Gate 3 (`env2_pin_enforce=true`) Exit Guardrail & Post-Gate-3 Live Integration
 
 Even when `:ready-for-gate3-review?` evaluates to `true`, `:simon-go-still-required?`
 is unconditionally `true`: Gate 3 (`env2_pin_enforce=true`) and Cell-Shadow remain
 strictly OFF until separate explicit Simon GO.
+
+Once Gate 3 is explicitly approved and rolled out across `ns1..ns3` + `canary.edn` + `active.edn`
+(while Cell-Shadow remains strictly `:disabled`), post-Gate-3 `LIVE-INT-1..6` validates
+fleet and light-node `env2_pin_enforce=true` parity via the opt-in flags
+`--expect-env2-pin-enforce` and `--expect-fleet-env2-pin-enforce`:
+
+```bash
+clojure -M -m bitecho.hive.scenarios.bip059-live-integration \
+  <wave-sha> /tmp/gate3-live-int-1-6.md \
+  --require-env2-positive \
+  --expect-env2-emit \
+  --expect-env2-pin-persist \
+  --expect-fleet-env2-pin-persist \
+  --expect-env2-pin-enforce \
+  --expect-fleet-env2-pin-enforce
+```

@@ -230,3 +230,47 @@
                                                         (:hard-hold-violations ev))))))))
                :seed 20261226)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-fleet-parity-expect-fleet-env2-pin-enforce-opt-in-test
+  (testing "Opt-in :expect-fleet-env2-pin-enforce? true (Gate 3) requires pin-enforce=true on relays while ALWAYS blocking cell-shadow"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [opt-in? gen/boolean
+                              emit-on? gen/boolean
+                              pin-enf? gen/boolean
+                              pin-per? gen/boolean
+                              cell-on? gen/boolean]
+                             (let [mk (fn [relay]
+                                        (assoc healthy-relay-base
+                                               :relay relay
+                                               :cell-shadow-active? cell-on?
+                                               :envelope-v2 {:read-enabled? true
+                                                             :emit-enabled? emit-on?
+                                                             :pin-enforce? pin-enf?
+                                                             :pin-persist? pin-per?
+                                                             :tx-v2 2}))
+                                   samples [(mk "https://ns1.bitecho.org")
+                                            (mk "https://ns2.bitecho.org")
+                                            (mk "https://ns3.bitecho.org")]
+                                   ev (li/evaluate-fleet-parity
+                                       samples
+                                       {:expect-env2-emit? true
+                                        :expect-fleet-env2-pin-persist? true
+                                        :expect-fleet-env2-pin-enforce? opt-in?})
+                                   expected-ok? (and emit-on?
+                                                     pin-per?
+                                                     (= opt-in? pin-enf?)
+                                                     (not cell-on?))]
+                               (and (= expected-ok? (:ok? ev))
+                                    (= cell-on?
+                                       (boolean (some #{:cell-shadow-active}
+                                                      (:hard-hold-violations ev))))
+                                    (if opt-in?
+                                      (= (not pin-enf?)
+                                         (boolean (some #{:envelope-v2-pin-enforce-expected-true}
+                                                        (:hard-hold-violations ev))))
+                                      (= pin-enf?
+                                         (boolean (some #{:envelope-v2-pin-enforce-enabled}
+                                                        (:hard-hold-violations ev))))))))
+               :seed 20261227)]
+      (is (:pass? res) (pr-str res)))))
