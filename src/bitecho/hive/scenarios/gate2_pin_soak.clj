@@ -282,8 +282,8 @@
                                         :envelope-v2-pin-persist? true
                                         :rotation-registry rot-reg
                                         :env2-state st-pinned}}
-                br-rec-fn (ns-resolve 'bitecho.shell.browser 'record-browser-inbound-env2-event)
-                br-cnt-fn (ns-resolve 'bitecho.shell.browser 'build-browser-env2-counters)
+                br-rec-fn (try (requiring-resolve 'bitecho.shell.browser/record-browser-inbound-env2-event) (catch Exception _ nil))
+                br-cnt-fn (try (requiring-resolve 'bitecho.shell.browser/build-browser-env2-counters) (catch Exception _ nil))
                 br-node1 (if br-rec-fn
                            (@br-rec-fn br-node0 (assoc env-bcast :sender (:spki-hex seat)) :v1 @cm-rec-fn {:authenticated? true})
                            br-node0)

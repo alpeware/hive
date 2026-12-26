@@ -581,7 +581,7 @@
         tmp-dir (.toFile (Files/createTempDirectory "hive-soak-probe-" (into-array FileAttribute [])))
         run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))]
     (try
-      (let [r-id (run! "get" "--identity" "--state-dir" (.getAbsolutePath tmp-dir))
+      (let [r-id (run! "get" "--identity" "--state-dir" (.getAbsolutePath tmp-dir) "--ephemeral-keystore")
             ok? (and (= 0 (:exit r-id))
                      (str/includes? (str (:out r-id)) "\"pubkey\""))
             dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
@@ -866,7 +866,7 @@
         get! (or http-get-fn http-get-string)
         tmp-dir (.toFile (Files/createTempDirectory "hive-twin-probe-" (into-array FileAttribute [])))]
     (try
-      (let [newcomer-id (run! "get" "--identity" "--state-dir" (.getAbsolutePath tmp-dir))
+      (let [newcomer-id (run! "get" "--identity" "--state-dir" (.getAbsolutePath tmp-dir) "--ephemeral-keystore")
             newcomer-help (run! "help" "send")
             newcomer-ok? (and (= 0 (:exit newcomer-id))
                               (= 0 (:exit newcomer-help))

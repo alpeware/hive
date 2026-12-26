@@ -769,18 +769,22 @@
                        relays)
         all-enc? (every? #(= "encrypted-keystore-0600" %) ks-tiers)
         leg-cli (run-cli-cmd! ["node" light-node-cjs "identity"] 8000)
-        tmp-ev (.toFile (Files/createTempFile "hive-wait-probe-" ".jsonl" (make-array FileAttribute 0)))
-        _ (spit tmp-ev "{\"event\":\"auto-sync\",\"finalized_epoch\":1,\"ok\":true}\n")
+        tmp-dir (.toFile (Files/createTempDirectory "hive-wait-probe-" (make-array FileAttribute 0)))
+        tmp-ev (io/file tmp-dir "events.jsonl")
+        _ (spit tmp-ev "")
+        _ (future
+            (Thread/sleep 250)
+            (spit tmp-ev "{\"event\":\"broadcast-received\",\"text\":\"gb2-probe\",\"timestamp_ms\":1000}\n" :append true))
         wait-cli (try
                    (run-cli-cmd! ["node" light-node-cjs "wait"
+                                  "--state-dir" (.getAbsolutePath tmp-dir)
                                   "--events-out" (.getAbsolutePath tmp-ev)
-                                  "--since-line" "0"
-                                  "--event-type" "auto-sync"
-                                  "--timeout-ms" "2000"]
+                                  "--types" "broadcast-received"
+                                  "--timeout-ms" "3000"]
                                  8000)
-                   (finally (.delete tmp-ev)))
+                   (finally (delete-dir-quietly! tmp-dir)))
         wait-ok? (and (:ok? wait-cli)
-                      (str/includes? (str (:output wait-cli)) "\"auto-sync\""))
+                      (str/includes? (str (:output wait-cli)) "\"broadcast-received\""))
         ev (dg/evaluate-gate-b1b2-legacy-removal-probe
             {:legacy-asset-statuses legacy-statuses
              :canonical-app-statuses app-statuses
