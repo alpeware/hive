@@ -56,7 +56,8 @@
    "--expect-fleet-env2-pin-persist"
    "--expect-env2-pin-enforce"
    "--expect-fleet-env2-pin-enforce"
-   "--expect-fleet-pre-auth-cookie-enforce"])
+   "--expect-fleet-pre-auth-cookie-enforce"
+   "--expect-fleet-cell-shadow-read-only"])
 
 (defn- http-get-string
   [url timeout-ms]
@@ -177,8 +178,20 @@
          :require-pqc? (boolean (get sf "require_pqc"))
          :require-pqc-validator-qc? (boolean (get sf "require_pqc_validator_qc"))
          :validator-pqc-qc-ready? (boolean (get sf "validator_pqc_qc_ready"))
+         :cell-shadow-mode (when (map? cs) (some-> (get cs "mode") str str/trim str/lower-case))
          :cell-shadow-active? (boolean (and (map? cs)
-                                            (not (#{"disabled" nil false} (get cs "mode")))))
+                                            (not (#{"disabled" "" nil "false"}
+                                                  (some-> (get cs "mode") str str/trim str/lower-case)))))
+         :cell-shadow-healthy? (when (map? cs)
+                                 (boolean (if (contains? cs "healthy")
+                                            (get cs "healthy")
+                                            (get cs "healthy?"))))
+         :cell-shadow-error-count (if (map? cs)
+                                    (+ (long (or (get cs "divergence_count") (get cs "divergence-count") 0))
+                                       (long (or (get cs "conservation_error_count") (get cs "conservation-error-count") 0))
+                                       (long (or (get cs "puzzle_cid_drift_count") (get cs "puzzle-cid-drift-count") 0))
+                                       (long (or (get cs "mirror_error_count") (get cs "mirror-error-count") 0)))
+                                    0)
          :pre-auth-cookie-enforce? (boolean (or (get sf "pre_auth_cookie_enforce")
                                                 (get-in d ["defense" "phase2" "enforce"])))
          :envelope-v2 (let [merged (merge (when (map? sf) sf)
@@ -206,10 +219,11 @@
    exceeding `:max-event-loop-lag-p95-ms` after `recheck-delay-ms` via `sg/resolve-two-sample-lag-ms`."
   [{:keys [relays http-get-fn timeout-ms max-epoch-skew recheck-delay-ms sleep-fn
            expect-env2-emit? expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?
-           expect-fleet-pre-auth-cookie-enforce?]
+           expect-fleet-pre-auth-cookie-enforce? expect-fleet-cell-shadow-read-only?]
     :or {relays default-relays timeout-ms 10000 max-epoch-skew 2 recheck-delay-ms 2000
          expect-env2-emit? false expect-fleet-env2-pin-persist? false
-         expect-fleet-env2-pin-enforce? false expect-fleet-pre-auth-cookie-enforce? false}}]
+         expect-fleet-env2-pin-enforce? false expect-fleet-pre-auth-cookie-enforce? false
+         expect-fleet-cell-shadow-read-only? false}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn http-get-string)
         sleep! (or sleep-fn #(Thread/sleep (long %)))
@@ -241,7 +255,8 @@
                                               :expect-env2-emit? (boolean expect-env2-emit?)
                                               :expect-fleet-env2-pin-persist? (boolean expect-fleet-env2-pin-persist?)
                                               :expect-fleet-env2-pin-enforce? (boolean expect-fleet-env2-pin-enforce?)
-                                              :expect-fleet-pre-auth-cookie-enforce? (boolean expect-fleet-pre-auth-cookie-enforce?)})
+                                              :expect-fleet-pre-auth-cookie-enforce? (boolean expect-fleet-pre-auth-cookie-enforce?)
+                                              :expect-fleet-cell-shadow-read-only? (boolean expect-fleet-cell-shadow-read-only?)})
         ok? (and (:ok? ev) all-healthz-ok?)
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
@@ -619,6 +634,7 @@
            require-env2-positive? expect-env2-emit? expect-env2-pin-persist?
            expect-fleet-env2-pin-persist? expect-env2-pin-enforce?
            expect-fleet-env2-pin-enforce? expect-fleet-pre-auth-cookie-enforce?
+           expect-fleet-cell-shadow-read-only?
            exec-fn http-get-fn http-get-bytes-fn http-head-fn http-post-fn]
     :or {wave-sha "live"
          relays default-relays
@@ -630,7 +646,8 @@
          expect-fleet-env2-pin-persist? false
          expect-env2-pin-enforce? false
          expect-fleet-env2-pin-enforce? false
-         expect-fleet-pre-auth-cookie-enforce? false}}]
+         expect-fleet-pre-auth-cookie-enforce? false
+         expect-fleet-cell-shadow-read-only? false}}]
   (let [bin (or light-node-bin (soak/default-light-node-bin))
         sd (or state-dir (str (System/getProperty "user.home") "/.bitecho/light-node"))
         r1 (run-live-int-1-fleet-parity {:relays relays
@@ -639,7 +656,8 @@
                                          :expect-env2-emit? expect-env2-emit?
                                          :expect-fleet-env2-pin-persist? expect-fleet-env2-pin-persist?
                                          :expect-fleet-env2-pin-enforce? expect-fleet-env2-pin-enforce?
-                                         :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth-cookie-enforce?})
+                                         :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth-cookie-enforce?
+                                         :expect-fleet-cell-shadow-read-only? expect-fleet-cell-shadow-read-only?})
         r2 (run-live-int-2-artifact-lifecycle {:light-node-bin bin :state-dir sd :exec-fn exec-fn})
         r3 (run-live-int-3-canary-active-sri {:endpoints endpoints
                                               :http-get-fn http-get-fn
@@ -674,7 +692,7 @@
     (assoc verdict :markdown-report (li/render-markdown-report verdict))))
 
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist] [--expect-fleet-env2-pin-persist] [--expect-env2-pin-enforce] [--expect-fleet-env2-pin-enforce] [--expect-fleet-pre-auth-cookie-enforce]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist] [--expect-fleet-env2-pin-persist] [--expect-env2-pin-enforce] [--expect-fleet-env2-pin-enforce] [--expect-fleet-pre-auth-cookie-enforce] [--expect-fleet-cell-shadow-read-only]`"
   [& args]
   (let [pos-args (remove #(str/starts-with? (str %) "--") args)
         wave-sha (or (first pos-args) "live")
@@ -686,6 +704,7 @@
         expect-pin-enforce? (boolean (some #{"--expect-env2-pin-enforce"} args))
         expect-fleet-pin-enforce? (boolean (some #{"--expect-fleet-env2-pin-enforce"} args))
         expect-fleet-pre-auth? (boolean (some #{"--expect-fleet-pre-auth-cookie-enforce"} args))
+        expect-fleet-cs-ro? (boolean (some #{"--expect-fleet-cell-shadow-read-only"} args))
         res (run-bip059-live-integration! {:wave-sha wave-sha
                                            :require-env2-positive? req-env2?
                                            :expect-env2-emit? expect-emit?
@@ -693,7 +712,8 @@
                                            :expect-fleet-env2-pin-persist? expect-fleet-pin-persist?
                                            :expect-env2-pin-enforce? expect-pin-enforce?
                                            :expect-fleet-env2-pin-enforce? expect-fleet-pin-enforce?
-                                           :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth?})]
+                                           :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth?
+                                           :expect-fleet-cell-shadow-read-only? expect-fleet-cs-ro?})]
     (when out-path
       (spit out-path (:markdown-report res)))
     (println (:markdown-report res))

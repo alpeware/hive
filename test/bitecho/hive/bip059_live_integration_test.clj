@@ -236,7 +236,8 @@
             "--expect-fleet-env2-pin-persist"
             "--expect-env2-pin-enforce"
             "--expect-fleet-env2-pin-enforce"
-            "--expect-fleet-pre-auth-cookie-enforce"]
+            "--expect-fleet-pre-auth-cookie-enforce"
+            "--expect-fleet-cell-shadow-read-only"]
            runner/cli-flag-inventory))
     (let [mk-body (fn [pin-per? pin-enf?]
                     (json/write-str
@@ -356,4 +357,53 @@
       (is (= [:pre-auth-cookie-enforce-enabled] (get-in r-pa-blocked [:details :hard-hold-violations])))
       (is (= :pass (:status r-pa-optin)))
       (is (= :fail (:status r-pa-missing)))
-      (is (= [:pre-auth-cookie-enforce-expected-true] (get-in r-pa-missing [:details :hard-hold-violations]))))))
+      (is (= [:pre-auth-cookie-enforce-expected-true] (get-in r-pa-missing [:details :hard-hold-violations]))))
+    (let [mk-cs-get (fn [cs-map]
+                      (fn [url _]
+                        (if (str/ends-with? url "/healthz")
+                          {:ok? true :status 200 :body "{\"ok\":true}"}
+                          {:ok? true :status 200
+                           :body (json/write-str
+                                  {"finalized_epoch" 366000
+                                   "version" "0.23.28"
+                                   "stalled" false
+                                   "latency" {"state_save_latency_ms" {"p95" 0.0}
+                                              "event_loop_lag_ms" {"p95" 12.0}}
+                                   "memory" {"heap-used-bytes" 48000000}
+                                   "security_flags" {"subnet_id" "bitecho.org/infra"
+                                                     "require_pqc" true
+                                                     "require_pqc_validator_qc" true
+                                                     "validator_pqc_qc_ready" true
+                                                     "env2_read" true
+                                                     "env2_emit" true
+                                                     "env2_pin_enforce" true
+                                                     "env2_pin_persist" true
+                                                     "pre_auth_cookie_enforce" true}
+                                   "cell_shadow" cs-map
+                                   "envelope_v2" {"env2_tx_count" 3 "env2_rx_count" 12}
+                                   "diagnostics" {"runtime" {"diagnostics-counts" {}}}})})))
+          base-opts {:expect-env2-emit? true
+                     :expect-fleet-env2-pin-persist? true
+                     :expect-fleet-env2-pin-enforce? true
+                     :expect-fleet-pre-auth-cookie-enforce? true}
+          cs-ok {"mode" "shadow-read-only" "healthy" true "divergence_count" 0 "conservation_error_count" 0}
+          cs-div {"mode" "shadow-read-only" "healthy" false "divergence_count" 1 "conservation_error_count" 0}
+          cs-cutover {"mode" "active-cutover" "healthy" true "divergence_count" 0}
+          r-cs-blocked (runner/run-live-int-1-fleet-parity (assoc base-opts :http-get-fn (mk-cs-get cs-ok)))
+          r-cs-optin (runner/run-live-int-1-fleet-parity (assoc base-opts
+                                                                :http-get-fn (mk-cs-get cs-ok)
+                                                                :expect-fleet-cell-shadow-read-only? true))
+          r-cs-div (runner/run-live-int-1-fleet-parity (assoc base-opts
+                                                              :http-get-fn (mk-cs-get cs-div)
+                                                              :expect-fleet-cell-shadow-read-only? true))
+          r-cs-cutover (runner/run-live-int-1-fleet-parity (assoc base-opts
+                                                                  :http-get-fn (mk-cs-get cs-cutover)
+                                                                  :expect-fleet-cell-shadow-read-only? true))]
+      (is (= :fail (:status r-cs-blocked)))
+      (is (= [:cell-shadow-active] (get-in r-cs-blocked [:details :hard-hold-violations])))
+      (is (= :pass (:status r-cs-optin)))
+      (is (= :fail (:status r-cs-div)))
+      (is (some #{:cell-shadow-unhealthy} (get-in r-cs-div [:details :hard-hold-violations])))
+      (is (some #{:cell-shadow-parity-error} (get-in r-cs-div [:details :hard-hold-violations])))
+      (is (= :fail (:status r-cs-cutover)))
+      (is (some #{:cell-shadow-write-cutover-prohibited} (get-in r-cs-cutover [:details :hard-hold-violations]))))))

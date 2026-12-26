@@ -58,3 +58,8 @@ clojure -M -m bitecho.hive.scenarios.bip059-live-integration \
 For Gate 4 (`--pre-auth-cookie-enforce=true` across `ns1..ns3`, while Cell-Shadow remains `:disabled`),
 add `--expect-fleet-pre-auth-cookie-enforce` (without that opt-in flag, `LIVE-INT-1` fails closed on
 any relay reporting `pre_auth_cookie_enforce=true` / `defense.phase2.enforce=true`).
+
+For Wave 50 Cell-Shadow Read-Only (`cell_shadow.mode == "shadow-read-only"` across `ns1..ns3`),
+add `--expect-fleet-cell-shadow-read-only` (requires `mode == "shadow-read-only"`, `healthy == true`,
+and zero `divergence_count` / `conservation_error_count` / `puzzle_cid_drift_count` / `mirror_error_count`,
+while ALWAYS failing closed on `:genesis-reserved` or `:active-cutover` write-cutover modes).

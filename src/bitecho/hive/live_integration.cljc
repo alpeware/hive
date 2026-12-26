@@ -41,14 +41,17 @@
    When `:expect-fleet-env2-pin-enforce?` is truthy (opt-in `--expect-fleet-env2-pin-enforce`
    for Gate 3 enforcement), requires `:pin-enforce? true`.
    When `:expect-fleet-pre-auth-cookie-enforce?` is truthy (opt-in `--expect-fleet-pre-auth-cookie-enforce`
-   for Gate 4 enforcement), requires `:pre-auth-cookie-enforce? true` while ALWAYS strictly holding
-   cell-shadow OFF."
+   for Gate 4 enforcement), requires `:pre-auth-cookie-enforce? true`.
+   When `:expect-fleet-cell-shadow-read-only?` is truthy (opt-in `--expect-fleet-cell-shadow-read-only`
+   for Wave 50 read-only shadow parity), requires `:cell-shadow-mode` in `{\"shadow-read-only\" \"read-only\"}`,
+   `:cell-shadow-healthy? true`, and `:cell-shadow-error-count == 0`, while ALWAYS failing closed on
+   any write-cutover / genesis-reserved mode."
   [samples & [{:keys [max-epoch-skew min-relays expect-env2-emit?
                       expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?
-                      expect-fleet-pre-auth-cookie-enforce?]
+                      expect-fleet-pre-auth-cookie-enforce? expect-fleet-cell-shadow-read-only?]
                :or {max-epoch-skew 2 min-relays 3 expect-env2-emit? false
                     expect-fleet-env2-pin-persist? false expect-fleet-env2-pin-enforce? false
-                    expect-fleet-pre-auth-cookie-enforce? false}}]]
+                    expect-fleet-pre-auth-cookie-enforce? false expect-fleet-cell-shadow-read-only? false}}]]
   (let [xs (vec (or samples []))
         ok-xs (vec (filter :ok? xs))
         unreachable (vec (keep #(when-not (:ok? %) (or (:relay %) :unknown)) xs))
@@ -83,9 +86,17 @@
          (distinct
           (mapcat
            (fn [s]
-             (let [e2 (:envelope-v2 s)]
+             (let [e2 (:envelope-v2 s)
+                   cs-mode (some-> (:cell-shadow-mode s) str str/trim str/lower-case)
+                   cs-ro? (contains? #{"shadow-read-only" "read-only"} cs-mode)
+                   cs-cutover? (and (true? (:cell-shadow-active? s)) (not cs-ro?))
+                   cs-err-cnt (long (or (:cell-shadow-error-count s) 0))]
                (cond-> []
-                 (true? (:cell-shadow-active? s)) (conj :cell-shadow-active)
+                 (and (not expect-fleet-cell-shadow-read-only?) (true? (:cell-shadow-active? s))) (conj :cell-shadow-active)
+                 (and (true? expect-fleet-cell-shadow-read-only?) cs-cutover?) (conj :cell-shadow-write-cutover-prohibited)
+                 (and (true? expect-fleet-cell-shadow-read-only?) (not cs-ro?)) (conj :cell-shadow-read-only-expected)
+                 (and (true? expect-fleet-cell-shadow-read-only?) cs-ro? (not (true? (:cell-shadow-healthy? s)))) (conj :cell-shadow-unhealthy)
+                 (and (true? expect-fleet-cell-shadow-read-only?) cs-ro? (pos? cs-err-cnt)) (conj :cell-shadow-parity-error)
                  (and (not expect-fleet-pre-auth-cookie-enforce?) (true? (:pre-auth-cookie-enforce? s))) (conj :pre-auth-cookie-enforce-enabled)
                  (and (true? expect-fleet-pre-auth-cookie-enforce?) (not (true? (:pre-auth-cookie-enforce? s)))) (conj :pre-auth-cookie-enforce-expected-true)
                  (and (not expect-env2-emit?) (true? (:emit-enabled? e2))) (conj :envelope-v2-emit-enabled)

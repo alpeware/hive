@@ -316,3 +316,62 @@
                                                         (:hard-hold-violations ev))))))))
                :seed 20261228)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-fleet-parity-expect-fleet-cell-shadow-read-only-opt-in-test
+  (testing "Opt-in :expect-fleet-cell-shadow-read-only? true (Wave 50) requires shadow-read-only + healthy=true + error-count=0 and ALWAYS blocks write-cutover modes"
+    (let [res (tc/quick-check
+               80
+               (prop/for-all [opt-in? gen/boolean
+                              cs-mode (gen/elements [nil "disabled" "shadow-read-only" "genesis-reserved" "active-cutover"])
+                              cs-healthy? gen/boolean
+                              cs-errors (gen/choose 0 3)]
+                             (let [active? (boolean (and cs-mode (not= "disabled" cs-mode)))
+                                   mk (fn [relay]
+                                        (assoc healthy-relay-base
+                                               :relay relay
+                                               :cell-shadow-active? active?
+                                               :cell-shadow-mode cs-mode
+                                               :cell-shadow-healthy? cs-healthy?
+                                               :cell-shadow-error-count cs-errors
+                                               :pre-auth-cookie-enforce? true
+                                               :envelope-v2 {:read-enabled? true
+                                                             :emit-enabled? true
+                                                             :pin-enforce? true
+                                                             :pin-persist? true
+                                                             :tx-v2 2}))
+                                   samples [(mk "https://ns1.bitecho.org")
+                                            (mk "https://ns2.bitecho.org")
+                                            (mk "https://ns3.bitecho.org")]
+                                   ev (li/evaluate-fleet-parity
+                                       samples
+                                       {:expect-env2-emit? true
+                                        :expect-fleet-env2-pin-persist? true
+                                        :expect-fleet-env2-pin-enforce? true
+                                        :expect-fleet-pre-auth-cookie-enforce? true
+                                        :expect-fleet-cell-shadow-read-only? opt-in?})
+                                   read-only-mode? (= "shadow-read-only" cs-mode)
+                                   cutover-mode? (contains? #{"genesis-reserved" "active-cutover"} cs-mode)
+                                   expected-ok? (if opt-in?
+                                                  (and read-only-mode? cs-healthy? (zero? cs-errors))
+                                                  (not active?))]
+                               (and (= expected-ok? (:ok? ev))
+                                    (if opt-in?
+                                      (and (= cutover-mode?
+                                              (boolean (some #{:cell-shadow-write-cutover-prohibited}
+                                                             (:hard-hold-violations ev))))
+                                           (= (not read-only-mode?)
+                                              (boolean (some #{:cell-shadow-read-only-expected}
+                                                             (:hard-hold-violations ev))))
+                                           (if read-only-mode?
+                                             (and (= (not cs-healthy?)
+                                                     (boolean (some #{:cell-shadow-unhealthy}
+                                                                    (:hard-hold-violations ev))))
+                                                  (= (pos? cs-errors)
+                                                     (boolean (some #{:cell-shadow-parity-error}
+                                                                    (:hard-hold-violations ev)))))
+                                             true))
+                                      (= active?
+                                         (boolean (some #{:cell-shadow-active}
+                                                        (:hard-hold-violations ev))))))))
+               :seed 20261229)]
+      (is (:pass? res) (pr-str res)))))
