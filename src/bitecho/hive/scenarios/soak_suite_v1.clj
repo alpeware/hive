@@ -1346,7 +1346,11 @@
                         (and (= :v2 mixed-sel) (= :v2 pure-sel) (contains? #{:v1 :v2} off-sel)))
                       true)
           ;; 5. Naive Fressian backref wire bytes fail closed on v2 decoder
-          bad-backref (when decode-in-fn (@decode-in-fn (fressian/encode-wire v2-env) {:net-uri net-uri}))
+          naive-write-fn (try (requiring-resolve 'fressian.core/write) (catch Exception _ nil))
+          naive-backref-bytes (if naive-write-fn
+                                (@naive-write-fn (fressian/normalize-for-wire v2-env))
+                                (fressian/encode-wire v2-env))
+          bad-backref (when decode-in-fn (@decode-in-fn naive-backref-bytes {:net-uri net-uri}))
           backref-ok? (and (some? bad-backref)
                            (false? (:ok? bad-backref))
                            (= :env2-forbidden-wire-backref (:error bad-backref)))
