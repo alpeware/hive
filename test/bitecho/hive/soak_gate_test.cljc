@@ -774,3 +774,68 @@
                                            (true? (:promote? dec)))))))
                :seed 2026122504)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-gate-a-wave49b-and-c1b-live-paths-diff-coverage-test
+  (testing "Batched Gate G-A (Wave 49b) + GATE-C1B-LIVE src paths (including shell/agent_sim.clj) map cleanly with diff-coverage == 1.0 and block on failure"
+    (let [ga-paths ["src/bitecho/bridge/htlc.cljc"
+                    "src/bitecho/browser_cli.cljc"
+                    "src/bitecho/browser_main.cljs"
+                    "src/bitecho/config/flags.cljc"
+                    "src/bitecho/core/data.cljc"
+                    "src/bitecho/core/infra.cljc"
+                    "src/bitecho/core/mesh.cljc"
+                    "src/bitecho/core/protocol/faucet.cljc"
+                    "src/bitecho/core/protocol/relay.cljc"
+                    "src/bitecho/economy/cell_shadow.cljc"
+                    "src/bitecho/fressian.cljc"
+                    "src/bitecho/full_node_main.cljs"
+                    "src/bitecho/hub/dispatch.cljc"
+                    "src/bitecho/hub/economy.cljc"
+                    "src/bitecho/hub/ops.cljc"
+                    "src/bitecho/hub/persistence.cljc"
+                    "src/bitecho/hub/sync.cljc"
+                    "src/bitecho/hub/wire_ingress.cljc"
+                    "src/bitecho/kernel.cljc"
+                    "src/bitecho/light_node/args.cljc"
+                    "src/bitecho/light_node/cli.cljc"
+                    "src/bitecho/light_node/runtime.cljc"
+                    "src/bitecho/node_main.cljs"
+                    "src/bitecho/rpc/envelope_v2.cljc"
+                    "src/bitecho/schema.cljc"
+                    "src/bitecho/shell/agent_sim.clj"
+                    "src/bitecho/shell/browser.cljc"
+                    "src/bitecho/shell/http.clj"
+                    "src/bitecho/shell/identity.clj"
+                    "src/bitecho/shell/identity_shared.cljc"
+                    "src/bitecho/shell/light_node.clj"
+                    "src/bitecho/shell/light_node_shared.cljc"
+                    "src/bitecho/shell/mesh.clj"
+                    "src/bitecho/shell/server_shared.cljc"
+                    "src/bitecho/state_machine.cljc"
+                    "src/bitecho/status/core.cljc"
+                    "src/bitecho/transport/rpc.cljc"]
+          res (tc/quick-check
+               50
+               (prop/for-all [subset (gen/not-empty (gen/vector (gen/elements ga-paths)))
+                              inject-fail? gen/boolean]
+                             (let [req-ids (sg/required-scenarios-for-paths subset)
+                                   target-id (first req-ids)
+                                   scen-res (if (and inject-fail? target-id)
+                                              (assoc all-passing-results target-id {:status :fail :error :injected})
+                                              all-passing-results)
+                                   dec (sg/evaluate-soak-gate
+                                        {:mode :devnet
+                                         :touched-paths subset
+                                         :scenario-results scen-res
+                                         :twin-review {:status :pass :personas 3}
+                                         :telemetry healthy-telemetry
+                                         :elapsed-min 20
+                                         :elapsed-epochs 120})]
+                               (and (seq req-ids)
+                                    (if inject-fail?
+                                      (and (false? (:promote? dec))
+                                           (boolean (some #{target-id} (:failed-scenarios dec))))
+                                      (and (= 1.0 (:diff-coverage dec))
+                                           (true? (:promote? dec)))))))
+               :seed 2026122605)]
+      (is (:pass? res) (pr-str res)))))

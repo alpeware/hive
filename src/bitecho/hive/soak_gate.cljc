@@ -240,6 +240,7 @@
                     "src/bitecho/core/mesh.cljc"
                     "src/bitecho/hub/common.cljc"
                     "src/bitecho/hub/dispatch.cljc"
+                    "src/bitecho/shell/agent_sim.clj"
                     "src/bitecho/shell/light_node_shared.cljc"
                     "src/bitecho/config/flags.cljc"]}
 
