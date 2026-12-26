@@ -97,7 +97,7 @@
                         {:exit 1 :out "invalid-cli-flag" :err ""}
                         (some #{"status"} av)
                         {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha}) :err ""}
-                        (some #{"wait-event"} av)
+                        (some #{"wait" "wait-event"} av)
                         {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
                         :else {:exit 1 :out "" :err "unexpected"})))
           r (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
@@ -117,7 +117,7 @@
                         {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha
                                                        "security_flags" {"env2_read" true "env2_emit" true
                                                                          "env2_pin_enforce" false "env2_pin_persist" false}}) :err ""}
-                        (some #{"wait-event"} av)
+                        (some #{"wait" "wait-event"} av)
                         {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
                         :else {:exit 1 :out "" :err "unexpected"})))
           r (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
@@ -136,7 +136,7 @@
                         {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha
                                                        "security_flags" {"env2_read" true "env2_emit" true
                                                                          "env2_pin_enforce" false "env2_pin_persist" false}}) :err ""}
-                        (some #{"wait-event"} av)
+                        (some #{"wait" "wait-event"} av)
                         {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
                         :else {:exit 1 :out "" :err "unexpected"})))
           r-expect (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
@@ -158,7 +158,7 @@
                           {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha
                                                          "security_flags" {"env2_read" true "env2_emit" true
                                                                            "env2_pin_enforce" pin-enf? "env2_pin_persist" pin-per?}}) :err ""}
-                          (some #{"wait-event"} av)
+                          (some #{"wait" "wait-event"} av)
                           {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
                           :else {:exit 1 :out "" :err "unexpected"}))))
           r-default-rejects (runner/run-live-int-5-cli-and-cursor {:light-node-bin "fake.cjs"
@@ -274,7 +274,7 @@
                           {:exit 0 :out (json/write-str {"ok" true "connected" true "phase" "open" "binary_sha256" sha
                                                          "security_flags" {"env2_read" true "env2_emit" true
                                                                            "env2_pin_enforce" pin-enf? "env2_pin_persist" pin-per?}}) :err ""}
-                          (some #{"wait-event"} av)
+                          (some #{"wait" "wait-event"} av)
                           {:exit 0 :out "{\"ok\":true,\"cursor\":10}" :err ""}
                           :else {:exit 1 :out "" :err "unexpected"}))))
           r-blocked (runner/run-live-int-1-fleet-parity {:http-get-fn (mk-get true false)

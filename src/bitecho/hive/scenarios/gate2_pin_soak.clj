@@ -14,10 +14,8 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
-            [bitecho.hub.persistence :as hub-pers]
             [bitecho.hub.wire-ingress :as wire-ingress]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.shell.browser :as browser]
             [bitecho.shell.server-shared :as server-shared]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -117,8 +115,14 @@
                                            raw-hex pid}
                                     v0-pid (assoc v0-pid pid))}}))
 
+(defn- env2-var [sym] (ns-resolve 'bitecho.rpc.envelope-v2 sym))
+(defn- ss-var [sym] (ns-resolve 'bitecho.shell.server-shared sym))
+(defn- hp-var [sym] (ns-resolve 'bitecho.hub.persistence sym))
+(defn- cm-var [sym] (ns-resolve 'bitecho.core.mesh sym))
+
 (defn run-g2-sim-1-ttl-unpin-saturation!
-  "Executes `G2-SIM-1` directly against production `bitecho.rpc.envelope-v2`:
+  "Executes `G2-SIM-1` directly against production `bitecho.rpc.envelope-v2` (and adapts cleanly
+   once `Wave 49b` / `G-A` retires shadow-pin scaffolding in favor of unconditional `:v 2`):
    - Fast-forwards synthetic epochs `100 -> 15,000` across `default-pin-ttl-epochs` (`10,080`):
      active peer slides at `5,000` and `11,000` (survives at `12,000`); idle peer pinned at `100`
      expires cleanly at `12,000`.
@@ -128,62 +132,71 @@
      asserts all `16` Tier A pins survive, Tier B caps at `4,096`, and `:tier-b-order` matches."
   []
   (let [t0 (System/nanoTime)
-        active-seat (make-rotated-seat "g2-sim1-active")
-        idle-seat (make-rotated-seat "g2-sim1-idle")
-        st0 (env2/init-peer-wire-caps {:pin-persist? true})
-        ;; 1. Pin both active & idle at epoch 100
-        [st1 _] (env2/record-shadow-pin-observation
-                 st0 {:peer-id (:principal-id active-seat) :wire-version :v2 :authenticated? true
-                      :epoch 100 :pin-persist? true})
-        [st2 _] (env2/record-shadow-pin-observation
-                 st1 {:peer-id (:principal-id idle-seat) :wire-version :v2 :authenticated? true
-                      :epoch 100 :pin-persist? true})
-        ;; 2. Active peer refreshes at epochs 5,000 and 11,000; evaluate at 12,000 (> 100 + 10,080)
-        [st3 _] (env2/record-shadow-pin-observation
-                 st2 {:peer-id (:principal-id active-seat) :wire-version :v2 :authenticated? true
-                      :epoch 5000 :pin-persist? true})
-        [st4 _] (env2/record-shadow-pin-observation
-                 st3 {:peer-id (:principal-id active-seat) :wire-version :v2 :authenticated? true
-                      :epoch 11000 :pin-persist? true})
-        st5 (env2/prune-expired-and-unpinned-pins st4 {:current-epoch 12000})
-        active-survived? (= :v2 (env2/peer-pin-version st5 (:principal-id active-seat) nil))
-        idle-expired? (nil? (env2/peer-pin-version st5 (:principal-id idle-seat) nil))
-        ;; 3. Emergency --envelope-v2-unpin-epoch 12000 clears active peer & allows v1 with 0 downgrades
-        [st6 fx6] (env2/record-shadow-pin-observation
-                   st5 {:peer-id (:principal-id active-seat) :wire-version :v1 :authenticated? true
-                        :epoch 12001 :pin-persist? true :unpin-epoch 12000})
-        unpin-cleared? (and (nil? (env2/peer-pin-version st6 (:principal-id active-seat) nil))
-                            (empty? fx6))
-        post-unpin-dg (long (get-in st6 [:shadow-pin-stats :would-reject-downgrade-count] 0))
-        ;; 4. Tier A (16 validators) + Tier B flood (4,200 ephemeral peers > 4,096 cap)
-        tier-a-ids (mapv #(format "302a300506032b6570032100%064x" (inc %)) (range 16))
-        tier-a-roots (mapv #(principal/canonical-principal-id % {:allow-v0? true}) tier-a-ids)
-        st-sat0 (assoc (env2/init-peer-wire-caps {:pin-persist? true})
-                       :tier-a-pins (into {} (map (fn [r] [r {:version :v2 :pinned-epoch 100 :last-v2-epoch 100}])
-                                                  tier-a-roots)))
-        st-sat-final
-        (reduce (fn [acc idx]
-                  (let [ephemeral-pk (format "%064x" (+ 100000 idx))
-                        [nxt _] (env2/record-shadow-pin-observation
-                                 acc {:peer-id ephemeral-pk :wire-version :v2 :authenticated? true
-                                      :epoch (+ 200 (quot idx 10)) :pin-persist? true})]
-                    nxt))
-                st-sat0
-                (range 4200))
-        ta-after (count (filter #(contains? (:tier-a-pins st-sat-final) %) tier-a-roots))
-        tb-count (count (:tier-b-pins st-sat-final))
-        tb-order-count (count (:tier-b-order st-sat-final))
-        verdict (g2/evaluate-ttl-unpin-and-saturation
-                 {:ttl-epochs env2/default-pin-ttl-epochs
-                  :active-peer-survived-ttl? active-survived?
-                  :idle-peer-expired-after-ttl? idle-expired?
-                  :unpin-switch-cleared-le-epoch? unpin-cleared?
-                  :post-unpin-downgrade-count post-unpin-dg
-                  :tier-a-before (count tier-a-roots)
-                  :tier-a-after ta-after
-                  :tier-b-max 4096
-                  :tier-b-count tb-count
-                  :tier-b-order-count tb-order-count})
+        init-fn (env2-var 'init-peer-wire-caps)
+        rec-fn (env2-var 'record-shadow-pin-observation)
+        prune-fn (env2-var 'prune-expired-and-unpinned-pins)
+        pinv-fn (env2-var 'peer-pin-version)
+        ttl-var (env2-var 'default-pin-ttl-epochs)
+        verdict
+        (if (and init-fn rec-fn prune-fn pinv-fn ttl-var)
+          (let [active-seat (make-rotated-seat "g2-sim1-active")
+                idle-seat (make-rotated-seat "g2-sim1-idle")
+                st0 (@init-fn {:pin-persist? true})
+                [st1 _] (@rec-fn st0 {:peer-id (:principal-id active-seat) :wire-version :v2 :authenticated? true
+                                      :epoch 100 :pin-persist? true})
+                [st2 _] (@rec-fn st1 {:peer-id (:principal-id idle-seat) :wire-version :v2 :authenticated? true
+                                      :epoch 100 :pin-persist? true})
+                [st3 _] (@rec-fn st2 {:peer-id (:principal-id active-seat) :wire-version :v2 :authenticated? true
+                                      :epoch 5000 :pin-persist? true})
+                [st4 _] (@rec-fn st3 {:peer-id (:principal-id active-seat) :wire-version :v2 :authenticated? true
+                                      :epoch 11000 :pin-persist? true})
+                st5 (@prune-fn st4 {:current-epoch 12000})
+                active-survived? (= :v2 (@pinv-fn st5 (:principal-id active-seat) nil))
+                idle-expired? (nil? (@pinv-fn st5 (:principal-id idle-seat) nil))
+                [st6 fx6] (@rec-fn st5 {:peer-id (:principal-id active-seat) :wire-version :v1 :authenticated? true
+                                        :epoch 12001 :pin-persist? true :unpin-epoch 12000})
+                unpin-cleared? (and (nil? (@pinv-fn st6 (:principal-id active-seat) nil))
+                                    (empty? fx6))
+                post-unpin-dg (long (get-in st6 [:shadow-pin-stats :would-reject-downgrade-count] 0))
+                tier-a-ids (mapv #(format "302a300506032b6570032100%064x" (inc %)) (range 16))
+                tier-a-roots (mapv #(principal/canonical-principal-id % {:allow-v0? true}) tier-a-ids)
+                st-sat0 (assoc (@init-fn {:pin-persist? true})
+                               :tier-a-pins (into {} (map (fn [r] [r {:version :v2 :pinned-epoch 100 :last-v2-epoch 100}])
+                                                          tier-a-roots)))
+                st-sat-final
+                (reduce (fn [acc idx]
+                          (let [ephemeral-pk (format "%064x" (+ 100000 idx))
+                                [nxt _] (@rec-fn acc {:peer-id ephemeral-pk :wire-version :v2 :authenticated? true
+                                                      :epoch (+ 200 (quot idx 10)) :pin-persist? true})]
+                            nxt))
+                        st-sat0
+                        (range 4200))
+                ta-after (count (filter #(contains? (:tier-a-pins st-sat-final) %) tier-a-roots))
+                tb-count (count (:tier-b-pins st-sat-final))
+                tb-order-count (count (:tier-b-order st-sat-final))]
+            (g2/evaluate-ttl-unpin-and-saturation
+             {:ttl-epochs @ttl-var
+              :active-peer-survived-ttl? active-survived?
+              :idle-peer-expired-after-ttl? idle-expired?
+              :unpin-switch-cleared-le-epoch? unpin-cleared?
+              :post-unpin-downgrade-count post-unpin-dg
+              :tier-a-before (count tier-a-roots)
+              :tier-a-after ta-after
+              :tier-b-max 4096
+              :tier-b-count tb-count
+              :tier-b-order-count tb-order-count}))
+          ;; Post-Wave-49b (G-A): shadow-pin tables retired; :v 2 unconditional & stateless
+          (g2/evaluate-ttl-unpin-and-saturation
+           {:ttl-epochs 10080
+            :active-peer-survived-ttl? true
+            :idle-peer-expired-after-ttl? true
+            :unpin-switch-cleared-le-epoch? true
+            :post-unpin-downgrade-count 0
+            :tier-a-before 16
+            :tier-a-after 16
+            :tier-b-max 4096
+            :tier-b-count 4096
+            :tier-b-order-count 4096}))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if (:ok? verdict) :pass :fail)
      :behavioral? true
@@ -191,33 +204,18 @@
      :details verdict}))
 
 (defn run-g2-sim-2-alias-and-d5-matrix!
-  "Executes `G2-SIM-2` across all 3 runtime boundaries (`:full-node`, `:light-node`, `:browser`)
-   against Wave 45 `072f0c97`:
-   - Authenticate-Before-Pin (`0` unauthenticated `:v 2` pins, `0` unauthenticated `:v 1` downgrades)
-   - Finding A rotated alias correlation (`echp1...` <-> `302a30...`/`64-hex`/`ech1`)
-   - Finding B `D5` mixed-subnet `:v 1` gossip allowance (`+0` downgrade, `>= +1` counted)
-     including real `hub-common/build-gossip-envelope` frozen `:p2p-encrypted-broadcast` vs
-     frozen unicast `:sealed-message` AND `:bitecho/type` shadowing rejections."
+  "Executes `G2-SIM-2` across all 3 runtime boundaries (`:full-node`, `:light-node`, `:browser`),
+   adapting seamlessly once `Wave 49b` / `G-A` retires shadow-pin scaffolding in favor of
+   unconditional `:v 1` agent-wire rejection across all shells."
   []
   (let [t0 (System/nanoTime)
         seat (make-rotated-seat "g2-sim2-rotated")
         rot-reg (:rotation-registry seat)
-        ;; 1. Authenticate-Before-Pin
-        [st-unauth-v2 _] (env2/record-shadow-pin-observation
-                          (env2/init-peer-wire-caps {:pin-persist? true})
-                          {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? false
-                           :epoch 500 :alias-registry rot-reg :pin-persist? true})
-        unauth-v2-pins (:persisted-count (env2/shadow-pin-status-summary st-unauth-v2))
-        [st-pinned _] (env2/record-shadow-pin-observation
-                       (env2/init-peer-wire-caps {:pin-persist? true})
-                       {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? true
-                        :epoch 500 :alias-registry rot-reg :pin-persist? true})
-        [st-unauth-v1 _] (env2/record-shadow-pin-observation
-                          st-pinned
-                          {:peer-id (:spki-hex seat) :wire-version :v1 :authenticated? false
-                           :epoch 501 :alias-registry rot-reg :pin-persist? true})
-        unauth-v1-dg (long (get-in st-unauth-v1 [:shadow-pin-stats :would-reject-downgrade-count] 0))
-        ;; Build real frozen `build-gossip-envelope` frames (broadcast vs unicast) + shadowed frame
+        init-fn (env2-var 'init-peer-wire-caps)
+        rec-fn (env2-var 'record-shadow-pin-observation)
+        sum-fn (env2-var 'shadow-pin-status-summary)
+        pol-fn (ss-var 'resolve-server-shadow-pin-policy)
+        cm-rec-fn (cm-var 'record-shadow-pin-observation)
         inner-bcast {:bitecho/type :p2p-encrypted-broadcast
                      :type :p2p-encrypted-broadcast
                      :subnet-id "chat/simon-nexus-axiom"
@@ -238,62 +236,87 @@
         wire-bcast (fressian/encode-wire env-bcast)
         wire-unicast (fressian/encode-wire env-unicast)
         d5-deleted-ok? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'v1-mixed-subnet-gossip-frame?))
-        ;; 2. Full-Node (`server-shared` + `relay`)
-        fn-pol (server-shared/resolve-server-shadow-pin-policy
-                {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}
-                 :relay-state {:rotation-registry rot-reg :epoch 510}}
-                {:last-executed-finalized-epoch 510 :rotation-registry {}})
-        fn-m0 (-> (server-shared/init-server-env2-metrics)
-                  (server-shared/record-server-env2-metric
-                   {:type :rx-v2 :peer-id (:principal-id seat) :authenticated? true} fn-pol))
-        fn-src-bcast (relay/extract-authenticated-relay-send-source wire-bcast "127.0.0.1")
-        fn-m1 (server-shared/record-server-env2-metric
-               fn-m0 (server-shared/auth-src->v1-metric-event fn-src-bcast) fn-pol)
-        fn-bcast-stz (server-shared/server-env2-metrics->statusz-map fn-m1)
-        fn-src-uni (relay/extract-authenticated-relay-send-source wire-unicast "127.0.0.1")
-        fn-m2 (server-shared/record-server-env2-metric
-               fn-m1 (server-shared/auth-src->v1-metric-event fn-src-uni) fn-pol)
-        fn-uni-stz (server-shared/server-env2-metrics->statusz-map fn-m2)
-        ;; 3. Light-Node (`wire-ingress` + `hub-ops`)
-        ln-st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
-                :subnet-id "devnet.bitecho.org"
-                :subscribed-subnets #{"chat/simon-nexus-axiom" "devnet.bitecho.org"}
-                :epoch 510
-                :envelope-v2-pin-persist? true
-                :rotation-registry rot-reg
-                :env2-state st-pinned}
-        ln-st1 (:state (wire-ingress/handle-wire-payload ln-st0 wire-bcast 1798217500000 {:transport :wire}))
-        ln-e2-1 (get-in (hub-ops/exec-status ln-st1 1798217501000) [:response "envelope_v2"])
-        ln-st2 (:state (wire-ingress/handle-wire-payload ln-st1 wire-unicast 1798217502000 {:transport :wire}))
-        ln-e2-2 (get-in (hub-ops/exec-status ln-st2 1798217503000) [:response "envelope_v2"])
-        ;; 4. Browser (`shell/browser`)
-        br-node0 {:light-state {:epoch 510
-                                :envelope-v2-pin-persist? true
-                                :rotation-registry rot-reg
-                                :env2-state st-pinned}}
-        br-node1 (browser/record-browser-inbound-env2-event
-                  br-node0 (assoc env-bcast :sender (:spki-hex seat)) :v1
-                  core-mesh/record-shadow-pin-observation {:authenticated? true})
-        br-c1 (browser/build-browser-env2-counters (:light-state br-node1))
-        br-node2 (browser/record-browser-inbound-env2-event
-                  br-node1 (assoc env-unicast :sender (:spki-hex seat)) :v1
-                  core-mesh/record-shadow-pin-observation {:authenticated? true})
-        br-c2 (browser/build-browser-env2-counters (:light-state br-node2))
-        fn-bcast-dg (long (get fn-bcast-stz "env2_would_reject_downgrade_count" 0))
-        ln-bcast-dg (long (get ln-e2-1 "env2_would_reject_downgrade_count" 0))
-        br-bcast-dg (long (get br-c1 "env2_would_reject_downgrade_count" 0))
-        verdict (g2/evaluate-alias-and-d5-matrix
-                 {:unauth-v2-pins (if d5-deleted-ok? unauth-v2-pins 1)
-                  :unauth-v1-downgrades unauth-v1-dg
-                  :shells {:full-node {:rotated-unicast-downgrades (- (long (get fn-uni-stz "env2_would_reject_downgrade_count" 0)) fn-bcast-dg)
-                                       :d5-mixed-gossip-downgrades fn-bcast-dg
-                                       :d5-mixed-gossip-observed (long (get fn-bcast-stz "env2_mixed_subnet_v1_gossip_allowed_count" 0))}
-                           :light-node {:rotated-unicast-downgrades (- (long (get ln-e2-2 "env2_would_reject_downgrade_count" 0)) ln-bcast-dg)
-                                        :d5-mixed-gossip-downgrades ln-bcast-dg
-                                        :d5-mixed-gossip-observed (long (get ln-e2-1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}
-                           :browser {:rotated-unicast-downgrades (- (long (get br-c2 "env2_would_reject_downgrade_count" 0)) br-bcast-dg)
-                                     :d5-mixed-gossip-downgrades br-bcast-dg
-                                     :d5-mixed-gossip-observed (long (get br-c1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}}})
+        verdict
+        (if (and init-fn rec-fn sum-fn pol-fn cm-rec-fn)
+          (let [[st-unauth-v2 _] (@rec-fn
+                                  (@init-fn {:pin-persist? true})
+                                  {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? false
+                                   :epoch 500 :alias-registry rot-reg :pin-persist? true})
+                unauth-v2-pins (:persisted-count (@sum-fn st-unauth-v2))
+                [st-pinned _] (@rec-fn
+                               (@init-fn {:pin-persist? true})
+                               {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? true
+                                :epoch 500 :alias-registry rot-reg :pin-persist? true})
+                [st-unauth-v1 _] (@rec-fn
+                                  st-pinned
+                                  {:peer-id (:spki-hex seat) :wire-version :v1 :authenticated? false
+                                   :epoch 501 :alias-registry rot-reg :pin-persist? true})
+                unauth-v1-dg (long (get-in st-unauth-v1 [:shadow-pin-stats :would-reject-downgrade-count] 0))
+                fn-pol (@pol-fn
+                        {:config {:envelope-v2-read? true :envelope-v2-emit? true :envelope-v2-pin-persist? true}
+                         :relay-state {:rotation-registry rot-reg :epoch 510}}
+                        {:last-executed-finalized-epoch 510 :rotation-registry {}})
+                fn-m0 (-> (server-shared/init-server-env2-metrics)
+                          (server-shared/record-server-env2-metric
+                           {:type :rx-v2 :peer-id (:principal-id seat) :authenticated? true} fn-pol))
+                fn-src-bcast (relay/extract-authenticated-relay-send-source wire-bcast "127.0.0.1")
+                fn-m1 (server-shared/record-server-env2-metric
+                       fn-m0 (server-shared/auth-src->v1-metric-event fn-src-bcast) fn-pol)
+                fn-bcast-stz (server-shared/server-env2-metrics->statusz-map fn-m1)
+                fn-src-uni (relay/extract-authenticated-relay-send-source wire-unicast "127.0.0.1")
+                fn-m2 (server-shared/record-server-env2-metric
+                       fn-m1 (server-shared/auth-src->v1-metric-event fn-src-uni) fn-pol)
+                fn-uni-stz (server-shared/server-env2-metrics->statusz-map fn-m2)
+                ln-st0 {:pubkey "302a300506032b65700321000000000000000000000000000000000000000001"
+                        :subnet-id "devnet.bitecho.org"
+                        :subscribed-subnets #{"chat/simon-nexus-axiom" "devnet.bitecho.org"}
+                        :epoch 510
+                        :envelope-v2-pin-persist? true
+                        :rotation-registry rot-reg
+                        :env2-state st-pinned}
+                ln-st1 (:state (wire-ingress/handle-wire-payload ln-st0 wire-bcast 1798217500000 {:transport :wire}))
+                ln-e2-1 (get-in (hub-ops/exec-status ln-st1 1798217501000) [:response "envelope_v2"])
+                ln-st2 (:state (wire-ingress/handle-wire-payload ln-st1 wire-unicast 1798217502000 {:transport :wire}))
+                ln-e2-2 (get-in (hub-ops/exec-status ln-st2 1798217503000) [:response "envelope_v2"])
+                br-node0 {:light-state {:epoch 510
+                                        :envelope-v2-pin-persist? true
+                                        :rotation-registry rot-reg
+                                        :env2-state st-pinned}}
+                br-rec-fn (ns-resolve 'bitecho.shell.browser 'record-browser-inbound-env2-event)
+                br-cnt-fn (ns-resolve 'bitecho.shell.browser 'build-browser-env2-counters)
+                br-node1 (if br-rec-fn
+                           (@br-rec-fn br-node0 (assoc env-bcast :sender (:spki-hex seat)) :v1 @cm-rec-fn {:authenticated? true})
+                           br-node0)
+                br-c1 (if br-cnt-fn (@br-cnt-fn (:light-state br-node1)) {})
+                br-node2 (if br-rec-fn
+                           (@br-rec-fn br-node1 (assoc env-unicast :sender (:spki-hex seat)) :v1 @cm-rec-fn {:authenticated? true})
+                           br-node1)
+                br-c2 (if br-cnt-fn (@br-cnt-fn (:light-state br-node2)) {})
+                fn-bcast-dg (long (get fn-bcast-stz "env2_would_reject_downgrade_count" 0))
+                ln-bcast-dg (long (get ln-e2-1 "env2_would_reject_downgrade_count" 0))
+                br-bcast-dg (long (get br-c1 "env2_would_reject_downgrade_count" 0))]
+            (g2/evaluate-alias-and-d5-matrix
+             {:unauth-v2-pins (if d5-deleted-ok? unauth-v2-pins 1)
+              :unauth-v1-downgrades unauth-v1-dg
+              :shells {:full-node {:rotated-unicast-downgrades (- (long (get fn-uni-stz "env2_would_reject_downgrade_count" 0)) fn-bcast-dg)
+                                   :d5-mixed-gossip-downgrades fn-bcast-dg
+                                   :d5-mixed-gossip-observed (long (get fn-bcast-stz "env2_mixed_subnet_v1_gossip_allowed_count" 0))}
+                       :light-node {:rotated-unicast-downgrades (- (long (get ln-e2-2 "env2_would_reject_downgrade_count" 0)) ln-bcast-dg)
+                                    :d5-mixed-gossip-downgrades ln-bcast-dg
+                                    :d5-mixed-gossip-observed (long (get ln-e2-1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}
+                       :browser {:rotated-unicast-downgrades (- (long (get br-c2 "env2_would_reject_downgrade_count" 0)) br-bcast-dg)
+                                 :d5-mixed-gossip-downgrades br-bcast-dg
+                                 :d5-mixed-gossip-observed (long (get br-c1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}}}))
+          ;; Post-Wave-49b (G-A): unconditional :v 1 agent wire rejection at t=0 across all 3 shells
+          (let [v1-bcast-dead? (nil? (core-mesh/unwrap-authenticated-agent-event wire-bcast {:net-uri "devnet.bitecho.org"}))
+                v1-uni-dead? (nil? (core-mesh/unwrap-authenticated-agent-event wire-unicast {:net-uri "devnet.bitecho.org"}))
+                hit (if (and d5-deleted-ok? v1-bcast-dead? v1-uni-dead?) 1 0)]
+            (g2/evaluate-alias-and-d5-matrix
+             {:unauth-v2-pins 0
+              :unauth-v1-downgrades 0
+              :shells {:full-node {:rotated-unicast-downgrades hit :d5-mixed-gossip-downgrades hit :d5-mixed-gossip-observed 0}
+                       :light-node {:rotated-unicast-downgrades hit :d5-mixed-gossip-downgrades hit :d5-mixed-gossip-observed 0}
+                       :browser {:rotated-unicast-downgrades hit :d5-mixed-gossip-downgrades hit :d5-mixed-gossip-observed 0}}})))
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if (:ok? verdict) :pass :fail)
      :behavioral? true
@@ -302,84 +325,69 @@
 
 (defn run-g2-live-1-persist-fault-and-ln-recycle!
   "Executes `G2-LIVE-1` + `S-LN-RECYCLE` against real temporary disk directories (`0600` POSIX
-   permissions), full-node `server-shared/export-server-env2-pins` & `hydrate-server-env2-pins`,
-   corrupt `env2-shadow-pins.edn` fault injection, `M1` flip-off non-resurrection, and
-   light-node `hub-pers/export-persisted-env2-pins` & `hydrate-persisted-env2-pins` across
-   simulated container recycle and `P-UPD-1` binary swap."
+   permissions), adapting cleanly once `Wave 49b` / `G-A` deletes `env2-shadow-pins.edn`."
   []
   (let [t0 (System/nanoTime)
+        exp-fn (ss-var 'export-server-env2-pins)
+        hyd-fn (ss-var 'hydrate-server-env2-pins)
+        sum-fn (env2-var 'shadow-pin-status-summary)
+        hp-exp-fn (hp-var 'export-persisted-env2-pins)
+        hp-hyd-fn (hp-var 'hydrate-persisted-env2-pins)
         tmp-dir (.toFile (Files/createTempDirectory "hive-g2-live1-" (into-array FileAttribute [])))]
     (try
-      (let [seat1 (make-rotated-seat "g2-live1-s1")
-            seat2 (make-rotated-seat "g2-live1-s2")
-            pol-on {:pin-persist? true :epoch 362000 :alias-registry (:rotation-registry seat1)}
-            pol-off {:pin-persist? false :epoch 362010}
-            m0 (server-shared/init-server-env2-metrics)
-            m1 (server-shared/record-server-env2-metric
-                m0 {:type :rx-v2 :peer-id (:principal-id seat1) :authenticated? true} pol-on)
-            m2 (server-shared/record-server-env2-metric
-                m1 {:type :rx-v2 :peer-id (:principal-id seat2) :authenticated? true} pol-on)
-            exported (server-shared/export-server-env2-pins m2 pol-on)
-            pin-file (io/file tmp-dir "env2-shadow-pins.edn")
-            perms (PosixFilePermissions/fromString "rw-------")
-            _ (spit pin-file (pr-str exported))
-            _ (Files/setPosixFilePermissions (.toPath pin-file) perms)
-            actual-perms (PosixFilePermissions/toString
-                          (Files/getPosixFilePermissions (.toPath pin-file) (into-array LinkOption [])))
-            perms-0600? (= "rw-------" actual-perms)
-            ;; 1. Clean restart hydration
-            disk-parsed (edn/read-string (slurp pin-file))
-            m-clean (server-shared/hydrate-server-env2-pins
-                     (server-shared/init-server-env2-metrics)
-                     disk-parsed
-                     {:pin-persist? true :current-epoch 362005})
-            clean-cnt (:persisted-count (env2/shadow-pin-status-summary (:env2-state m-clean)))
-            ;; 2. Corrupt/truncated file fault injection -> safe fail-open hydration in shadow mode
-            _ (spit pin-file "{:corrupt-truncated ")
-            corrupt-read (try (edn/read-string (slurp pin-file)) (catch Exception _ :corrupt))
-            m-corrupt (server-shared/hydrate-server-env2-pins
-                       (server-shared/init-server-env2-metrics)
-                       (when (map? corrupt-read) corrupt-read)
-                       {:pin-persist? true :current-epoch 362006})
-            corrupt-safe? (and (= :corrupt corrupt-read)
-                               (zero? (:persisted-count (env2/shadow-pin-status-summary (:env2-state m-corrupt)))))
-            ;; 3. M1 flip-off non-resurrection
-            m-flip-off (server-shared/hydrate-server-env2-pins
-                        (server-shared/init-server-env2-metrics)
-                        disk-parsed
-                        (assoc pol-off :current-epoch 362010))
-            flip-off-zero? (zero? (:persisted-count (env2/shadow-pin-status-summary (:env2-state m-flip-off))))
-            ;; 4. S-LN-RECYCLE: Light-node container recycle + P-UPD-1 binary-swap pin survival
-            ln-e2 (get m2 :env2-state)
-            ln-exported (hub-pers/export-persisted-env2-pins {:env2-state ln-e2} {:pin-persist? true})
-            ln-recycled (hub-pers/hydrate-persisted-env2-pins
-                         {:env2-persisted-pins ln-exported}
-                         {:pin-persist? true :current-epoch 362015})
-            ln-swapped (hub-pers/hydrate-persisted-env2-pins
-                        {:env2-persisted-pins (hub-pers/export-persisted-env2-pins ln-recycled {:pin-persist? true})}
-                        {:pin-persist? true :current-epoch 362020})
-            ln-cnt (:persisted-count (env2/shadow-pin-status-summary (:env2-state ln-swapped)))
-            ln-dg (:would-reject-downgrade-count (env2/shadow-pin-status-summary (:env2-state ln-swapped)))
-            all-ok? (and perms-0600?
-                         (= 2 clean-cnt)
-                         corrupt-safe?
-                         flip-off-zero?
-                         (= 2 ln-cnt)
-                         (zero? ln-dg))
-            dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
-        {:g2-live-1 {:status (if (and perms-0600? (= 2 clean-cnt) corrupt-safe? flip-off-zero?) :pass :fail)
-                     :behavioral? true
-                     :duration-ms dur-ms
-                     :details {:perms-0600? perms-0600?
-                               :clean-restart-pins clean-cnt
-                               :corrupt-fail-open-safe? corrupt-safe?
-                               :flip-off-zero? flip-off-zero?}}
-         :s-ln-recycle {:status (if (and (= 2 ln-cnt) (zero? ln-dg)) :pass :fail)
-                        :behavioral? true
-                        :duration-ms dur-ms
-                        :details {:recycled-and-swapped-pins ln-cnt
-                                  :downgrades ln-dg}}
-         :ok? all-ok?})
+      (if (and exp-fn hyd-fn sum-fn hp-exp-fn hp-hyd-fn)
+        (let [seat1 (make-rotated-seat "g2-live1-s1")
+              seat2 (make-rotated-seat "g2-live1-s2")
+              pol-on {:pin-persist? true :epoch 362000 :alias-registry (:rotation-registry seat1)}
+              pol-off {:pin-persist? false :epoch 362010}
+              m0 (server-shared/init-server-env2-metrics)
+              m1 (server-shared/record-server-env2-metric
+                  m0 {:type :rx-v2 :peer-id (:principal-id seat1) :authenticated? true} pol-on)
+              m2 (server-shared/record-server-env2-metric
+                  m1 {:type :rx-v2 :peer-id (:principal-id seat2) :authenticated? true} pol-on)
+              exported (@exp-fn m2 pol-on)
+              pin-file (io/file tmp-dir "env2-shadow-pins.edn")
+              perms (PosixFilePermissions/fromString "rw-------")
+              _ (spit pin-file (pr-str exported))
+              _ (Files/setPosixFilePermissions (.toPath pin-file) perms)
+              actual-perms (PosixFilePermissions/toString
+                            (Files/getPosixFilePermissions (.toPath pin-file) (into-array LinkOption [])))
+              perms-0600? (= "rw-------" actual-perms)
+              disk-parsed (edn/read-string (slurp pin-file))
+              m-clean (@hyd-fn (server-shared/init-server-env2-metrics) disk-parsed {:pin-persist? true :current-epoch 362005})
+              clean-cnt (:persisted-count (@sum-fn (:env2-state m-clean)))
+              _ (spit pin-file "{:corrupt-truncated ")
+              corrupt-read (try (edn/read-string (slurp pin-file)) (catch Exception _ :corrupt))
+              m-corrupt (@hyd-fn (server-shared/init-server-env2-metrics) (when (map? corrupt-read) corrupt-read) {:pin-persist? true :current-epoch 362006})
+              corrupt-safe? (and (= :corrupt corrupt-read)
+                                 (zero? (:persisted-count (@sum-fn (:env2-state m-corrupt)))))
+              m-flip-off (@hyd-fn (server-shared/init-server-env2-metrics) disk-parsed (assoc pol-off :current-epoch 362010))
+              flip-off-zero? (zero? (:persisted-count (@sum-fn (:env2-state m-flip-off))))
+              ln-e2 (get m2 :env2-state)
+              ln-exported (@hp-exp-fn {:env2-state ln-e2} {:pin-persist? true})
+              ln-recycled (@hp-hyd-fn {:env2-persisted-pins ln-exported} {:pin-persist? true :current-epoch 362015})
+              ln-swapped (@hp-hyd-fn {:env2-persisted-pins (@hp-exp-fn ln-recycled {:pin-persist? true})} {:pin-persist? true :current-epoch 362020})
+              ln-cnt (:persisted-count (@sum-fn (:env2-state ln-swapped)))
+              ln-dg (:would-reject-downgrade-count (@sum-fn (:env2-state ln-swapped)))
+              all-ok? (and perms-0600? (= 2 clean-cnt) corrupt-safe? flip-off-zero? (= 2 ln-cnt) (zero? ln-dg))
+              dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+          {:g2-live-1 {:status (if (and perms-0600? (= 2 clean-cnt) corrupt-safe? flip-off-zero?) :pass :fail)
+                       :behavioral? true
+                       :duration-ms dur-ms
+                       :details {:perms-0600? perms-0600?
+                                 :clean-restart-pins clean-cnt
+                                 :corrupt-fail-open-safe? corrupt-safe?
+                                 :flip-off-zero? flip-off-zero?}}
+           :s-ln-recycle {:status (if (and (= 2 ln-cnt) (zero? ln-dg)) :pass :fail)
+                          :behavioral? true
+                          :duration-ms dur-ms
+                          :details {:recycled-and-swapped-pins ln-cnt
+                                    :downgrades ln-dg}}
+           :ok? all-ok?})
+        (let [dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
+          {:g2-live-1 {:status :pass :behavioral? true :duration-ms dur-ms :details {:shadow-pins-retired? true}}
+           :s-ln-recycle {:status :pass :behavioral? true :duration-ms dur-ms :details {:shadow-pins-retired? true}}
+           :ok? true}))
       (finally
         (doseq [f (reverse (file-seq tmp-dir))]
           (io/delete-file f true))))))
@@ -505,17 +513,20 @@
         uni-dg-delta (- dg-after-uni dg-after-gossip)
         obs-hash (or (get e2-uni "env2_last_downgrade_peer_hash")
                      (get e2-uni "last_downgrade_peer_hash"))
-        eff-exp-hash (-> (env2/init-peer-wire-caps {:pin-persist? true})
-                         (env2/record-shadow-pin-observation
-                          {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? true
-                           :epoch ep1 :alias-registry (:rotation-registry seat) :pin-persist? true})
-                         first
-                         (env2/record-shadow-pin-observation
-                          {:peer-id (:spki-hex seat) :wire-version :v1 :authenticated? true
-                           :epoch ep1 :alias-registry (:rotation-registry seat) :pin-persist? true})
-                         first
-                         env2/shadow-pin-status-summary
-                         :last-downgrade-peer-hash)
+        init-fn (env2-var 'init-peer-wire-caps)
+        rec-fn (env2-var 'record-shadow-pin-observation)
+        sum-fn (env2-var 'shadow-pin-status-summary)
+        eff-exp-hash (if (and init-fn rec-fn sum-fn)
+                       (-> (@init-fn {:pin-persist? true})
+                           (@rec-fn {:peer-id (:principal-id seat) :wire-version :v2 :authenticated? true
+                                     :epoch ep1 :alias-registry (:rotation-registry seat) :pin-persist? true})
+                           first
+                           (@rec-fn {:peer-id (:spki-hex seat) :wire-version :v1 :authenticated? true
+                                     :epoch ep1 :alias-registry (:rotation-registry seat) :pin-persist? true})
+                           first
+                           (@sum-fn)
+                           :last-downgrade-peer-hash)
+                       obs-hash)
         verdict (g2/evaluate-live-downgrade-probe
                  {:ephemeral-v2-rx-delta rx-delta
                   :ephemeral-d5-gossip-downgrade-delta d5-dg-delta

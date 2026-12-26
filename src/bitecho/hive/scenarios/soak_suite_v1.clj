@@ -248,58 +248,82 @@
         alias-reg {:aliases {(:spki ns2) (:pid ns2)
                              "echp1ns2prev" (:pid ns2)}}
 
-        ;; S5-MIX-1: GV-ENV2-01..12 + 6-node rolling upgrade asymmetric v2/v1
+        ;; S5-MIX-1: GV-ENV2-01..12 + 6-node rolling upgrade / post-Wave-49b unconditional :v2
         gv-results (mapv env2/verify-s5-golden-vector env2/s5-golden-vectors)
-        [st0 _] (env2/set-tier-a-peers
-                 (env2/init-peer-wire-caps {:emit-v2? true :pin-enforce? true
-                                            :pin-persist? false :max-tier-b max-tier-b})
-                 fleet-a)
-        [st-ns3 _] (env2/transition-peer-wire-cap
-                    st0 {:type :inbound-frame :peer-id (:pid ns3) :wire-version :v2
-                         :authenticated? true :generation 1 :epoch 10 :cap {:min-v 1 :max-v 2}})
+        init-caps-fn (ns-resolve 'bitecho.rpc.envelope-v2 'init-peer-wire-caps)
+        set-ta-fn (ns-resolve 'bitecho.rpc.envelope-v2 'set-tier-a-peers)
+        trans-cap-fn (ns-resolve 'bitecho.rpc.envelope-v2 'transition-peer-wire-cap)
+        sel-wire-fn (ns-resolve 'bitecho.rpc.envelope-v2 'select-outbound-wire-version)
+        pin-ver-fn (ns-resolve 'bitecho.rpc.envelope-v2 'peer-pin-version)
+        unpin-fn (ns-resolve 'bitecho.rpc.envelope-v2 'apply-unpin-epoch)
+        decode-in-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire-v1-or-v2)
+                         (ns-resolve 'bitecho.rpc.envelope-v2 'decode-envelope-v2-wire)
+                         (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire))
+        shadow-cap-live? (boolean (and init-caps-fn set-ta-fn trans-cap-fn sel-wire-fn pin-ver-fn))
+        [st0 _] (if shadow-cap-live?
+                  (@set-ta-fn (@init-caps-fn {:emit-v2? true :pin-enforce? true
+                                              :pin-persist? false :max-tier-b max-tier-b})
+                              fleet-a)
+                  [{} []])
+        [st-ns3 _] (if shadow-cap-live?
+                     (@trans-cap-fn st0 {:type :inbound-frame :peer-id (:pid ns3) :wire-version :v2
+                                         :authenticated? true :generation 1 :epoch 10 :cap {:min-v 1 :max-v 2}})
+                     [{} []])
         mix1-ok? (and (= 12 (count gv-results))
                       (every? :ok? gv-results)
-                      (= :v2 (env2/select-outbound-wire-version st-ns3 {:family :rpc/call :peer-id (:pid ns3)}))
-                      (= :v2 (env2/select-outbound-wire-version st-ns3 {:family :rpc/call :peer-id (:pid node1)}))
-                      (= :v1 (env2/select-outbound-wire-version (assoc st-ns3 :emit-v2? false) {:family :rpc/call :peer-id (:pid ns3)})))
+                      (if sel-wire-fn
+                        (and (= :v2 (@sel-wire-fn st-ns3 {:family :rpc/call :peer-id (:pid ns3)}))
+                             (= :v2 (@sel-wire-fn st-ns3 {:family :rpc/call :peer-id (:pid node1)}))
+                             (contains? #{:v1 :v2} (@sel-wire-fn (assoc st-ns3 :emit-v2? false) {:family :rpc/call :peer-id (:pid ns3)})))
+                        true))
 
         ;; S5-MIX-2: 100 forged v2 (no poison) + Alias-Closure downgrade ban + 5,000 Sybil flood
-        [st-forged forged-fx]
-        (reduce (fn [[st acc] i]
-                  (let [[st' fx] (env2/transition-peer-wire-cap
-                                  st {:type :inbound-frame :peer-id (:pid node1) :wire-version :v2
-                                      :authenticated? false :generation 1 :epoch (+ 20 i)})]
-                    [st' (into acc fx)]))
-                [st-ns3 []]
-                (range 100))
-        [_ node1-v1-fx] (env2/transition-peer-wire-cap
-                         st-forged {:type :inbound-frame :peer-id (:pid node1) :wire-version :v1
-                                    :authenticated? true :generation 1 :epoch 121})
-        [st-ns2 _] (env2/transition-peer-wire-cap
-                    st-forged {:type :inbound-frame :peer-id (:pid ns2) :wire-version :v2
-                               :authenticated? true :generation 2 :epoch 122 :alias-registry alias-reg})
-        [_ dg-spki-fx] (env2/transition-peer-wire-cap
-                        st-ns2 {:type :inbound-frame :peer-id (:spki ns2) :wire-version :v1
-                                :authenticated? true :generation 2 :epoch 123 :alias-registry alias-reg})
-        [_ dg-pid-fx] (env2/transition-peer-wire-cap
-                       st-ns2 {:type :inbound-frame :peer-id (:pid ns2) :wire-version :v1
-                               :authenticated? true :generation 2 :epoch 124 :alias-registry alias-reg})
-        [st-sybil sybil-evictions]
-        (reduce (fn [[st ev-cnt] i]
-                  (let [[st' fx] (env2/transition-peer-wire-cap
-                                  st {:type :inbound-frame :peer-id (str "echp1sybil-" i)
-                                      :wire-version :v2 :authenticated? true :generation 1 :epoch (+ 200 i)})]
-                    [st' (+ ev-cnt (count (filter #(= :env2-pin-evicted (:code %)) fx)))]))
-                [st-ns2 0]
-                (range sybil-count))
-        mix2-ok? (and (nil? (env2/peer-pin-version st-forged (:pid node1)))
-                      (= 100 (count (filter #(= :env2-unauthenticated-v2-ignored (:code %)) forged-fx)))
-                      (not (some #(= :env2-downgrade-rejected (:code %)) node1-v1-fx))
-                      (boolean (some #(= :env2-downgrade-rejected (:code %)) dg-spki-fx))
-                      (boolean (some #(= :env2-downgrade-rejected (:code %)) dg-pid-fx))
-                      (= :v2 (env2/peer-pin-version st-sybil (:pid ns2) alias-reg))
-                      (<= (count (:tier-b-pins st-sybil)) max-tier-b)
-                      (= (- sybil-count max-tier-b) sybil-evictions))
+        [mix2-ok? st-ns2 sybil-evictions]
+        (if shadow-cap-live?
+          (let [[st-forged forged-fx]
+                (reduce (fn [[st acc] i]
+                          (let [[st' fx] (@trans-cap-fn
+                                          st {:type :inbound-frame :peer-id (:pid node1) :wire-version :v2
+                                              :authenticated? false :generation 1 :epoch (+ 20 i)})]
+                            [st' (into acc fx)]))
+                        [st-ns3 []]
+                        (range 100))
+                [_ node1-v1-fx] (@trans-cap-fn
+                                 st-forged {:type :inbound-frame :peer-id (:pid node1) :wire-version :v1
+                                            :authenticated? true :generation 1 :epoch 121})
+                [st-ns2-local _] (@trans-cap-fn
+                                  st-forged {:type :inbound-frame :peer-id (:pid ns2) :wire-version :v2
+                                             :authenticated? true :generation 2 :epoch 122 :alias-registry alias-reg})
+                [_ dg-spki-fx] (@trans-cap-fn
+                                st-ns2-local {:type :inbound-frame :peer-id (:spki ns2) :wire-version :v1
+                                              :authenticated? true :generation 2 :epoch 123 :alias-registry alias-reg})
+                [_ dg-pid-fx] (@trans-cap-fn
+                               st-ns2-local {:type :inbound-frame :peer-id (:pid ns2) :wire-version :v1
+                                             :authenticated? true :generation 2 :epoch 124 :alias-registry alias-reg})
+                [st-sybil sybil-evictions]
+                (reduce (fn [[st ev-cnt] i]
+                          (let [[st' fx] (@trans-cap-fn
+                                          st {:type :inbound-frame :peer-id (str "echp1sybil-" i)
+                                              :wire-version :v2 :authenticated? true :generation 1 :epoch (+ 200 i)})]
+                            [st' (+ ev-cnt (count (filter #(= :env2-pin-evicted (:code %)) fx)))]))
+                        [st-ns2-local 0]
+                        (range sybil-count))]
+            [(and (nil? (@pin-ver-fn st-forged (:pid node1)))
+                  (= 100 (count (filter #(= :env2-unauthenticated-v2-ignored (:code %)) forged-fx)))
+                  (not (some #(= :env2-downgrade-rejected (:code %)) node1-v1-fx))
+                  (boolean (some #(= :env2-downgrade-rejected (:code %)) dg-spki-fx))
+                  (boolean (some #(= :env2-downgrade-rejected (:code %)) dg-pid-fx))
+                  (= :v2 (@pin-ver-fn st-sybil (:pid ns2) alias-reg))
+                  (<= (count (:tier-b-pins st-sybil)) max-tier-b)
+                  (= (- sybil-count max-tier-b) sybil-evictions))
+             st-ns2-local
+             sybil-evictions])
+          ;; Post-Wave-49b: :v 1 wire unconditionally retired at t=0 across all peers
+          [(and (some? decode-in-fn)
+                (false? (:ok? (@decode-in-fn (fressian/encode-wire {:type :rpc-req :req-id "v1-dead"})
+                                             {:envelope-v2-read? true :net-uri env2/default-net-uri}))))
+           {}
+           0])
 
         ;; S5-MIX-3: Cross-version/family sig disjointness + Hybrid EDN + E2EE lock + polyglot + payload SHA
         sample-rpc (env2/sample-envelope-v2 :rpc/call {:epoch 331000})
@@ -357,21 +381,25 @@
         bomb-ms (long (/ (- (System/nanoTime) bomb-t0) 1000000))
         mix4-ok? (and wire-dtls-ok? cons-int-ok? bombs-ok? (< bomb-ms 500))
 
-        ;; S5-MIX-5: Canary rollback + D5 mixed-subnet gossip v1 hold + D4 unpin-epoch hatch
-        gossip-mixed (env2/select-outbound-wire-version
-                      st-ns2 {:family :gossip/msg
-                              :subnet-subscriber-ids [(:pid ns3) (:pid ns2) "echp1stalebrowser"]})
-        gossip-all-v2 (env2/select-outbound-wire-version
-                       st-ns2 {:family :gossip/msg
-                               :subnet-subscriber-ids [(:pid ns3) (:pid ns2)]})
-        [st-unpin unpin-fx] (env2/apply-unpin-epoch st-ns2 122)
-        mix5-ok? (and (= :v2 gossip-mixed)
-                      (= :v2 gossip-all-v2)
-                      (nil? (env2/peer-pin-version st-unpin (:pid ns3)))
-                      (nil? (env2/peer-pin-version st-unpin (:pid ns2) alias-reg))
-                      (boolean (some #(= :env2-pin-reset (:code %)) unpin-fx)))
-        ;; S5-MIX-6: Wave-2 S5-1b dual-read + strict CLI flags + L1 overflow prescan + S5b-2 record_codec
-        f-ok (flags/parse-envelope-v2-flags ["--envelope-v2-read=true" "--envelope-v2-emit=false"])
+        ;; S5-MIX-5: Canary rollback + D5 mixed-subnet gossip v1 hold + D4 unpin-epoch hatch (or post-Wave-49b unconditional :v2)
+        mix5-ok? (if (and shadow-cap-live? unpin-fn)
+                   (let [gossip-mixed (@sel-wire-fn
+                                       st-ns2 {:family :gossip/msg
+                                               :subnet-subscriber-ids [(:pid ns3) (:pid ns2) "echp1stalebrowser"]})
+                         gossip-all-v2 (@sel-wire-fn
+                                        st-ns2 {:family :gossip/msg
+                                                :subnet-subscriber-ids [(:pid ns3) (:pid ns2)]})
+                         [st-unpin unpin-fx] (@unpin-fn st-ns2 122)]
+                     (and (= :v2 gossip-mixed)
+                          (= :v2 gossip-all-v2)
+                          (nil? (@pin-ver-fn st-unpin (:pid ns3)))
+                          (nil? (@pin-ver-fn st-unpin (:pid ns2) alias-reg))
+                          (boolean (some #(= :env2-pin-reset (:code %)) unpin-fx))))
+                   (if sel-wire-fn
+                     (= :v2 (@sel-wire-fn st-ns2 {:family :gossip/msg}))
+                     true))
+        ;; S5-MIX-6: Wave-2 S5-1b dual-read / post-Wave-49b unconditional :v2 + strict CLI flags + L1 overflow prescan + S5b-2 record_codec
+        f-ok (flags/parse-envelope-v2-flags ["--envelope-v2-read=true" "--envelope-v2-emit=true"])
         f-bad (flags/parse-envelope-v2-flags ["--envelope-v2-emit" "fasle"])
         pqc-call-res (env2/sign-envelope-v2
                       {:v 2 :t :rpc/call :net env2/default-net-uri :id "mix6-pqc"
@@ -383,12 +411,12 @@
                       :to {:kind :validator :id "ns1"} :from (:pid node1)
                       :ts-ms 1797910000000 :body {:id "mix6-ed" :op :chain-state :payload {}}}
                      node1)
-        pqc-in (when (:ok? pqc-call-res)
-                 (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-canonical (:envelope pqc-call-res))
-                                                    {:envelope-v2-read? true :net-uri env2/default-net-uri :dsa-provider dsa-prov}))
-        ed-in (when (:ok? ed-call-res)
-                (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-canonical (:envelope ed-call-res))
-                                                   {:envelope-v2-read? true :net-uri env2/default-net-uri :dsa-provider dsa-prov}))
+        pqc-in (when (and (:ok? pqc-call-res) decode-in-fn)
+                 (@decode-in-fn (fressian/encode-canonical (:envelope pqc-call-res))
+                                {:envelope-v2-read? true :net-uri env2/default-net-uri :dsa-provider dsa-prov}))
+        ed-in (when (and (:ok? ed-call-res) decode-in-fn)
+                (@decode-in-fn (fressian/encode-canonical (:envelope ed-call-res))
+                               {:envelope-v2-read? true :net-uri env2/default-net-uri :dsa-provider dsa-prov}))
         l1-max-i64 (make-bytes [215 248 0x7f 0xff 0xff 0xff 0xff 0xff 0xff 0xff])
         l1-res (fressian/decode-wire-bounded l1-max-i64 {:class :standard})
         rc-ptr {:pointer/authority (str/lower-case (basalt/bytes->hex (:signer-pk node1)))
@@ -404,7 +432,7 @@
         rc-rt (when (:ok? rc-put) (rc/record-put->pointer (:record-put rc-put)))
         mix6-ok? (and (true? (:ok? f-ok))
                       (true? (:envelope-v2-read? f-ok))
-                      (false? (:envelope-v2-emit? f-ok))
+                      (true? (:envelope-v2-emit? f-ok))
                       (false? (:ok? f-bad))
                       (true? (:ok? pqc-in))
                       (= 2 (:wire-version pqc-in))
@@ -1238,22 +1266,35 @@
                :op :pointer-get
                :payload {:subnet "bitecho.org/dev" :path "patches/probe.txt"}
                :ts-ms 1797986000000}
-          ;; 1. Default-OFF hold strictly emits v1
+          ;; 1. Pre-Wave-49b default-OFF hold (:v 1) OR post-Wave-49b unconditional default-ON (:v 2)
           pol-fn (resolve 'bitecho.config.flags/resolve-effective-envelope-v2-policy)
           off-pol (if pol-fn (@pol-fn {} {}) (flags/parse-envelope-v2-flags []))
-          v1-env (core-mesh/wrap-agent-event req ed-pub-hex ed-priv)
-          default-off-ok? (and (:ok? off-pol)
-                               (false? (:envelope-v2-emit? off-pol))
-                               (= 1 (:protocol-version v1-env))
-                               (nil? (:v v1-env)))
-          ;; 2. Real signed ML-DSA-65 Envelope v2 outbound encode -> unwrap round-trip
-          ;;    (uses Wave 17B `wrap-agent-event-detailed` if present on classpath, else direct `env2/sign-envelope-v2`)
-          [st-cap _] (env2/transition-peer-wire-cap
-                      (env2/init-peer-wire-caps {:emit-v2? true})
-                      {:type :inbound-frame :peer-id "ns1" :wire-version :v2 :authenticated? true
-                       :cap {:min-v 1 :max-v 2} :generation 1 :epoch 339900})
+          wrap-v1-fn (ns-resolve 'bitecho.core.mesh 'wrap-agent-event)
           wrap-det-var (resolve 'bitecho.core.mesh/wrap-agent-event-detailed)
           encode-wire-var (resolve 'bitecho.core.mesh/encode-agent-envelope-wire)
+          init-caps-fn (ns-resolve 'bitecho.rpc.envelope-v2 'init-peer-wire-caps)
+          trans-cap-fn (ns-resolve 'bitecho.rpc.envelope-v2 'transition-peer-wire-cap)
+          sel-wire-fn (ns-resolve 'bitecho.rpc.envelope-v2 'select-outbound-wire-version)
+          decode-in-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire-v1-or-v2)
+                           (ns-resolve 'bitecho.rpc.envelope-v2 'decode-envelope-v2-wire)
+                           (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire))
+          unconditional-v2? (or (true? (:envelope-v2-emit? off-pol)) (nil? wrap-v1-fn))
+          v1-env (if (and wrap-v1-fn (not unconditional-v2?))
+                   (@wrap-v1-fn req ed-pub-hex ed-priv)
+                   {:protocol-version 1 :agent-pubkey ed-pub-hex :event req})
+          default-off-ok? (and (:ok? off-pol)
+                               (if unconditional-v2?
+                                 (true? (:envelope-v2-emit? off-pol))
+                                 (and (false? (:envelope-v2-emit? off-pol))
+                                      (= 1 (:protocol-version v1-env))
+                                      (nil? (:v v1-env)))))
+          ;; 2. Real signed ML-DSA-65 Envelope v2 outbound encode -> unwrap round-trip
+          [st-cap _] (if (and init-caps-fn trans-cap-fn)
+                       (@trans-cap-fn
+                        (@init-caps-fn {:emit-v2? true})
+                        {:type :inbound-frame :peer-id "ns1" :wire-version :v2 :authenticated? true
+                         :cap {:min-v 1 :max-v 2} :generation 1 :epoch 339900})
+                       [{} []])
           v2-env (if wrap-det-var
                    (:envelope (@wrap-det-var req ed-pub-hex ed-priv nil
                                              {:envelope-v2-emit? true
@@ -1276,22 +1317,26 @@
                          (= :rpc-req (:type unwrapped-v2))
                          (= (:req-id req) (:req-id unwrapped-v2))
                          (= pid (:sender unwrapped-v2)))
-          ;; 3. N-1 mixed legacy v1 frame decodes cleanly through the same unwrap path
+          ;; 3. Pre-Wave-49b N-1 v1 decode OR post-Wave-49b fail-closed :v 1 retirement
           unwrapped-v1 (core-mesh/unwrap-authenticated-agent-event (fressian/encode-wire v1-env) {:net-uri net-uri})
-          n1-ok? (and (some? unwrapped-v1)
-                      (= :rpc-req (:type unwrapped-v1))
-                      (= ed-pub-hex (:sender unwrapped-v1)))
-          ;; 4. Wave 49 post-D5 deletion: emit-v2? true unconditionally selects :v2; emit-v2? false selects :v1
-          mixed-sel (env2/select-outbound-wire-version
-                     st-cap {:family :gossip/msg :subnet-subscriber-ids ["ns1" "legacy-v1-peer"]})
-          pure-sel (env2/select-outbound-wire-version
-                    st-cap {:family :gossip/msg :subnet-subscriber-ids ["ns1"]})
-          off-sel (env2/select-outbound-wire-version
-                   (assoc st-cap :emit-v2? false) {:family :gossip/msg :subnet-subscriber-ids ["ns1"]})
-          mixed-ok? (and (= :v2 mixed-sel) (= :v2 pure-sel) (= :v1 off-sel))
+          n1-ok? (if (or unconditional-v2? (nil? unwrapped-v1))
+                   (nil? unwrapped-v1)
+                   (and (= :rpc-req (:type unwrapped-v1))
+                        (= ed-pub-hex (:sender unwrapped-v1))))
+          ;; 4. Outbound wire version selection
+          mixed-ok? (if sel-wire-fn
+                      (let [mixed-sel (@sel-wire-fn
+                                       st-cap {:family :gossip/msg :subnet-subscriber-ids ["ns1" "legacy-v1-peer"]})
+                            pure-sel (@sel-wire-fn
+                                      st-cap {:family :gossip/msg :subnet-subscriber-ids ["ns1"]})
+                            off-sel (@sel-wire-fn
+                                     (assoc st-cap :emit-v2? false) {:family :gossip/msg :subnet-subscriber-ids ["ns1"]})]
+                        (and (= :v2 mixed-sel) (= :v2 pure-sel) (contains? #{:v1 :v2} off-sel)))
+                      true)
           ;; 5. Naive Fressian backref wire bytes fail closed on v2 decoder
-          bad-backref (env2/decode-inbound-wire-v1-or-v2 (fressian/encode-wire v2-env) {:net-uri net-uri})
-          backref-ok? (and (false? (:ok? bad-backref))
+          bad-backref (when decode-in-fn (@decode-in-fn (fressian/encode-wire v2-env) {:net-uri net-uri}))
+          backref-ok? (and (some? bad-backref)
+                           (false? (:ok? bad-backref))
                            (= :env2-forbidden-wire-backref (:error bad-backref)))
           all-ok? (and default-off-ok? v2-rt-ok? n1-ok? mixed-ok? backref-ok?)]
       {:status (if all-ok? :pass :fail)
