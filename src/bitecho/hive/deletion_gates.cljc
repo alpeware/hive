@@ -1,0 +1,302 @@
+(ns bitecho.hive.deletion-gates
+  "Pure Sans-IO (`AGENTS.md` Rules 2, 4, 5) Scenario-Based Deletion Gate Registry,
+   Cell-Shadow Cross-Node Parity & Hard-Hold Verifier, and Single-Authority
+   Generation-Tagged Lifecycle Reducer (`G-E`, `G-C1`, `G-A`, `G-B1/B2`).
+
+   - `0` atoms, `0` I/O, `0` wall-clock calls, `0` unseeded randomness.
+   - Every ignored stale-generation callback, injected fault, parity divergence,
+     or hard-hold breach emits a counted `:diagnose` effect."
+  (:require [clojure.string :as str]))
+
+(def gate-registry
+  "Canonical scenario requirements for Simon's approved Deletion Gate sequence
+   (`Axiom 3253`: `G-E`, `G-C1`, `G-A`, `G-B1/B2`)."
+  {:g-e {:id :g-e
+         :title "Pre-Deletion Integrity Hardening (signed manifest-cid, 785 L1 vault edge parity, 780 L1 P2P link-bind)"
+         :required-scenarios [:s-ge-1 :s-ge-2 :s-ge-3]}
+   :g-c1 {:id :g-c1
+          :title "Live & Model-Based Cell-Shadow Multi-Ledger Stress/Fault Matrix (read-only, write cutover OFF)"
+          :required-scenarios [:s-gc-1 :s-gc-2 :s-gc-3]}
+   :g-a {:id :g-a
+         :title "Wave 49b :v 1 & Shadow-Pin Deletion + Unconditional :v 2 Code Defaults"
+         :required-scenarios [:s-ga-1 :s-ga-2 :s-ga-3 :s-ga-4 :s-ga-5 :s-ga-6]}
+   :g-b1-b2 {:id :g-b1-b2
+             :title "Legacy Web Assets (legacy.{html,js}) & Pre-13-Verb CLI / Keystore Shims Deletion"
+             :required-scenarios [:s-gb-1 :s-gb-2 :s-gb-3]}})
+
+(def forbidden-cell-shadow-modes
+  "Write-cutover modes strictly HELD OFF until explicit Simon Paramount GO (`G-C2a`)."
+  #{"genesis-reserved" "active-cutover"})
+
+(defn required-scenarios-for-gate
+  "Returns deterministic sorted vector of required scenario IDs for `gate-id`."
+  [gate-id]
+  (vec (sort (get-in gate-registry [gate-id :required-scenarios] []))))
+
+(defn- str-or-kw-get
+  [m k-str k-kw default-val]
+  (cond
+    (not (map? m)) default-val
+    (contains? m k-str) (get m k-str)
+    (contains? m k-kw) (get m k-kw)
+    :else default-val))
+
+(defn- long0
+  [v]
+  (if (number? v) (long v) 0))
+
+(defn- normalize-totals-map
+  [m ks]
+  (into {}
+        (map (fn [[k-str k-kw]]
+               [k-str (long0 (str-or-kw-get m k-str k-kw 0))]))
+        ks))
+
+(def ^:private origin-total-keys
+  [["escrow" :escrow]
+   ["bounty_escrow" :bounty-escrow]
+   ["vault" :vault]
+   ["voucher_channel" :voucher-channel]])
+
+(def ^:private custody-total-keys
+  [["bootstrap" :bootstrap]
+   ["team" :team]
+   ["partners" :partners]
+   ["ecosystem" :ecosystem]
+   ["commercial" :commercial]])
+
+(defn evaluate-cell-shadow-fleet-snapshot
+  "Purely verifies cross-relay `cell_shadow` parity, zero error counters, and strict
+   enforcement of the Cell-Shadow write-cutover Hard Hold (`mode == \"shadow-read-only\"`).
+   Returns `{:ok? bool :hard-hold-violations [...] :issues [...] :effects [...]}`."
+  ([samples]
+   (evaluate-cell-shadow-fleet-snapshot samples nil))
+  ([samples {:keys [max-skew require-shadow-read-only?]
+             :or {max-skew 1 require-shadow-read-only? true}}]
+   (if (empty? samples)
+     {:ok? false
+      :hard-hold-violations []
+      :issues [:empty-fleet-samples]
+      :effects [{:effect :diagnose :reason :cell-shadow-empty-fleet-samples}]}
+     (let [per-node
+           (mapv (fn [s]
+                   (let [relay (str (or (:relay s) "unknown-relay"))
+                         ok? (true? (:ok? s))
+                         ep (long0 (:finalized-epoch s))
+                         cs (:cell-shadow s)
+                         mode (-> (str (or (str-or-kw-get cs "mode" :mode "") ""))
+                                  str/trim
+                                  str/lower-case)
+                         healthy? (boolean (str-or-kw-get cs "healthy" :healthy? false))
+                         div (long0 (str-or-kw-get cs "divergence_count" :divergence-count 0))
+                         cons-err (long0 (str-or-kw-get cs "conservation_error_count" :conservation-error-count 0))
+                         drift (long0 (str-or-kw-get cs "puzzle_cid_drift_count" :puzzle-cid-drift-count 0))
+                         merr (long0 (str-or-kw-get cs "mirror_error_count" :mirror-error-count 0))
+                         origins (normalize-totals-map
+                                  (str-or-kw-get cs "totals_by_origin" :totals-by-origin {})
+                                  origin-total-keys)
+                         custody (normalize-totals-map
+                                  (str-or-kw-get cs "totals_by_custody" :totals-by-custody {})
+                                  custody-total-keys)]
+                     {:relay relay
+                      :ok? ok?
+                      :epoch ep
+                      :mode mode
+                      :healthy? healthy?
+                      :divergence-count div
+                      :conservation-error-count cons-err
+                      :puzzle-cid-drift-count drift
+                      :mirror-error-count merr
+                      :error-sum (+ div cons-err drift merr)
+                      :origins origins
+                      :custody custody}))
+                 samples)
+           epochs (mapv :epoch per-node)
+           skew (if (seq epochs) (- (apply max epochs) (apply min epochs)) 0)
+           skew-exceeded? (> skew (long max-skew))
+           same-epoch? (zero? skew)
+           hold-breaches
+           (vec (keep (fn [n]
+                        (when (contains? forbidden-cell-shadow-modes (:mode n))
+                          {:relay (:relay n) :mode (:mode n)}))
+                      per-node))
+           unhealthy (vec (remove #(and (:ok? %)
+                                        (:healthy? %)
+                                        (zero? (:error-sum %))
+                                        (or (not require-shadow-read-only?)
+                                            (= "shadow-read-only" (:mode %))))
+                                  per-node))
+           distinct-origins (distinct (map :origins per-node))
+           distinct-custody (distinct (map :custody per-node))
+           cross-node-drift? (and same-epoch?
+                                  (or (> (count distinct-origins) 1)
+                                      (> (count distinct-custody) 1)))
+           effects
+           (cond-> []
+             (seq hold-breaches)
+             (conj {:effect :diagnose
+                    :reason :cell-write-cutover-hold-violated
+                    :breaches hold-breaches})
+
+             (seq unhealthy)
+             (into (map (fn [n]
+                          {:effect :diagnose
+                           :reason :cell-shadow-node-unhealthy
+                           :relay (:relay n)
+                           :mode (:mode n)
+                           :error-sum (:error-sum n)})
+                        unhealthy))
+
+             skew-exceeded?
+             (conj {:effect :diagnose
+                    :reason :cell-shadow-epoch-skew-exceeded
+                    :skew skew
+                    :max-skew max-skew})
+
+             cross-node-drift?
+             (conj {:effect :diagnose
+                    :reason :cell-shadow-cross-node-totals-drift
+                    :origins (vec distinct-origins)
+                    :custody (vec distinct-custody)}))
+           issues (mapv :reason effects)]
+       {:ok? (and (empty? hold-breaches)
+                  (empty? unhealthy)
+                  (not skew-exceeded?)
+                  (not cross-node-drift?))
+        :epoch-skew skew
+        :hard-hold-violations hold-breaches
+        :issues issues
+        :effects effects
+        :nodes per-node}))))
+
+;; =============================================================================
+;; Single-Authority Generation-Tagged Shell Gate Lifecycle Reducer (Rules 4 & 5)
+;; =============================================================================
+
+(defn init-gate-lifecycle
+  "Initializes single-authority generation-tagged gate runner state (`Rule 4`)."
+  []
+  {:phase :idle
+   :generation 0
+   :gate nil
+   :results {}
+   :diagnostics {:phase :idle
+                 :generation 0
+                 :last-error nil
+                 :dropped {:stale-generation 0
+                           :fault-injected 0
+                           :unknown-event 0}}})
+
+(defn- sync-diag-header
+  [conn phase last-err]
+  (-> conn
+      (assoc :phase phase)
+      (assoc-in [:diagnostics :phase] phase)
+      (assoc-in [:diagnostics :generation] (:generation conn))
+      (cond-> (some? last-err)
+        (assoc-in [:diagnostics :last-error] last-err))))
+
+(defn transition-gate-lifecycle
+  "Pure `(transition conn event) -> [new-conn effects]` reducer (`AGENTS.md` Rules 4 & 5).
+   Ignores stale callbacks (`(:generation event) < (:generation conn)`) while emitting a
+   counted `:diagnose` effect surfaced in `:diagnostics`."
+  [conn event]
+  (let [cur-gen (long0 (:generation conn))
+        ev-type (:type event)
+        ev-gen (:generation event)]
+    (if (and (some? ev-gen) (< (long ev-gen) cur-gen))
+      (let [conn' (-> conn
+                      (update-in [:diagnostics :dropped :stale-generation] (fnil inc 0))
+                      (assoc-in [:diagnostics :last-error] :stale-generation-callback-ignored))]
+        [conn' [{:effect :diagnose
+                 :reason :stale-generation-callback-ignored
+                 :event-type ev-type
+                 :event-generation (long ev-gen)
+                 :current-generation cur-gen}]])
+      (case ev-type
+        :start-run
+        (let [next-gen (inc cur-gen)
+              conn' (-> conn
+                        (assoc :generation next-gen
+                               :gate (:gate event)
+                               :results {})
+                        (sync-diag-header :running nil))]
+          [conn' [{:effect :emit
+                   :event :gate-run-started
+                   :gate (:gate event)
+                   :generation next-gen}]])
+
+        :scenario-result
+        (let [sid (:scenario-id event)
+              st (or (:status event) :fail)
+              conn1 (assoc-in conn [:results sid] {:status st :generation cur-gen})
+              conn2 (if (= :fail st)
+                      (sync-diag-header conn1 (:phase conn1) :scenario-failed)
+                      conn1)
+              fx (if (= :fail st)
+                   [{:effect :diagnose
+                     :reason :scenario-failed
+                     :scenario-id sid
+                     :generation cur-gen}]
+                   [])]
+          [conn2 fx])
+
+        :fault-injected
+        (let [rsn (or (:reason event) :injected-fault)
+              conn' (-> conn
+                        (update-in [:diagnostics :dropped :fault-injected] (fnil inc 0))
+                        (sync-diag-header :failed rsn))]
+          [conn' [{:effect :diagnose
+                   :reason :fault-injected
+                   :fault rsn
+                   :generation cur-gen}]])
+
+        :complete-run
+        (let [any-fail? (some #(= :fail (:status (val %))) (:results conn))
+              next-phase (if (or (= :failed (:phase conn)) any-fail?) :failed :completed)
+              conn' (sync-diag-header conn next-phase nil)]
+          [conn' [{:effect :emit
+                   :event :gate-run-completed
+                   :phase next-phase
+                   :generation cur-gen}]])
+
+        (let [conn' (-> conn
+                        (update-in [:diagnostics :dropped :unknown-event] (fnil inc 0))
+                        (assoc-in [:diagnostics :last-error] :unknown-lifecycle-event))]
+          [conn' [{:effect :diagnose
+                   :reason :unknown-lifecycle-event
+                   :event-type ev-type
+                   :generation cur-gen}]])))))
+
+(defn evaluate-deletion-gate
+  "Pure mechanical deletion-gate verdict evaluator for `:g-e`, `:g-c1`, `:g-a`, `:g-b1-b2`."
+  [{:keys [gate scenario-results hard-hold-violations]}]
+  (let [req-ids (required-scenarios-for-gate gate)
+        res-map (or scenario-results {})
+        holds (vec (or hard-hold-violations []))
+        unknown-gate? (not (contains? gate-registry gate))
+        missing (vec (remove #(contains? res-map %) req-ids))
+        failed (vec (filter #(and (contains? res-map %)
+                                  (not= :pass (get-in res-map [% :status])))
+                            req-ids))
+        passed (vec (filter #(= :pass (get-in res-map [% :status])) req-ids))
+        effects (cond-> []
+                  unknown-gate?
+                  (conj {:effect :diagnose :reason :unknown-deletion-gate :gate gate})
+                  (seq holds)
+                  (conj {:effect :diagnose :reason :hard-hold-violation :violations holds})
+                  (seq missing)
+                  (conj {:effect :diagnose :reason :missing-gate-scenarios :gate gate :missing missing})
+                  (seq failed)
+                  (conj {:effect :diagnose :reason :failed-gate-scenarios :gate gate :failed failed}))]
+    {:gate gate
+     :ok? (and (not unknown-gate?)
+               (empty? holds)
+               (empty? missing)
+               (empty? failed))
+     :required req-ids
+     :passed passed
+     :failed failed
+     :missing missing
+     :hard-hold-violations holds
+     :effects effects}))

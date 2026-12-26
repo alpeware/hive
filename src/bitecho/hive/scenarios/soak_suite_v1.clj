@@ -553,7 +553,7 @@
         tmp-dir (.toFile (Files/createTempDirectory "hive-soak-probe-" (into-array FileAttribute [])))
         run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))]
     (try
-      (let [r-id (run! "identity" "--state-dir" (.getAbsolutePath tmp-dir))
+      (let [r-id (run! "get" "--identity" "--state-dir" (.getAbsolutePath tmp-dir))
             ok? (and (= 0 (:exit r-id))
                      (str/includes? (str (:out r-id)) "\"pubkey\""))
             dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
@@ -705,11 +705,11 @@
   [{:keys [light-node-bin state-dir exec-fn]}]
   (let [t0 (System/nanoTime)
         run! (or exec-fn (fn [& args] (apply sh/sh "node" light-node-bin args)))
-        r-legacy (run! "ctl" "wait-event" "--after-cursor" "0")
+        r-legacy (run! "ctl" "wait" "--after-cursor" "0")
         eff-sd (or state-dir (when (.exists (io/file (default-state-dir) "control.json"))
                                (default-state-dir)))
         r-cur (when eff-sd
-                (run! "ctl" "wait-event" "--state-dir" eff-sd "--cursor" "0" "--timeout-ms" "100"))
+                (run! "ctl" "wait" "--state-dir" eff-sd "--cursor" "0" "--timeout-ms" "100"))
         cur-json (when (and r-cur (= 0 (:exit r-cur)))
                    (try (json/read-str (str (:out r-cur))) (catch Exception _ nil)))
         cur-ok? (if eff-sd
@@ -838,7 +838,7 @@
         get! (or http-get-fn http-get-string)
         tmp-dir (.toFile (Files/createTempDirectory "hive-twin-probe-" (into-array FileAttribute [])))]
     (try
-      (let [newcomer-id (run! "identity" "--state-dir" (.getAbsolutePath tmp-dir))
+      (let [newcomer-id (run! "get" "--identity" "--state-dir" (.getAbsolutePath tmp-dir))
             newcomer-help (run! "help" "send")
             newcomer-ok? (and (= 0 (:exit newcomer-id))
                               (= 0 (:exit newcomer-help))

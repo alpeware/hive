@@ -7,6 +7,7 @@
             [bitecho.hive.caretaker-test]
             [bitecho.hive.cli-test]
             [bitecho.hive.core-test]
+            [bitecho.hive.deletion-gates-test]
             [bitecho.hive.devnet-scenarios-test]
             [bitecho.hive.executor-test]
             [bitecho.hive.fidelity-harness-test]
@@ -53,6 +54,7 @@
    'bitecho.hive.caretaker-test
    'bitecho.hive.cli-test
    'bitecho.hive.core-test
+   'bitecho.hive.deletion-gates-test
    'bitecho.hive.devnet-scenarios-test
    'bitecho.hive.executor-test
    'bitecho.hive.fidelity-harness-test

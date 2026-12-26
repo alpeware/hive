@@ -29,11 +29,13 @@
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
                         (and (= "ctl" (first args)) (= "get" (second args)) (some #{"--sync"} args))
                         {:exit 0 :out "{\"ok\":true,\"seq\":82,\"cid\":\"1729cc9a\"}"}
-                        (and (= "ctl" (first args)) (= "wait-event" (second args)) (some #{"--cursor"} args))
+                        (and (= "ctl" (first args)) (some #{"wait" "wait-event"} [(second args)]) (some #{"--cursor"} args))
                         {:exit 0 :out "{\"ok\":true,\"events\":[],\"cursor\":42}"}
                         (some #{"--help"} args)
                         {:exit 0 :out "{\"ok\":true,\"help\":true,\"flags\":[\"--sync\",\"--local-only\",\"--cursor\"]}"}
-                        (= "identity" (first args)) {:exit 0 :out "{\"ok\":true,\"pubkey\":\"abcd\"}"}
+                        (or (= "identity" (first args))
+                            (and (= "get" (first args)) (some #{"--identity"} args)))
+                        {:exit 0 :out "{\"ok\":true,\"pubkey\":\"abcd\"}"}
                         :else {:exit 0 :out "{}"}))
           mock-get (fn [url _]
                      (cond
@@ -103,7 +105,8 @@
                                 {:exit 0 :out "{\"ok\":true}"}
                                 (or (some #{"--help"} args) (= "help" (first args)))
                                 {:exit 0 :out "{\"ok\":true,\"help\":true,\"example\":\"bitecho.org/welcome-01\"}"}
-                                (= "identity" (first args))
+                                (or (= "identity" (first args))
+                                    (and (= "get" (first args)) (some #{"--identity"} args)))
                                 {:exit 0 :out "{\"ok\":true,\"pubkey\":\"abcd\"}"}
                                 :else {:exit 0 :out "{}"}))
           twins-bad-case (suite/run-track-c-twin-personas
@@ -137,7 +140,8 @@
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
                         (or (some #{"--help"} args) (= "help" (first args)))
                         {:exit 0 :out "{\"ok\":true,\"help\":true,\"flags\":[\"--sync\",\"--local-only\",\"--cursor\"],\"example\":\"bitecho.org/welcome-01\"}"}
-                        (= "identity" (first args))
+                        (or (= "identity" (first args))
+                            (and (= "get" (first args)) (some #{"--identity"} args)))
                         {:exit 0 :out "{\"ok\":true,\"pubkey\":\"abcd\"}"}
                         :else {:exit 0 :out "{}"}))
           red-snake (suite/run-soak-suite-v1!
@@ -173,7 +177,8 @@
                         {:exit 1 :out "{\"ok\":false,\"error\":\"unknown-cli-flag\"}"}
                         (or (some #{"--help"} args) (= "help" (first args)))
                         {:exit 0 :out "{\"ok\":true,\"help\":true,\"flags\":[\"--sync\",\"--local-only\",\"--cursor\"],\"example\":\"bitecho.org/welcome-01\"}"}
-                        (= "identity" (first args))
+                        (or (= "identity" (first args))
+                            (and (= "get" (first args)) (some #{"--identity"} args)))
                         {:exit 0 :out "{\"ok\":true,\"pubkey\":\"abcd\"}"}
                         :else {:exit 0 :out "{}"}))
           red-sc4 (suite/run-soak-suite-v1!
