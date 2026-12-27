@@ -318,6 +318,7 @@
       (is (true? (get-in res [:checks :zero-multi-node-skew?])))
       (is (true? (get-in res [:checks :bip058-economy-active?])))
       (is (true? (get-in res [:checks :past-epoch-rejected?])))
+      (is (true? (get-in res [:checks :legacy-ed25519-pointer-rejected?])))
       (is (true? (get-in res [:checks :fault-balance-drift-detected?])))))
 
   (testing "Track A :s-bip058-genesis verifies exact 4.2e15 atomic supply (18.9B custody + 23.1B reserve), MAX_SAFE_INTEGER headroom, and fail-closed 25k/2.5M faucet caps"

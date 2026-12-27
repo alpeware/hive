@@ -67,3 +67,7 @@ while ALWAYS failing closed on `:genesis-reserved` or `:active-cutover` write-cu
 For Gen-2 Gate `G-C2a` Active Cell Write Cutover (`cell_shadow.mode == "active-cutover"` across `ns1..ns3`),
 add `--expect-fleet-cell-shadow-active-cutover` (requires `mode == "active-cutover"`, `healthy == true`,
 and zero `divergence_count` / `conservation_error_count` / `puzzle_cid_drift_count` / `mirror_error_count`).
+
+For Gen-2 Gate `G-C2b` Five Legacy Ledger & Shadow-Mirror Deletion (`bitecho.hive.scenarios.deletion-gate-runner g-c2b`),
+run `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner g-c2b` once `>= 180` post-cutover epochs have
+finalized in `:active-cutover` and Schema v3 (`"bitecho-state-checkpoint-v3"`) is active across the fleet.

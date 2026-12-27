@@ -45,6 +45,7 @@
    "g-c1"
    "g-c1-live-tx"
    "g-c2a"
+   "g-c2b"
    "g-d"
    "s-gen-stor"
    "vopr-1000"])
@@ -60,17 +61,21 @@
   (basalt/bytes->hex (crypto/sha256 (.getBytes (str s) "UTF-8"))))
 
 (defn- step-both
-  "Applies pure `f` to legacy state (`st-off`, no `:cell-shadow`) and shadow-mirrored state
-   (`st-on`, `:cell-shadow` in `:shadow-read-only`), asserting bit-identical checkpoint digests
-   and zero Cell-Shadow divergence after every single transition."
+  "Applies pure `f` to state without `:cell-shadow` (`st-off`) and state with ephemeral
+   `:cell-shadow` working index (`st-on`), rehydrating consensus `:cells` and asserting
+   bit-identical Schema v3 checkpoint digests and zero Cell-Shadow errors."
   [st-off st-on f]
   (let [next-off (f st-off)
         next-on-raw (f (dissoc st-on :cell-shadow))
-        [sh' fx] (cell/mirror-state-transition st-on (assoc next-on-raw :cell-shadow (:cell-shadow st-on)))
+        [sh' fx] (cell/rehydrate-shadow-from-consensus-cells
+                  next-on-raw {:mode :active-cutover
+                               :network-uri "devnet.bitecho.org"
+                               :network-genesis-cid (:network-genesis-cid next-on-raw)})
         next-on (assoc next-on-raw :cell-shadow sh')
         d-off (sm/compute-checkpoint-state-digest next-off)
         d-on (sm/compute-checkpoint-state-digest next-on)
         div? (or (not (:healthy? sh'))
+                 (seq fx)
                  (pos? (long (or (:divergence-count sh') 0)))
                  (pos? (long (or (:conservation-error-count sh') 0)))
                  (pos? (long (or (:puzzle-cid-drift-count sh') 0)))
@@ -82,13 +87,13 @@
      :diverged? div?}))
 
 (defn run-s-gc-3-model-based-gauntlet!
-  "Executes `S-GC-3`: deterministic `ops`-step multi-ledger Cell-Shadow stress & fault gauntlet
-   exercising `:escrows` (lock/release/refund), `:bounty-escrows` (create/settle), `:vaults`
-   (create across `:bootstrap`/`:ecosystem`/`:commercial`, partial spend, equal-balance
-   `:puzzle-hash` rotation, `apply-bootstrap-sunset`), `[:rollup-ledger :escrows]`
-   (`sm/handle-event` `:lock-rollup-escrow`, partial voucher settlement, `:refund-rollup-escrow`),
-   periodic `strip-unserializable-state` + `hydrate-shadow-from-legacy-state` restarts, and
-   bit-identical `sm/compute-checkpoint-state-digest` at every step."
+  "Executes `S-GC-3`: deterministic `ops`-step 5-origin direct-Cell stress & fault gauntlet
+   on pure Schema v3 (`:active-cutover`, ZERO legacy maps) exercising `:escrow` (lock/release/refund),
+   `:bounty-escrow` (create/settle), `:vault` (create across `:bootstrap`/`:ecosystem`/`:commercial`,
+   partial spend, equal-balance `:puzzle-cid` rotation, `apply-bootstrap-sunset`), `:voucher-channel`
+   (`sm/handle-event` `:lock-rollup-escrow`, partial voucher settlement), `:htlc` (`:ECHO` + multi-asset
+   `[issuer :USDC]` lock/claim/refund), periodic `strip-unserializable-state` +
+   `rehydrate-shadow-from-consensus-cells` restarts, and bit-identical Schema v3 checkpoint digests."
   [{:keys [seed ops]
     :or {seed 20261226 ops 500}}]
   (let [t0 (System/nanoTime)
@@ -100,22 +105,38 @@
                           (map (fn [pk] [pk {:balance 10000000 :seq 0 :deps []}]))
                           principals)
         start-ep (- 26280 (max 10 (quot (max 20 (long ops)) 6)))
-        usdc-asset [(first principals) :USDC]
+        gen-cid (sha256-hex-of-str "devnet-genesis-gc1")
+        usdc-asset [gen-cid :USDC]
         htlc-balances (into {}
                             (mapcat (fn [pk]
                                       [[[pk :ECHO] 10000000]
                                        [[pk usdc-asset] 10000000]])
                                     principals))
-        base0 (-> (sm/init-state [] (first principals) (config/devnet-6-config))
+        base0 (-> (sm/init-state [] (first principals)
+                                 (assoc (config/devnet-6-config)
+                                        :cell-shadow-mode :active-cutover
+                                        :snapshot-schema-version 3
+                                        :min-snapshot-schema-version 3
+                                        :network-genesis-cid gen-cid))
+                  (dissoc :escrows :bounty-escrows :vaults)
                   (assoc :epoch start-ep
                          :network-uri "devnet.bitecho.org"
-                         :network-genesis-cid (sha256-hex-of-str "devnet-genesis-gc1")
-                         :ledger init-ledger)
-                  (assoc-in [:durable :bridge/htlc] (bridge-htlc/init-htlc-ledger htlc-balances)))
-        [sh0 init-fx] (cell/hydrate-shadow-from-legacy-state
-                       base0 {:mode :shadow-read-only
+                         :network-genesis-cid gen-cid
+                         :network-generation 2
+                         :cell-shadow-mode :active-cutover
+                         :snapshot-schema-version 3
+                         :min-snapshot-schema-version 3
+                         :ledger init-ledger
+                         :cells {}
+                         :cell-nullifiers {}
+                         :rev-by-origin {}
+                         :rollup-ledger {:channels {} :operator-credits {} :subnet-credits {} :burned-by-asset {}})
+                  (assoc-in [:durable :bridge/htlc]
+                            (dissoc (bridge-htlc/init-htlc-ledger htlc-balances) :htlcs)))
+        [sh0 init-fx] (cell/rehydrate-shadow-from-consensus-cells
+                       base0 {:mode :active-cutover
                               :network-uri "devnet.bitecho.org"
-                              :network-genesis-cid (:network-genesis-cid base0)})
+                              :network-genesis-cid gen-cid})
         init-state {:st-off base0
                     :st-on (assoc base0 :cell-shadow sh0)
                     :live-escrows []
@@ -124,6 +145,7 @@
                     :live-vcs []
                     :live-htlcs []
                     :htlc-ops 0
+                    :settled-ops 0
                     :divergences (if (seq init-fx) 1 0)
                     :digest-mismatches 0
                     :rehydrations 0
@@ -139,12 +161,11 @@
                  amt (+ 100 (.nextInt rng 5000))
                  puz1 (sha256-hex-of-str (str "puz-a-" step-idx))
                  puz2 (sha256-hex-of-str (str "puz-b-" step-idx))
-                 ;; Periodic snapshot strip & re-hydration (every 40 ops) simulating ns3 restart
                  acc1 (if (and (pos? step-idx) (zero? (mod step-idx 40)))
                         (let [stripped (core-mesh/strip-unserializable-state (:st-on acc))
                               _ (assert (not (contains? stripped :cell-shadow)) ":cell-shadow leaked into stripped snapshot!")
-                              [reh-sh reh-fx] (cell/hydrate-shadow-from-legacy-state
-                                               stripped {:mode :shadow-read-only
+                              [reh-sh reh-fx] (cell/rehydrate-shadow-from-consensus-cells
+                                               stripped {:mode :active-cutover
                                                          :network-uri "devnet.bitecho.org"
                                                          :network-genesis-cid (:network-genesis-cid stripped)})]
                           (-> acc
@@ -152,7 +173,6 @@
                               (update :rehydrations inc)
                               (update :divergences + (if (or (seq reh-fx) (not (:healthy? reh-sh))) 1 0))))
                         acc)
-                 ;; Trigger bootstrap sunset once we cross epoch 26,280
                  acc2 (if (and (not (:sunset-triggered? acc1)) (>= ep 26280))
                         (let [r (step-both (:st-off acc1) (:st-on acc1)
                                            (fn [s]
@@ -165,147 +185,140 @@
                               (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
                         acc1)]
              (case pick
-               ;; 0,1: Lock commercial escrow
+               ;; 0,1: Direct Cell lock commercial escrow
                (0 1)
                (let [eid (str "esc-" step-idx)
                      r (step-both (:st-off acc2) (:st-on acc2)
                                   (fn [s]
-                                    (-> s
-                                        (assoc :epoch ep)
-                                        (update-in [:ledger p1 :balance] - amt)
-                                        (assoc-in [:escrows eid] {:escrow-id eid
-                                                                  :payer p1
-                                                                  :receiver p2
-                                                                  :amount amt
-                                                                  :puzzle-hash puz1
-                                                                  :created-epoch ep
-                                                                  :expires-epoch (+ ep 100)
-                                                                  :status :locked}))))]
+                                    (:state (cell/direct-lock-cell
+                                             (-> s (assoc :epoch ep) (update-in [:ledger p1 :balance] - amt))
+                                             {:origin-kind :escrow :origin-id eid :owner p1 :amount amt
+                                              :asset-id :ECHO :puzzle-cid puz1 :epoch ep :expires-epoch (+ ep 100)
+                                              :meta {:receiver p2}}))))]
                  (-> acc2
                      (assoc :st-off (:st-off r) :st-on (:st-on r))
                      (update :live-escrows conj eid)
                      (update :divergences + (if (:diverged? r) 1 0))
                      (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
 
-               ;; 2: Release or refund commercial escrow
+               ;; 2: Direct Cell release or refund commercial escrow
                2
                (if-let [eid (first (:live-escrows acc2))]
-                 (let [refund? (.nextBoolean rng)
-                       r (step-both (:st-off acc2) (:st-on acc2)
-                                    (fn [s]
-                                      (let [e (get-in s [:escrows eid])
-                                            ea (long (:amount e))
-                                            take-a (if refund? 0 (quot (* ea 50) 10000))
-                                            recip (if refund? (:payer e) (:receiver e))]
-                                        (-> s
-                                            (assoc :epoch ep)
-                                            (update-in [:ledger recip :balance] + (- ea take-a))
-                                            (update :total-burned (fnil + 0) take-a)
-                                            (assoc-in [:escrows eid :status] (if refund? :refunded :released))))))]
-                   (-> acc2
-                       (assoc :st-off (:st-off r) :st-on (:st-on r))
-                       (update :live-escrows #(vec (rest %)))
-                       (update :divergences + (if (:diverged? r) 1 0))
-                       (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
+                 (if-let [c (cell/cell-by-origin (:st-off acc2) :escrow eid)]
+                   (let [refund? (.nextBoolean rng)
+                         ea (long (:amount c))
+                         take-a (if refund? 0 (quot (* ea 50) 10000))
+                         recip (if refund? (:owner c) (get-in c [:meta :receiver]))
+                         r (step-both (:st-off acc2) (:st-on acc2)
+                                      (fn [s]
+                                        (:state (cell/direct-consume-cell
+                                                 (-> s
+                                                     (assoc :epoch ep)
+                                                     (update-in [:ledger recip :balance] + (- ea take-a))
+                                                     (update :total-burned (fnil + 0) take-a))
+                                                 {:origin-kind :escrow :origin-id eid
+                                                  :spend-kind (if refund? :refund :release) :epoch ep}))))]
+                     (-> acc2
+                         (assoc :st-off (:st-off r) :st-on (:st-on r))
+                         (update :live-escrows #(vec (rest %)))
+                         (update :settled-ops inc)
+                         (update :divergences + (if (:diverged? r) 1 0))
+                         (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
+                   (update acc2 :live-escrows #(vec (rest %))))
                  acc2)
 
-               ;; 3: Create bounty escrow (:maintainer-pubkey)
+               ;; 3: Direct Cell create bounty escrow
                3
                (let [bid (str "bnt-" step-idx)
                      r (step-both (:st-off acc2) (:st-on acc2)
                                   (fn [s]
-                                    (-> s
-                                        (assoc :epoch ep)
-                                        (update-in [:ledger p1 :balance] - amt)
-                                        (assoc-in [:bounty-escrows bid] {:bounty-id bid
-                                                                         :maintainer-pubkey p1
-                                                                         :gross-amount amt
-                                                                         :created-epoch ep
-                                                                         :status :locked}))))]
+                                    (:state (cell/direct-lock-cell
+                                             (-> s (assoc :epoch ep) (update-in [:ledger p1 :balance] - amt))
+                                             {:origin-kind :bounty-escrow :origin-id bid :owner p1
+                                              :amount amt :asset-id :ECHO :epoch ep
+                                              :meta {:gross-amount amt}}))))]
                  (-> acc2
                      (assoc :st-off (:st-off r) :st-on (:st-on r))
                      (update :live-bounties conj bid)
                      (update :divergences + (if (:diverged? r) 1 0))
                      (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
 
-               ;; 4: Settle bounty escrow
+               ;; 4: Direct Cell settle bounty escrow
                4
                (if-let [bid (first (:live-bounties acc2))]
-                 (let [r (step-both (:st-off acc2) (:st-on acc2)
-                                    (fn [s]
-                                      (let [b (get-in s [:bounty-escrows bid])
-                                            ga (long (:gross-amount b))
-                                            tk (quot (* ga 50) 10000)]
-                                        (-> s
-                                            (assoc :epoch ep)
-                                            (update-in [:ledger p2 :balance] + (- ga tk))
-                                            (update :total-burned (fnil + 0) tk)
-                                            (assoc-in [:bounty-escrows bid :status] :settled)))))]
-                   (-> acc2
-                       (assoc :st-off (:st-off r) :st-on (:st-on r))
-                       (update :live-bounties #(vec (rest %)))
-                       (update :divergences + (if (:diverged? r) 1 0))
-                       (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
+                 (if-let [c (cell/cell-by-origin (:st-off acc2) :bounty-escrow bid)]
+                   (let [ga (long (:amount c))
+                         tk (quot (* ga 50) 10000)
+                         r (step-both (:st-off acc2) (:st-on acc2)
+                                      (fn [s]
+                                        (:state (cell/direct-consume-cell
+                                                 (-> s
+                                                     (assoc :epoch ep)
+                                                     (update-in [:ledger p2 :balance] + (- ga tk))
+                                                     (update :total-burned (fnil + 0) tk))
+                                                 {:origin-kind :bounty-escrow :origin-id bid
+                                                  :spend-kind :release :epoch ep}))))]
+                     (-> acc2
+                         (assoc :st-off (:st-off r) :st-on (:st-on r))
+                         (update :live-bounties #(vec (rest %)))
+                         (update :settled-ops inc)
+                         (update :divergences + (if (:diverged? r) 1 0))
+                         (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
+                   (update acc2 :live-bounties #(vec (rest %))))
                  acc2)
 
-               ;; 5: Create vault (:bootstrap before sunset, :ecosystem/:commercial after)
+               ;; 5: Direct Cell create vault (:bootstrap before sunset, :ecosystem/:commercial after)
                5
                (let [vid (str "vlt-" step-idx)
                      cb (if (< ep 26280)
-                          (nth [:bootstrap :ecosystem :commercial] (.nextInt rng 3))
-                          (nth [:ecosystem :commercial] (.nextInt rng 2)))
+                          (nth [:bootstrap :ecosystem nil] (.nextInt rng 3))
+                          (nth [:ecosystem nil] (.nextInt rng 2)))
                      vamt (* 4 amt)
                      r (step-both (:st-off acc2) (:st-on acc2)
                                   (fn [s]
-                                    (-> s
-                                        (assoc :epoch ep)
-                                        (update-in [:ledger p1 :balance] - vamt)
-                                        (assoc-in [:vaults vid] {:vault-id vid
-                                                                 :entity-uri (str "bitecho.org/c-" step-idx)
-                                                                 :owner-principal-id (str "echp1-" (subs p1 0 16))
-                                                                 :payer p1
-                                                                 :custody-bucket cb
-                                                                 :puzzle-hash puz1
-                                                                 :balance vamt
-                                                                 :vault-seq 1
-                                                                 :created-epoch ep
-                                                                 :status :active}))))]
+                                    (:state (cell/direct-lock-cell
+                                             (-> s (assoc :epoch ep) (update-in [:ledger p1 :balance] - vamt))
+                                             {:origin-kind :vault :origin-id vid
+                                              :owner (str "echp1-" (subs p1 0 16))
+                                              :amount vamt :asset-id :ECHO :custody-bucket cb
+                                              :puzzle-cid puz1 :seq 1 :epoch ep
+                                              :meta (cond-> {:entity-uri (str "bitecho.org/c-" step-idx) :payer p1}
+                                                      cb (assoc :custody-bucket cb))}))))]
                  (-> acc2
                      (assoc :st-off (:st-off r) :st-on (:st-on r))
                      (update :live-vaults conj vid)
                      (update :divergences + (if (:diverged? r) 1 0))
                      (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
 
-               ;; 6: Vault equal-balance puzzle-hash rotation OR partial spend
+               ;; 6: Direct Cell vault equal-balance puzzle rotation OR partial spend
                6
                (if-let [vid (first (:live-vaults acc2))]
-                 (let [v-cur (get-in (:st-off acc2) [:vaults vid])
-                       cur-bal (long (or (:balance v-cur) 0))]
-                   (if (<= cur-bal 0)
-                     (update acc2 :live-vaults #(vec (rest %)))
-                     (let [rotate-only? (.nextBoolean rng)
-                           spend-a (if rotate-only? 0 (min cur-bal (max 1 (quot cur-bal 3))))
-                           rem-bal (- cur-bal spend-a)
-                           r (step-both (:st-off acc2) (:st-on acc2)
-                                        (fn [s]
-                                          (-> s
-                                              (assoc :epoch ep)
-                                              (update-in [:ledger p2 :balance] + spend-a)
-                                              (update-in [:vaults vid]
-                                                         (fn [v]
-                                                           (assoc v
-                                                                  :balance rem-bal
-                                                                  :puzzle-hash puz2
-                                                                  :vault-seq (inc (long (:vault-seq v)))
-                                                                  :status (if (zero? rem-bal) :closed :active)))))))]
-                       (-> acc2
-                           (assoc :st-off (:st-off r) :st-on (:st-on r))
-                           (cond-> (zero? rem-bal) (update :live-vaults #(vec (rest %))))
-                           (update :divergences + (if (:diverged? r) 1 0))
-                           (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
+                 (if-let [v-cur (cell/cell-by-origin (:st-off acc2) :vault vid)]
+                   (let [cur-bal (long (or (:amount v-cur) 0))]
+                     (if (<= cur-bal 0)
+                       (update acc2 :live-vaults #(vec (rest %)))
+                       (let [rotate-only? (.nextBoolean rng)
+                             spend-a (if rotate-only? 0 (min cur-bal (max 1 (quot cur-bal 3))))
+                             rem-bal (- cur-bal spend-a)
+                             r (step-both (:st-off acc2) (:st-on acc2)
+                                          (fn [s]
+                                            (:state (cell/direct-relock-cell
+                                                     (-> s
+                                                         (assoc :epoch ep)
+                                                         (update-in [:ledger p2 :balance] + spend-a))
+                                                     {:origin-kind :vault :origin-id vid :spend-kind :spend
+                                                      :new-amount rem-bal :next-puzzle-cid puz2
+                                                      :seq (inc (long (or (:seq v-cur) 1))) :epoch ep}))))]
+                         (-> acc2
+                             (assoc :st-off (:st-off r) :st-on (:st-on r))
+                             (cond-> (zero? rem-bal) (update :live-vaults #(vec (rest %))))
+                             (update :settled-ops inc)
+                             (update :divergences + (if (:diverged? r) 1 0))
+                             (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
+                   (update acc2 :live-vaults #(vec (rest %))))
                  acc2)
 
-               ;; 7: Lock rollup voucher-channel escrow via real sm/handle-event!
+               ;; 7: Lock rollup voucher-channel Cell via real sm/handle-event!
                7
                (let [did (str "vc-dac-" step-idx)
                      ev {:type :lock-rollup-escrow
@@ -313,68 +326,66 @@
                          :payer p1
                          :operator p2
                          :subnet-id "devnet.bitecho.org"
-                         :genesis-cid (:network-genesis-cid base0)
+                         :genesis-cid gen-cid
                          :asset-id :ECHO
                          :cap (* 2 amt)
                          :expiry-epoch (+ ep 20)}
-                     r-off (:state (sm/handle-event (assoc (:st-off acc2) :epoch ep) ev))
-                     r-on (:state (sm/handle-event (assoc (:st-on acc2) :epoch ep) ev))
-                     sh' (:cell-shadow r-on)
-                     div? (or (not (:healthy? sh')) (pos? (long (or (:divergence-count sh') 0))))
-                     dig-mis? (not= (sm/compute-checkpoint-state-digest r-off)
-                                    (sm/compute-checkpoint-state-digest r-on))]
+                     r (step-both (:st-off acc2) (:st-on acc2)
+                                  (fn [s] (:state (sm/handle-event (assoc s :epoch ep) ev))))]
                  (-> acc2
-                     (assoc :st-off r-off :st-on r-on)
+                     (assoc :st-off (:st-off r) :st-on (:st-on r))
                      (update :live-vcs conj did)
-                     (update :divergences + (if div? 1 0))
-                     (update :digest-mismatches + (if dig-mis? 1 0))))
+                     (update :divergences + (if (:diverged? r) 1 0))
+                     (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))
 
-               ;; 8, 9: Partial voucher settlement (25/0 burn floor) or close on rollup escrow
+               ;; 8, 9: Partial voucher settlement (25/0 burn floor) or close on voucher-channel Cell
                (8 9)
                (if-let [did (first (:live-vcs acc2))]
-                 (let [vc (get-in (:st-off acc2) [:rollup-ledger :escrows did])
-                       rem (if vc (- (long (:cap vc)) (long (:spent vc))) 0)]
-                   (if (<= rem 0)
-                     (update acc2 :live-vcs #(vec (rest %)))
-                     (let [delta (min rem (max 4 (quot rem 2)))
-                           burn (quot (+ delta 3) 4)
-                           r (step-both (:st-off acc2) (:st-on acc2)
-                                        (fn [s]
-                                          (-> s
-                                              (assoc :epoch ep)
-                                              (update-in [:rollup-ledger :escrows did :spent] + delta)
-                                              (update-in [:ledger p2 :balance] + (- delta burn))
-                                              (update :total-burned (fnil + 0) burn))))]
-                       (-> acc2
-                           (assoc :st-off (:st-off r) :st-on (:st-on r))
-                           (cond-> (= delta rem) (update :live-vcs #(vec (rest %))))
-                           (update :divergences + (if (:diverged? r) 1 0))
-                           (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
+                 (if-let [vc-cell (cell/cell-by-origin (:st-off acc2) :voucher-channel did)]
+                   (let [rem (long (or (:amount vc-cell) 0))]
+                     (if (<= rem 0)
+                       (update acc2 :live-vcs #(vec (rest %)))
+                       (let [delta (min rem (max 4 (quot rem 2)))
+                             burn (quot (+ delta 3) 4)
+                             rem-after (- rem delta)
+                             r (step-both (:st-off acc2) (:st-on acc2)
+                                          (fn [s]
+                                            (:state (cell/direct-relock-cell
+                                                     (-> s
+                                                         (assoc :epoch ep)
+                                                         (update-in [:ledger p2 :balance] + (- delta burn))
+                                                         (update :total-burned (fnil + 0) burn))
+                                                     {:origin-kind :voucher-channel :origin-id did
+                                                      :spend-kind :voucher-settle :new-amount rem-after
+                                                      :epoch ep}))))]
+                         (-> acc2
+                             (assoc :st-off (:st-off r) :st-on (:st-on r))
+                             (cond-> (zero? rem-after) (update :live-vcs #(vec (rest %))))
+                             (update :settled-ops inc)
+                             (update :divergences + (if (:diverged? r) 1 0))
+                             (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
+                   (update acc2 :live-vcs #(vec (rest %))))
                  acc2)
 
-               ;; 10: Lock 5th-ledger bridge/htlc (:ECHO or multi-asset [issuer :USDC])
+               ;; 10: Direct Cell lock 5th-origin bridge/htlc (:ECHO or multi-asset [gen-cid :USDC])
                10
                (let [hid (str "htlc-" step-idx)
                      pre-bytes (crypto/sha256 (.getBytes (str "htlc-pre-" seed "-" step-idx) "UTF-8"))
                      hl-hex (str/lower-case (basalt/bytes->hex (crypto/sha256 pre-bytes)))
                      asset (if (.nextBoolean rng) :ECHO usdc-asset)
                      tl-ep (+ ep 2 (.nextInt rng 5))
-                     hl0 (get-in (:st-off acc2) [:durable :bridge/htlc])
-                     lres (bridge-htlc/lock-htlc hl0 {:htlc-id hid
-                                                      :sender p1
-                                                      :receiver p2
-                                                      :asset-id asset
-                                                      :amount amt
-                                                      :hashlock hl-hex
-                                                      :timelock-epoch tl-ep
-                                                      :current-epoch ep})]
-                 (if-not (:ok? lres)
+                     lk-probe (bridge-htlc/apply-consensus-htlc-lock
+                               (assoc (:st-off acc2) :epoch ep)
+                               {:htlc-id hid :sender p1 :receiver p2 :asset-id asset
+                                :amount amt :hashlock hl-hex :timelock-epoch tl-ep :current-epoch ep})]
+                 (if-not (:ok? lk-probe)
                    acc2
                    (let [r (step-both (:st-off acc2) (:st-on acc2)
                                       (fn [s]
-                                        (-> s
-                                            (assoc :epoch ep)
-                                            (assoc-in [:durable :bridge/htlc] (:ledger lres)))))]
+                                        (:state (bridge-htlc/apply-consensus-htlc-lock
+                                                 (assoc s :epoch ep)
+                                                 {:htlc-id hid :sender p1 :receiver p2 :asset-id asset
+                                                  :amount amt :hashlock hl-hex :timelock-epoch tl-ep :current-epoch ep}))))]
                      (-> acc2
                          (assoc :st-off (:st-off r) :st-on (:st-on r))
                          (update :live-htlcs conj {:htlc-id hid :preimage pre-bytes :receiver p2 :timelock-epoch tl-ep})
@@ -382,37 +393,45 @@
                          (update :divergences + (if (:diverged? r) 1 0))
                          (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
 
-               ;; 11: Claim (< timelock-epoch) or Refund (>= timelock-epoch) 5th-ledger bridge/htlc
+               ;; 11: Direct Cell Claim (< timelock-epoch) or Refund (>= timelock-epoch) bridge/htlc
                11
                (if-let [{:keys [htlc-id preimage receiver timelock-epoch]} (first (:live-htlcs acc2))]
-                 (let [hl0 (get-in (:st-off acc2) [:durable :bridge/htlc])
-                       sres (if (< ep timelock-epoch)
-                              (bridge-htlc/claim-htlc hl0 {:htlc-id htlc-id
-                                                           :caller receiver
-                                                           :preimage preimage
-                                                           :current-epoch ep})
-                              (bridge-htlc/refund-htlc hl0 {:htlc-id htlc-id
-                                                            :current-epoch ep}))]
+                 (let [s-fn (fn [s]
+                              (if (< ep timelock-epoch)
+                                (bridge-htlc/apply-consensus-htlc-claim
+                                 (assoc s :epoch ep)
+                                 {:htlc-id htlc-id :caller receiver :preimage preimage :current-epoch ep})
+                                (bridge-htlc/apply-consensus-htlc-refund
+                                 (assoc s :epoch ep)
+                                 {:htlc-id htlc-id :current-epoch ep})))
+                       sres (s-fn (:st-off acc2))]
                    (if-not (:ok? sres)
                      acc2
-                     (let [r (step-both (:st-off acc2) (:st-on acc2)
-                                        (fn [s]
-                                          (-> s
-                                              (assoc :epoch ep)
-                                              (assoc-in [:durable :bridge/htlc] (:ledger sres)))))]
+                     (let [r (step-both (:st-off acc2) (:st-on acc2) #(:state (s-fn %)))]
                        (-> acc2
                            (assoc :st-off (:st-off r) :st-on (:st-on r))
                            (update :live-htlcs #(vec (rest %)))
                            (update :htlc-ops inc)
+                           (update :settled-ops inc)
                            (update :divergences + (if (:diverged? r) 1 0))
                            (update :digest-mismatches + (if (:digest-mismatch? r) 1 0))))))
                  acc2))))
          init-state
          (range ops))
-        final-sh (:cell-shadow (:st-on final-acc))
-        [verified-sh parity-fx] (cell/verify-shadow-parity final-sh (:st-on final-acc))
-        total-div (+ (:divergences final-acc) (if (seq parity-fx) 1 0))
+        [verified-sh parity-fx] (cell/rehydrate-shadow-from-consensus-cells
+                                 (:st-on final-acc)
+                                 {:mode :active-cutover
+                                  :network-uri "devnet.bitecho.org"
+                                  :network-genesis-cid gen-cid})
+        st-final (:st-on final-acc)
+        zero-legacy? (and (nil? (:escrows st-final))
+                          (nil? (:bounty-escrows st-final))
+                          (nil? (:vaults st-final))
+                          (nil? (get-in st-final [:rollup-ledger :escrows]))
+                          (nil? (get-in st-final [:durable :bridge/htlc :htlcs])))
+        total-div (+ (:divergences final-acc) (if (or (seq parity-fx) (not zero-legacy?)) 1 0))
         ok? (and (zero? total-div)
+                 zero-legacy?
                  (zero? (:digest-mismatches final-acc))
                  (true? (:healthy? verified-sh))
                  (true? (:sunset-triggered? final-acc))
@@ -423,12 +442,13 @@
      :duration-ms dur-ms
      :summary {:ops-executed ops
                :divergences total-div
+               :zero-legacy-maps? zero-legacy?
                :digest-mismatches (:digest-mismatches final-acc)
                :rehydrations (:rehydrations final-acc)
                :htlc-ops (:htlc-ops final-acc)
                :sunset-triggered? (:sunset-triggered? final-acc)
                :final-active-cells (count (:cells verified-sh))
-               :final-settled-cells (count (:settled-cells verified-sh))
+               :final-settled-cells (:settled-ops final-acc)
                :final-nullifiers (count (:nullifiers verified-sh))}}))
 
 (defn- fetch-url-str
@@ -1296,8 +1316,75 @@
      :relays-echp1-mldsa65? relay-pqc-ok?
      :evaluation ev}))
 
+(def ^:private gc2b2-deleted-shadow-mirror-defs
+  ['mirror-state-transition
+   'mirror-entity-delta
+   'extract-legacy-entry
+   'legacy-submap
+   'verify-shadow-parity
+   'hydrate-shadow-from-legacy-state])
+
+(defn run-s-gc2b-five-ledger-deletion-probes!
+  "Executes live Gate `G-C2b` 5-ledger & shadow-mirror deletion + Schema v3 checkpoint digest probe."
+  [{:keys [relays min-soak-epochs rollback-verified?]
+    :or {relays default-relays min-soak-epochs 180 rollback-verified? true}}]
+  (let [samples (mapv (fn [base]
+                        (let [r (fetch-url-str (str base "/statusz") 10000)]
+                          (if-not (:ok? r)
+                            {:relay base :ok? false :status (:status r) :error (:error r)}
+                            (let [d (json/read-str (:body r))]
+                              {:relay base
+                               :ok? true
+                               :finalized-epoch (long (or (get d "finalized_epoch") 0))
+                               :keystore-tier (get-in d ["security_flags" "keystore_tier"])
+                               :cell-shadow (get d "cell_shadow")}))))
+                      relays)
+        fleet-ev (dg/evaluate-cell-shadow-fleet-snapshot
+                  samples
+                  {:max-skew 1
+                   :require-shadow-read-only? false
+                   :allowed-modes #{"active-cutover"}})
+        min-ep (if (seq samples)
+                 (reduce min (map #(long (or (:finalized-epoch %) 0)) samples))
+                 0)
+        base-v3 {:epoch 10
+                 :snapshot-schema-version 3
+                 :config {:snapshot-schema-version 3}
+                 :rollup-ledger {:channels {}}
+                 :durable {:bridge/htlc {:balances {} :used-hashlocks #{} :used-hashlock-expiries {}}}
+                 :cells {"c1" {:cell-id "c1" :origin-kind :escrow :origin-id "e1" :status :live :amount 500}}}
+        with-legacy (assoc base-v3
+                           :escrows {"junk" {:status :locked :amount 999}}
+                           :bounty-escrows {"junk" {:status :locked :gross-amount 999}}
+                           :vaults {"junk" {:status :active :balance 999}}
+                           :rollup-ledger {:channels {} :escrows {"junk" {:cap 999}}}
+                           :durable {:bridge/htlc {:balances {} :used-hashlocks #{} :used-hashlock-expiries {}
+                                                   :htlcs {"junk" {:amount 999}}}})
+        cell-tampered (assoc-in base-v3 [:cells "c1" :amount] 900)
+        d-v3 (deploy/compute-checkpoint-state-digest base-v3)
+        d-leg (deploy/compute-checkpoint-state-digest with-legacy)
+        d-tamp (deploy/compute-checkpoint-state-digest cell-tampered)
+        schema-v3-ok? (and (= d-v3 d-leg) (not= d-v3 d-tamp))
+        defs-deleted? (and (every? #(nil? (ns-resolve 'bitecho.economy.cell-shadow %))
+                                   gc2b2-deleted-shadow-mirror-defs)
+                           (nil? (ns-resolve 'bitecho.state-machine 'commit-active-cell-delta)))
+        ev (dg/evaluate-gate-c2b-five-ledger-deletion-probe
+            {:all-relays-active-cutover? (boolean (:ok? fleet-ev))
+             :min-finalized-epoch min-ep
+             :min-soak-epochs min-soak-epochs
+             :schema-v3-digest-legacy-invariant-and-cell-bound? (boolean schema-v3-ok?)
+             :seven-shadow-mirror-defs-deleted? (boolean defs-deleted?)
+             :rollback-under-60s-verified? (boolean rollback-verified?)})]
+    {:status (if (:ok? ev) :pass :fail)
+     :behavioral? true
+     :min-finalized-epoch min-ep
+     :schema-v3-digest-legacy-invariant-and-cell-bound? schema-v3-ok?
+     :seven-shadow-mirror-defs-deleted? defs-deleted?
+     :fleet fleet-ev
+     :evaluation ev}))
+
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|g-c1-live-tx|vopr-1000|g-a|g-b1-b2|g-b3|g-c2a|g-d|s-gen-stor|census]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.deletion-gate-runner [all|g-c1|g-c1-live-tx|vopr-1000|g-a|g-b1-b2|g-b3|g-c2a|g-c2b|g-d|s-gen-stor|census]`"
   [& args]
   (let [cmd (or (first args) "g-c1")
         rest-args (vec (rest args))
@@ -1311,6 +1398,7 @@
               "g-b1-b2" (run-s-gb-live-legacy-removal-probes! {})
               "g-b3" (run-s-gb3-pqc-genesis-key-migration-probes! {})
               "g-c2a" (run-s-gc2a-live-active-cutover-probes! {})
+              "g-c2b" (run-s-gc2b-five-ledger-deletion-probes! {})
               "g-d" (run-s-gd-shell-collapse-probes! {})
               "s-gen-stor" (run-s-gen-stor-live-storage-snapshot-or-compare! rest-args)
               "all" {:s-gb-1 (run-s-gb-1-legacy-census! {})

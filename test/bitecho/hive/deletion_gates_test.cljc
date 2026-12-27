@@ -288,6 +288,28 @@
                          (seq (:issues res))
                          (every? #(= :diagnose (:effect %)) (:effects res)))))))
 
+(defspec ^{:doc "Property: Gate G-C2b 5-ledger & shadow-mirror deletion evaluator passes iff all relays run active-cutover past >= 180-epoch post-cutover soak floor, Schema v3 checkpoint digest is invariant to all 5 deleted legacy maps and tamper-evident on :cells, all 7 dead shadow-mirror defs are deleted, and <60s rollback holds, emitting counted :diagnose on any failure."}
+  prop-gate-c2b-five-ledger-deletion-probe-evaluator 50
+  (prop/for-all [active-mode? gen/boolean
+                 post-epochs (gen/choose 0 500)
+                 schema-v3-ok? gen/boolean
+                 mirror-deleted? gen/boolean]
+                (let [res (dg/evaluate-gate-c2b-five-ledger-deletion-probe
+                           {:all-relays-active-cutover? active-mode?
+                            :min-finalized-epoch post-epochs
+                            :min-soak-epochs 180
+                            :schema-v3-digest-legacy-invariant-and-cell-bound? schema-v3-ok?
+                            :seven-shadow-mirror-defs-deleted? mirror-deleted?
+                            :rollback-under-60s-verified? true})
+                      expected-ok? (and active-mode? (>= post-epochs 180) schema-v3-ok? mirror-deleted?)]
+                  (if expected-ok?
+                    (and (true? (:ok? res))
+                         (empty? (:issues res))
+                         (empty? (:effects res)))
+                    (and (false? (:ok? res))
+                         (seq (:issues res))
+                         (every? #(= :diagnose (:effect %)) (:effects res)))))))
+
 (defspec ^{:doc "Property: Option B genesis-reset probe voucher epochs never clamp to gen-1 370k floors or underflow below 0 when current-epoch resets to 0..N."}
   prop-probe-voucher-epochs-option-b-epoch-zero-safe 60
   (prop/for-all [cur-ep (gen/one-of [(gen/choose -5 25)
@@ -305,7 +327,7 @@
 #?(:clj
    (deftest deletion-gate-runner-cli-inventory-test
      (testing "Rule 6 automated CLI verb inventory for deletion-gate-runner"
-       (is (= #{"all" "census" "g-a" "g-b1-b2" "g-b3" "g-c1" "g-c1-live-tx" "g-c2a" "g-d" "s-gen-stor" "vopr-1000"}
+       (is (= #{"all" "census" "g-a" "g-b1-b2" "g-b3" "g-c1" "g-c1-live-tx" "g-c2a" "g-c2b" "g-d" "s-gen-stor" "vopr-1000"}
               (set runner/cli-command-inventory))))))
 
 #?(:clj

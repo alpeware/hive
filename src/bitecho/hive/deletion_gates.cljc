@@ -508,3 +508,31 @@
     {:ok? (empty? effects)
      :issues (mapv :reason effects)
      :effects effects}))
+
+(defn evaluate-gate-c2b-five-ledger-deletion-probe
+  "Pure Sans-IO evaluator for Gate `G-C2b` (`Axiom 3276` Five Legacy Ledger & Shadow-Mirror Deletion):
+   Verifies `3/3` relays run `:active-cutover` past the `>= min-soak-epochs` (`180`) post-cutover
+   soak floor, Schema v3 checkpoint digest (`\"bitecho-state-checkpoint-v3\"`) is invariant to all 5
+   deleted legacy maps while remaining tamper-evident on `:cells`, all 7 dead shadow-mirror/dual-write
+   defs are deleted, and `<60s` rollback holds. Emits counted `:diagnose` effects on any failure (Rules 2 & 5)."
+  [{:keys [all-relays-active-cutover? min-finalized-epoch min-soak-epochs
+           schema-v3-digest-legacy-invariant-and-cell-bound?
+           seven-shadow-mirror-defs-deleted? rollback-under-60s-verified?]
+    :or {min-soak-epochs 180}}]
+  (let [fin-ep (long0 min-finalized-epoch)
+        floor-ep (max 1 (long0 min-soak-epochs))
+        effects (cond-> []
+                  (not (true? all-relays-active-cutover?))
+                  (conj {:effect :diagnose :reason :gate-c2b-relays-not-in-active-cutover})
+                  (< fin-ep floor-ep)
+                  (conj {:effect :diagnose :reason :gate-c2b-post-cutover-soak-floor-unmet
+                         :min-finalized-epoch fin-ep :min-soak-epochs floor-ep})
+                  (not (true? schema-v3-digest-legacy-invariant-and-cell-bound?))
+                  (conj {:effect :diagnose :reason :gate-c2b-schema-v3-digest-invalid})
+                  (not (true? seven-shadow-mirror-defs-deleted?))
+                  (conj {:effect :diagnose :reason :gate-c2b-shadow-mirror-defs-still-present})
+                  (not (true? rollback-under-60s-verified?))
+                  (conj {:effect :diagnose :reason :gate-c2b-rollback-unverified}))]
+    {:ok? (empty? effects)
+     :issues (mapv :reason effects)
+     :effects effects}))

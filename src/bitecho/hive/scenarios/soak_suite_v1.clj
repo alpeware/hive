@@ -1070,17 +1070,47 @@
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
 (defn run-track-a-bip058-devnet-cutover
-  "Track A (`:s-bip058-devnet-cutover`, Wave 16B): Exercises production `bitecho.deploy.core`
-   (`sign-config-pointer`, `stage-config-pointer`, `apply-epoch-boundary-configs`) across 3
-   deterministic validator nodes staging BIP-058 `:domains :economy` at epoch `E1` without
-   resetting devnet balances/supply/escrows. Verifies zero balance loss, zero supply drift,
-   zero escrow loss, zero multi-node state-digest skew, past-epoch fail-closed rejection, and
-   fault-injected balance drift detection."
+  "Track A (`:s-bip058-devnet-cutover`, Wave 16B + Gate G-B3a PQC 2-of-3 quorum): Exercises
+   production `bitecho.deploy.core` (`stage-config-pointer`, `apply-epoch-boundary-configs`)
+   across 3 deterministic validator nodes staging BIP-058 `:domains :economy` at epoch `E1`
+   under a `2-of-3` `0x04` `:multisig-mldsa65` PQC deploy pointer (while verifying classical
+   Ed25519 deploy pointers fail closed post-`G-B3a`). Verifies zero balance loss, zero supply
+   drift, zero escrow loss, zero multi-node state-digest skew, past-epoch fail-closed rejection,
+   and fault-injected balance drift detection."
   [{:keys [seed] :or {seed 20261222}}]
   (try
-    (let [auth-kp (crypto/generate-keypair (str "hive-bip058-cutover-" seed))
-          auth-pk (str/lower-case (basalt/bytes->hex (:public auth-kp)))
-          auth-sk (:private auth-kp)
+    (let [prov (pqc/default-mldsa65-provider)
+          mk-seat (fn [tag]
+                    (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 (.getBytes (str tag "-" seed) StandardCharsets/UTF_8)))]
+                      {:pk (:public-key kp)
+                       :sk (:private-key kp)
+                       :pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))}))
+          s1 (mk-seat "hive-bip058-s1")
+          s2 (mk-seat "hive-bip058-s2")
+          s3 (mk-seat "hive-bip058-s3")
+          ms-desc (:descriptor (principal/build-mldsa65-multisig-descriptor 2 [(:pk s1) (:pk s2) (:pk s3)]))
+          ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
+          sign-pqc-ptr (fn [ptr]
+                         (let [full-ptr (assoc ptr :author-pubkey ms-pid)
+                               canon (deploy/canonical-config-pointer-map full-ptr)
+                               cfg-hash (deploy/sha256-hex (crypto/canonical-signing-bytes canon))
+                               pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+                               sign-m (fn [s]
+                                        (:proof (principal/sign-principal-proof
+                                                 {:signer-alg :mldsa65
+                                                  :signer-pk (:pk s)
+                                                  :signer-sk (:sk s)
+                                                  :context :pointer}
+                                                 pbytes
+                                                 prov)))
+                               pf {:principal-id ms-pid
+                                   :signer-alg :multisig-mldsa65
+                                   :multisig-descriptor ms-desc
+                                   :member-proofs [(sign-m s1) (sign-m s2)]
+                                   :context :pointer}]
+                           (merge full-ptr canon {:config-hash cfg-hash :principal-proof pf})))
+          ed-kp (crypto/generate-keypair (str "hive-bip058-legacy-ed-" seed))
+          ed-pk (str/lower-case (basalt/bytes->hex (:public ed-kp)))
           base-ep 340000
           target-ep (+ base-ep 10)
           pre-balances {"acc-vector" 319790
@@ -1092,7 +1122,7 @@
           mk-node (fn [nid]
                     {:node-id nid
                      :epoch base-ep
-                     :trusted-deploy-authorities [auth-pk]
+                     :trusted-deploy-authorities #{ms-pid ed-pk}
                      :balances pre-balances
                      :total-supply pre-supply
                      :escrows pre-escrows
@@ -1110,13 +1140,16 @@
                           :faucet-daily-cap-ech (:faucet-daily-cap-ech config/bip058-testnet-genesis-defaults)}
           raw-ptr {:seq (+ 100 (mod (long seed) 1000))
                    :network "devnet"
-                   :author-pubkey auth-pk
+                   :author-pubkey ms-pid
                    :activate-at-epoch target-ep
                    :domains {:economy bip058-economy}
                    :policy-theta {}}
-          signed-ptr (deploy/sign-config-pointer auth-sk raw-ptr)
-          past-ptr (deploy/sign-config-pointer auth-sk (assoc raw-ptr :seq (inc (:seq raw-ptr)) :activate-at-epoch base-ep))
+          signed-ptr (sign-pqc-ptr raw-ptr)
+          past-ptr (sign-pqc-ptr (assoc raw-ptr :seq (inc (:seq raw-ptr)) :activate-at-epoch base-ep))
+          legacy-ed-ptr (deploy/sign-config-pointer (:private ed-kp) (assoc raw-ptr :author-pubkey ed-pk :seq (+ 2 (:seq raw-ptr))))
           nodes0 (mapv mk-node ["ns1" "ns2" "ns3"])
+          legacy-ed-res (deploy/stage-config-pointer (first nodes0) legacy-ed-ptr)
+          legacy-ed-rej? (false? (:ok? legacy-ed-res))
           past-res (deploy/stage-config-pointer (first nodes0) past-ptr)
           past-rej? (and (false? (:ok? past-res)) (= :config-pointer-past-epoch (:error past-res)))
           staged-results (mapv #(deploy/stage-config-pointer % signed-ptr) nodes0)
@@ -1161,7 +1194,7 @@
                      :node-digests digests})
           fault-detected? (and (false? (:ok? fault-ev))
                                (boolean (some #{:balance-drift} (:breaches fault-ev))))
-          ok? (and staged-ok? activated-at-e1? bip058-active? past-rej? (:ok? cons-ev) fault-detected?)]
+          ok? (and staged-ok? activated-at-e1? bip058-active? past-rej? legacy-ed-rej? (:ok? cons-ev) fault-detected?)]
       {:status (if ok? :pass :fail)
        :behavioral? true
        :checks {:staged-ok? staged-ok?
@@ -1172,6 +1205,7 @@
                 :zero-multi-node-skew? (:zero-multi-node-skew? cons-ev)
                 :bip058-economy-active? bip058-active?
                 :past-epoch-rejected? past-rej?
+                :legacy-ed25519-pointer-rejected? legacy-ed-rej?
                 :fault-balance-drift-detected? fault-detected?}})
     (catch Exception e
       {:status :fail :behavioral? true :error (.getMessage e)})))
