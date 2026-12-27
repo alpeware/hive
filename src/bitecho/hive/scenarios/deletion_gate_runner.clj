@@ -17,6 +17,7 @@
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
+            [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.hive.deletion-gates :as dg]
@@ -1209,19 +1210,15 @@
                   {:max-skew 1
                    :require-shadow-read-only? false
                    :allowed-modes #{"active-cutover" "genesis-reserved"}})
-        ;; Verify Schema v2 checkpoint digest responds to [:durable :bridge/htlc] and [:cells] mutations
+        ;; Verify Schema v2 checkpoint digest responds to [:durable :bridge/htlc :htlcs] and [:cells] mutations
         base-v2 {:epoch 10
                  :schema-version 2
                  :config {:snapshot-schema-version 2}
-                 :durable {:bridge/htlc {:locks {"h1" {:amount 100}}}}
+                 :durable {:bridge/htlc {:htlcs {"h1" {:amount 100}}}}
                  :cells {"c1" {:cell-id "c1" :origin :transfer :amount 500}}}
-        htlc-mut (assoc-in base-v2 [:durable :bridge/htlc :locks "h1" :amount] 200)
+        htlc-mut (assoc-in base-v2 [:durable :bridge/htlc :htlcs "h1" :amount] 200)
         cell-mut (assoc-in base-v2 [:cells "c1" :amount] 900)
-        digest-of (fn [s]
-                    (try
-                      (sm/compute-checkpoint-state-digest s 2)
-                      (catch Throwable _
-                        (sm/compute-checkpoint-state-digest s))))
+        digest-of (fn [s] (deploy/compute-checkpoint-state-digest s))
         base-dig (digest-of base-v2)
         schema-v2-bound? (and (not= base-dig (digest-of htlc-mut))
                               (not= base-dig (digest-of cell-mut)))

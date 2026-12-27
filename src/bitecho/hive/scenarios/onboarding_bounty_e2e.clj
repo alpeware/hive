@@ -89,7 +89,7 @@
                                           "burn_floor" 0
                                           "seq" (long (or cap-seq 1))
                                           "metadata" (pr-str {:cap/scope scope :agent/id agent-id})})
-        cap-envs (mapv #(assoc % :subnet-id welcome-subnet) (:net-envelopes pub-res))
+        cap-envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id welcome-subnet)) (:net-envelopes pub-res))
         [buyer1 drop-info] (ds/deliver-envelopes-filtered buyer-node cap-envs)
         [buyer2 resolve-res] (ds/exec-cmd buyer1
                                           {"cmd" "capability-resolve"

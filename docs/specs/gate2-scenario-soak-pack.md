@@ -63,3 +63,7 @@ For Wave 50 Cell-Shadow Read-Only (`cell_shadow.mode == "shadow-read-only"` acro
 add `--expect-fleet-cell-shadow-read-only` (requires `mode == "shadow-read-only"`, `healthy == true`,
 and zero `divergence_count` / `conservation_error_count` / `puzzle_cid_drift_count` / `mirror_error_count`,
 while ALWAYS failing closed on `:genesis-reserved` or `:active-cutover` write-cutover modes).
+
+For Gen-2 Gate `G-C2a` Active Cell Write Cutover (`cell_shadow.mode == "active-cutover"` across `ns1..ns3`),
+add `--expect-fleet-cell-shadow-active-cutover` (requires `mode == "active-cutover"`, `healthy == true`,
+and zero `divergence_count` / `conservation_error_count` / `puzzle_cid_drift_count` / `mirror_error_count`).

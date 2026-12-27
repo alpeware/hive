@@ -308,7 +308,7 @@
                                      "burn_floor" 0
                                      "seq" (long (or cap-seq 1))
                                      "metadata" (pr-str md)})
-        envs (mapv #(assoc % :subnet-id subnet-id) (:net-envelopes pub-res))
+        envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id subnet-id)) (:net-envelopes pub-res))
         [buyer1 drop-info] (ds/deliver-envelopes-filtered buyer-node envs)
         [buyer2 res-wrap] (ds/exec-cmd buyer1
                                        {"cmd" "capability-resolve"

@@ -237,7 +237,8 @@
             "--expect-env2-pin-enforce"
             "--expect-fleet-env2-pin-enforce"
             "--expect-fleet-pre-auth-cookie-enforce"
-            "--expect-fleet-cell-shadow-read-only"]
+            "--expect-fleet-cell-shadow-read-only"
+            "--expect-fleet-cell-shadow-active-cutover"]
            runner/cli-flag-inventory))
     (let [mk-body (fn [pin-per? pin-enf?]
                     (json/write-str
@@ -398,7 +399,13 @@
                                                               :expect-fleet-cell-shadow-read-only? true))
           r-cs-cutover (runner/run-live-int-1-fleet-parity (assoc base-opts
                                                                   :http-get-fn (mk-cs-get cs-cutover)
-                                                                  :expect-fleet-cell-shadow-read-only? true))]
+                                                                  :expect-fleet-cell-shadow-read-only? true))
+          r-cs-cutover-optin (runner/run-live-int-1-fleet-parity (assoc base-opts
+                                                                        :http-get-fn (mk-cs-get cs-cutover)
+                                                                        :expect-fleet-cell-shadow-active-cutover? true))
+          r-cs-ro-when-cutover-expected (runner/run-live-int-1-fleet-parity (assoc base-opts
+                                                                                   :http-get-fn (mk-cs-get cs-ok)
+                                                                                   :expect-fleet-cell-shadow-active-cutover? true))]
       (is (= :fail (:status r-cs-blocked)))
       (is (= [:cell-shadow-active] (get-in r-cs-blocked [:details :hard-hold-violations])))
       (is (= :pass (:status r-cs-optin)))
@@ -406,4 +413,7 @@
       (is (some #{:cell-shadow-unhealthy} (get-in r-cs-div [:details :hard-hold-violations])))
       (is (some #{:cell-shadow-parity-error} (get-in r-cs-div [:details :hard-hold-violations])))
       (is (= :fail (:status r-cs-cutover)))
-      (is (some #{:cell-shadow-write-cutover-prohibited} (get-in r-cs-cutover [:details :hard-hold-violations]))))))
+      (is (some #{:cell-shadow-write-cutover-prohibited} (get-in r-cs-cutover [:details :hard-hold-violations])))
+      (is (= :pass (:status r-cs-cutover-optin)))
+      (is (= :fail (:status r-cs-ro-when-cutover-expected)))
+      (is (some #{:cell-shadow-active-cutover-expected} (get-in r-cs-ro-when-cutover-expected [:details :hard-hold-violations]))))))

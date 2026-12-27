@@ -13,9 +13,13 @@
      HTTP 403 MIME/ACL rejections surface identically in-memory.
    - D-D (Lagged finalization & interleaving): deterministic 1-epoch lagged mempool +
      `trigger-auto-sync!` feeding pre-finalization snapshots into `bitecho.light-node.core/apply-verified-chain-state-snapshot`."
-  (:require [bitecho.core.infra :as infra]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.infra :as infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -29,6 +33,43 @@
 ;; 1. D-A: Real CLI Entry Point (`argv` -> `cli/build-cmd-map` -> `handle-command`)
 ;; =============================================================================
 
+(def ^:private deterministic-mldsa65-provider
+  (let [base (pqc/default-mldsa65-provider)]
+    (reify pqc/IPqcDsa
+      (mldsa65-keygen [_] (pqc/mldsa65-keygen base))
+      (mldsa65-sign [_ sk-bytes msg-bytes] (pqc/mldsa65-sign-deterministic sk-bytes msg-bytes))
+      (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes] (pqc/mldsa65-verify base pk-bytes msg-bytes sig-bytes)))))
+
+(defn- derive-mldsa65-pqc
+  [privkey-bytes]
+  (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 privkey-bytes))]
+    (when (:ok? kp)
+      (let [pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
+            pk-hex (str/lower-case (basalt/bytes->hex (:public-key kp)))]
+        {:signer {:signer-alg :mldsa65
+                  :signer-pk (:public-key kp)
+                  :signer-sk (:private-key kp)
+                  :principal-id pid}
+         :opts {:envelope-v2-emit? true
+                :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
+                :dsa-provider deterministic-mldsa65-provider
+                :principal-id pid
+                :sig-alg :mldsa65
+                :mldsa65-pk-hex pk-hex
+                :mldsa65-privkey-bytes (:private-key kp)}}))))
+
+(defn- handle-cmd-v2
+  [node cmd-map]
+  (let [pqc-info (when-not (:pqc-opts node) (derive-mldsa65-pqc (:privkey node)))
+        signer (or (:mldsa65-signer node) (:signer pqc-info))
+        pqc-opts (or (:pqc-opts node) (:opts pqc-info))]
+    (hub-dispatch/handle-command (:state node) cmd-map (:privkey node)
+                                 (cond-> (merge {:envelope-v2-emit? true
+                                                 :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
+                                                 :dsa-provider deterministic-mldsa65-provider}
+                                                pqc-opts)
+                                   signer (assoc :mldsa65-signer signer)))))
+
 (defn exec-cli-args
   "Executes a real CLI argv vector (e.g. `[\"spend-dac-issue\" \"--dac-id\" ...]`)
    through `bitecho.light-node.cli/build-cmd-map` and `bitecho.light-node.core/handle-command`.
@@ -37,7 +78,7 @@
   (let [verb (str (first argv))
         tokens (vec (rest argv))
         cmd-map (cli/build-cmd-map verb tokens)
-        res (hub-dispatch/handle-command (:state node) cmd-map (:privkey node))]
+        res (handle-cmd-v2 node cmd-map)]
     [(assoc node :state (:state res)) res cmd-map]))
 
 ;; =============================================================================
@@ -153,7 +194,9 @@
    unfinalized `:mempool` (simulating 1-epoch BFT finalization lag)."
   [full-node tx-res]
   (let [tx-env (first (:net-envelopes tx-res))
-        payload-bytes (get-in tx-env [:event :message :payload])
+        inner-ev (or (get-in tx-env [:body :payload :event]) (:event tx-env))
+        payload-bytes (or (get-in tx-env [:body :body :payload])
+                          (get-in inner-ev [:message :payload]))
         decoded (when payload-bytes (fressian/decode-wire payload-bytes))
         tx-obj (or (:transfer decoded) decoded)]
     (if tx-obj
@@ -164,8 +207,12 @@
   "Interleaves a background `auto-sync` tick against `node` using `full-node`'s
    CURRENT (pre-finalization) finalized `:ledger` snapshot via real `hub-sync/apply-verified-chain-state-snapshot`."
   [full-node node]
-  (let [acct (get-in full-node [:ledger (:pubkey node)] {:balance 0 :seq 0 :deps []})
+  (let [ledger-id (or (:principal-id node) (:pubkey node))
+        acct (or (get-in full-node [:ledger ledger-id])
+                 (get-in full-node [:ledger (:pubkey node)])
+                 {:balance 0 :seq 0 :deps []})
         snap {:pubkey (:pubkey node)
+              :principal-id (:principal-id node)
               :balance (long (or (:balance acct) 0))
               :spendable (long (or (:balance acct) 0))
               :seq (long (or (:seq acct) 0))
@@ -213,7 +260,11 @@
   (let [kp (crypto/generate-keypair (or seed (str "fid-" (name node-name))))
         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
         priv-hex (str/lower-case (fressian/bytes->hex (:private kp)))
-        st (-> (hub-persistence/init-light-state {:pubkey pub-hex}
+        pqc-info (derive-mldsa65-pqc (:private kp))
+        signer (:signer pqc-info)
+        st (-> (hub-persistence/init-light-state {:pubkey pub-hex
+                                                  :principal-id (:principal-id signer)
+                                                  :sig-alg :mldsa65}
                                                  {:subnet-id subnet-id
                                                   :subscribed-subnets subscribed-subnets
                                                   :epoch (:epoch full-node)
@@ -226,8 +277,11 @@
                       :network-generation 1))]
     {:name node-name
      :pubkey pub-hex
+     :principal-id (:principal-id signer)
      :privkey (:private kp)
      :privkey-hex priv-hex
+     :mldsa65-signer signer
+     :pqc-opts (:opts pqc-info)
      :state st}))
 
 ;; =============================================================================
@@ -245,7 +299,7 @@
   (let [fn0 (init-sim-full-node {})
         alpha (make-fidelity-node :alpha fn0 {:seed "f1-alpha" :balance 50000})
         beta (make-fidelity-node :beta fn0 {:seed "f1-beta" :balance 10000})
-        fn1 (assoc fn0 :ledger {(:pubkey alpha) {:balance 50000 :seq 0 :deps []}
+        fn1 (assoc fn0 :ledger {(or (:principal-id alpha) (:pubkey alpha)) {:balance 50000 :seq 0 :deps []}
                                 (:pubkey beta) {:balance 10000 :seq 0 :deps []}})
         ;; Transfer #1 (seq 1) & #2 (seq 2) submitted before finalization
         [a1 r1 _] (exec-cli-args alpha ["transfer" "--to" (:pubkey beta) "--amount" "1000" "--burn" "0"])
@@ -344,7 +398,7 @@
         [_ lookup-res _] (if fetched-desc
                            (let [cmd (assoc (cli/build-cmd-map "directory-lookup" (rest lookup-argv))
                                             "descriptor" fetched-desc)
-                                 r (hub-dispatch/handle-command (:state beta) cmd (:privkey beta))]
+                                 r (handle-cmd-v2 beta cmd)]
                              [(assoc beta :state (:state r)) r cmd])
                            (exec-cli-args beta lookup-argv))
         ok? (and (true? (get-in reg-res [:response "ok"]))

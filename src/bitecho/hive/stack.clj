@@ -9,8 +9,10 @@
    4. `clj-einsum` (`bitecho.hive.kv` shared-VRAM Gemma 4 E2B weights multiplexer with isolated per-agent KV caches)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.hive.kv :as kv]
@@ -116,6 +118,13 @@
        ;; default :reliable
        (merge base-reliable custom-config)))))
 
+(def ^:private deterministic-mldsa65-provider
+  (let [base (pqc/default-mldsa65-provider)]
+    (reify pqc/IPqcDsa
+      (mldsa65-keygen [_] (pqc/mldsa65-keygen base))
+      (mldsa65-sign [_ sk-bytes msg-bytes] (pqc/mldsa65-sign-deterministic sk-bytes msg-bytes))
+      (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes] (pqc/mldsa65-verify base pk-bytes msg-bytes sig-bytes)))))
+
 (defn- create-agent-light-node
   "Creates an isolated in-memory Bitecho light node + clj-datachannel WebRTC/SCTP endpoint."
   ([agent-id seed validator-pubkey]
@@ -127,6 +136,25 @@
          kp (crypto/generate-keypair rng)
          pub-hex (str/lower-case (basalt/bytes->hex (:public kp)))
          priv-bytes (:private kp)
+         mldsa-kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 priv-bytes))
+         mldsa-pid (when (:ok? mldsa-kp)
+                     (:principal-id (principal/derive-principal-id :mldsa65 (:public-key mldsa-kp))))
+         mldsa-pk-hex (when (:ok? mldsa-kp)
+                        (str/lower-case (basalt/bytes->hex (:public-key mldsa-kp))))
+         mldsa-signer (when (:ok? mldsa-kp)
+                        {:signer-alg :mldsa65
+                         :signer-pk (:public-key mldsa-kp)
+                         :signer-sk (:private-key mldsa-kp)
+                         :principal-id mldsa-pid})
+         pqc-opts (when (:ok? mldsa-kp)
+                    {:envelope-v2-emit? true
+                     :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
+                     :dsa-provider deterministic-mldsa65-provider
+                     :mldsa65-signer mldsa-signer
+                     :principal-id mldsa-pid
+                     :sig-alg :mldsa65
+                     :mldsa65-pk-hex mldsa-pk-hex
+                     :mldsa65-privkey-bytes (:private-key mldsa-kp)})
          petname (agent-slug agent-id)
          dtls-cert (dtls/generate-simulated-cert (dc-buf/make-rng seed))
          webrtc-conn (assoc (dc/create-connection {:simulated-dtls? true
@@ -144,6 +172,8 @@
          [conn-open _] (browser/transition-conn conn-dialing {:type :open :peer-id validator-pubkey})
          init-st (hub-persistence/init-light-state
                   {:pubkey pub-hex
+                   :principal-id (:principal-id mldsa-signer)
+                   :sig-alg :mldsa65
                    :fingerprint (:fingerprint dtls-cert)
                    :ice-creds {:ufrag (str "ufrag-" petname)
                                :pwd (str "pwd-" petname "-secret")}}
@@ -164,6 +194,8 @@
       :vopr-light-id (or vopr-light-id "light1")
       :pubkey pub-hex
       :privkey priv-bytes
+      :mldsa65-signer mldsa-signer
+      :pqc-opts pqc-opts
       :keypair kp
       :initial-balance eff-balance
       :conn-state conn-open
@@ -269,6 +301,16 @@
                           (:light-state target-node)
                           clean-wire
                           (:privkey target-node))
+                upgraded-replies (:net-envelopes
+                                  (hub-dispatch/maybe-upgrade-command-envelopes
+                                   (:state wire-res)
+                                   (:net-envelopes wire-res)
+                                   (:privkey target-node)
+                                   (cond-> (merge {:envelope-v2-emit? true
+                                                   :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
+                                                   :dsa-provider deterministic-mldsa65-provider}
+                                                  (:pqc-opts target-node))
+                                     (:mldsa65-signer target-node) (assoc :mldsa65-signer (:mldsa65-signer target-node)))))
                 receipt {:wire/cid wire-cid
                          :wire/from from-id
                          :wire/to to-id
@@ -287,7 +329,7 @@
                         (update-in [:vopr-stats :sent] (fnil inc 0))
                         (update-in [:vopr-stats :delivered] (fnil inc 0))
                         (update-in [:vopr-stats :retransmitted] (fnil + 0) retransmissions))]
-            [st' receipt (vec (:net-envelopes wire-res))]))))))
+            [st' receipt (vec upgraded-replies)]))))))
 
 (defn- resolve-target-peer-ids
   "Resolves target peer keyword(s) in `net-state` for an outbound command from `agent-id`."
@@ -351,7 +393,15 @@
                          (assoc cmd-map "peer" pet))
                        cmd-map)
         agent-node (get-in net-state [:agents agent-id])
-        cmd-res (hub-dispatch/handle-command (:light-state agent-node) norm-cmd-map (:privkey agent-node))
+        cmd-res (hub-dispatch/handle-command
+                 (:light-state agent-node)
+                 norm-cmd-map
+                 (:privkey agent-node)
+                 (cond-> (merge {:envelope-v2-emit? true
+                                 :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
+                                 :dsa-provider deterministic-mldsa65-provider}
+                                (:pqc-opts agent-node))
+                   (:mldsa65-signer agent-node) (assoc :mldsa65-signer (:mldsa65-signer agent-node))))
         net-state1 (assoc-in net-state [:agents agent-id :light-state] (:state cmd-res))
         out-envs (vec (:net-envelopes cmd-res))
         [net-state2 wire-cids]

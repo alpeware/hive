@@ -4,11 +4,15 @@
    `core.delta`, `index.datalog`, `economy.spend-dac`, `economy.puzzle`, `economy.account`,
    `core.subnet`) across multiple in-memory light nodes + validator state so any divergence
    between in-memory execution and live devnet Mealy-agent runs is immediately visible."
-  (:require [bitecho.core.data :as data]
+  (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.data :as data]
             [bitecho.core.infra :as infra]
+            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.pqc :as pqc]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.hub.dispatch :as hub-dispatch]
@@ -26,8 +30,33 @@
 ;; Shared In-Memory Multi-Node Harness
 ;; =============================================================================
 
+(def ^:private deterministic-mldsa65-provider
+  (let [base (pqc/default-mldsa65-provider)]
+    (reify pqc/IPqcDsa
+      (mldsa65-keygen [_] (pqc/mldsa65-keygen base))
+      (mldsa65-sign [_ sk-bytes msg-bytes] (pqc/mldsa65-sign-deterministic sk-bytes msg-bytes))
+      (mldsa65-verify [_ pk-bytes msg-bytes sig-bytes] (pqc/mldsa65-verify base pk-bytes msg-bytes sig-bytes)))))
+
+(defn- derive-mldsa65-pqc
+  [privkey-bytes]
+  (let [kp (pqc/mldsa65-keygen-deterministic (crypto/sha256 privkey-bytes))]
+    (when (:ok? kp)
+      (let [pid (:principal-id (principal/derive-principal-id :mldsa65 (:public-key kp)))
+            pk-hex (str/lower-case (basalt/bytes->hex (:public-key kp)))]
+        {:signer {:signer-alg :mldsa65
+                  :signer-pk (:public-key kp)
+                  :signer-sk (:private-key kp)
+                  :principal-id pid}
+         :opts {:envelope-v2-emit? true
+                :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
+                :dsa-provider deterministic-mldsa65-provider
+                :principal-id pid
+                :sig-alg :mldsa65
+                :mldsa65-pk-hex pk-hex
+                :mldsa65-privkey-bytes (:private-key kp)}}))))
+
 (defn make-in-memory-node
-  "Creates a deterministic in-memory Bitecho light node with Ed25519 keypair,
+  "Creates a deterministic in-memory Bitecho light node with Ed25519 + ML-DSA-65 keypairs,
    initial balance, and subscribed subnets."
   [node-name & [{:keys [seed subnet-id subscribed-subnets balance epoch directory-pubkey]
                  :or {subnet-id "bitecho.org/lab-01"
@@ -37,7 +66,11 @@
   (let [kp (if seed (crypto/generate-keypair seed) (crypto/generate-keypair))
         pub-hex (str/lower-case (fressian/bytes->hex (:public kp)))
         priv-hex (str/lower-case (fressian/bytes->hex (:private kp)))
-        st (-> (hub-persistence/init-light-state {:pubkey pub-hex}
+        pqc-info (derive-mldsa65-pqc (:private kp))
+        signer (:signer pqc-info)
+        st (-> (hub-persistence/init-light-state {:pubkey pub-hex
+                                                  :principal-id (:principal-id signer)
+                                                  :sig-alg :mldsa65}
                                                  (cond-> {:subnet-id subnet-id
                                                           :subscribed-subnets subscribed-subnets
                                                           :epoch epoch}
@@ -48,18 +81,38 @@
                                 :seq 0}))]
     {:name node-name
      :pubkey pub-hex
+     :principal-id (:principal-id signer)
      :privkey (:private kp)
      :privkey-hex priv-hex
+     :mldsa65-signer signer
+     :pqc-opts (:opts pqc-info)
      :state st}))
 
 (defn exec-cmd
   "Executes a Bitecho light-node command on `node`, returning `[updated-node result]`."
   [node cmd-map]
-  (let [res (hub-dispatch/handle-command (:state node) cmd-map (:privkey node))]
+  (let [pqc-info (when-not (:pqc-opts node) (derive-mldsa65-pqc (:privkey node)))
+        signer (or (:mldsa65-signer node) (:signer pqc-info))
+        pqc-opts (or (:pqc-opts node) (:opts pqc-info))
+        res (hub-dispatch/handle-command (:state node) cmd-map (:privkey node)
+                                         (cond-> (merge {:envelope-v2-emit? true
+                                                         :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
+                                                         :dsa-provider deterministic-mldsa65-provider}
+                                                        pqc-opts)
+                                           signer (assoc :mldsa65-signer signer)))]
     [(assoc node :state (:state res)) res]))
 
+(defn- extract-transfer-from-envelope
+  [tx-env]
+  (let [inner-ev (or (get-in tx-env [:body :payload :event]) (:event tx-env))
+        payload-bytes (or (get-in tx-env [:body :body :payload])
+                          (get-in inner-ev [:message :payload]))
+        decoded (when payload-bytes (fressian/decode-wire payload-bytes))]
+    (or (:transfer decoded) decoded)))
+
 (defn deliver-envelopes
-  "Delivers wire envelopes emitted by a sender to `target-node` via `hub-dispatch/handle-wire-payload`."
+  "Delivers wire envelopes emitted by a sender to `target-node` via `hub-dispatch/handle-wire-payload`,
+   upgrading any autonomous reply `:net-envelopes` to Envelope v2."
   [target-node envelopes]
   (reduce (fn [[n evts] env]
             (let [r (hub-dispatch/handle-wire-payload (:state n) env (:privkey n))]
@@ -69,13 +122,16 @@
           envelopes))
 
 (defn envelope-subnet-id
-  "Extracts the target subnet-id from a wire envelope, if present."
+  "Extracts the target subnet-id from a wire envelope (v2 or inner event), if present."
   [env]
-  (or (:subnet-id env)
-      (get-in env [:event :subnet-id])
-      (get-in env [:event :message :subnet-id])
-      (get-in env [:event :pointer :pointer/subnet])
-      (get-in env [:pointer :pointer/subnet])))
+  (let [inner-ev (or (get-in env [:body :payload :event]) (:event env) env)]
+    (or (:subnet-id env)
+        (:subnet env)
+        (get-in env [:body :subnet])
+        (:subnet-id inner-ev)
+        (get-in inner-ev [:message :subnet-id])
+        (get-in inner-ev [:pointer :pointer/subnet])
+        (get-in env [:pointer :pointer/subnet]))))
 
 (defn filter-envelopes-by-subscription
   "Pure Sans-IO subscription filter matching live relay subnet filtering (Lock 2, Rule 5).
@@ -162,7 +218,7 @@
                                                 "price_echo" 0
                                                 "burn_floor" 0
                                                 "seq" 1})
-        w-envs (mapv #(assoc % :subnet-id welcome-sub) (:net-envelopes wpub-res))
+        w-envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id welcome-sub)) (:net-envelopes wpub-res))
         [gamma1 drop-info] (deliver-envelopes-filtered gamma w-envs)
         [gamma2 unsub-list] (exec-cmd gamma1 {"cmd" "capability-list"
                                               "subnet_id" welcome-sub})
@@ -351,13 +407,12 @@
                                     "amount" amt
                                     "burn" burn-fee})
         tx-env (first (:net-envelopes tx-res))
-        payload-bytes (get-in tx-env [:event :message :payload])
-        decoded-tx (when payload-bytes (fressian/decode-wire payload-bytes))
-        tx-obj (or (:transfer decoded-tx) decoded-tx)
-        ledger0 {(:pubkey alpha) {:balance 50000 :seq 0 :deps []}
+        tx-obj (extract-transfer-from-envelope tx-env)
+        sender-key (:sender tx-obj)
+        ledger0 {sender-key {:balance 50000 :seq 0 :deps []}
                  (:pubkey beta) {:balance 10000 :seq 0 :deps []}}
         ledger1 (account/apply-transfer ledger0 tx-obj)
-        a-bal (get-in ledger1 [(:pubkey alpha) :balance])
+        a-bal (get-in ledger1 [sender-key :balance])
         b-bal (get-in ledger1 [(:pubkey beta) :balance])
         ok? (and (true? (get-in tx-res [:response "ok"]))
                  (some? tx-env)

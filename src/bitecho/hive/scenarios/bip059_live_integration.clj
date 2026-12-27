@@ -57,7 +57,8 @@
    "--expect-env2-pin-enforce"
    "--expect-fleet-env2-pin-enforce"
    "--expect-fleet-pre-auth-cookie-enforce"
-   "--expect-fleet-cell-shadow-read-only"])
+   "--expect-fleet-cell-shadow-read-only"
+   "--expect-fleet-cell-shadow-active-cutover"])
 
 (defn- http-get-string
   [url timeout-ms]
@@ -229,11 +230,12 @@
    exceeding `:max-event-loop-lag-p95-ms` after `recheck-delay-ms` via `sg/resolve-two-sample-lag-ms`."
   [{:keys [relays http-get-fn timeout-ms max-epoch-skew recheck-delay-ms sleep-fn
            expect-env2-emit? expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?
-           expect-fleet-pre-auth-cookie-enforce? expect-fleet-cell-shadow-read-only?]
+           expect-fleet-pre-auth-cookie-enforce? expect-fleet-cell-shadow-read-only?
+           expect-fleet-cell-shadow-active-cutover?]
     :or {relays default-relays timeout-ms 10000 max-epoch-skew 2 recheck-delay-ms 2000
          expect-env2-emit? false expect-fleet-env2-pin-persist? false
          expect-fleet-env2-pin-enforce? false expect-fleet-pre-auth-cookie-enforce? false
-         expect-fleet-cell-shadow-read-only? false}}]
+         expect-fleet-cell-shadow-read-only? false expect-fleet-cell-shadow-active-cutover? false}}]
   (let [t0 (System/nanoTime)
         get! (or http-get-fn http-get-string)
         sleep! (or sleep-fn #(Thread/sleep (long %)))
@@ -266,7 +268,8 @@
                                               :expect-fleet-env2-pin-persist? (boolean expect-fleet-env2-pin-persist?)
                                               :expect-fleet-env2-pin-enforce? (boolean expect-fleet-env2-pin-enforce?)
                                               :expect-fleet-pre-auth-cookie-enforce? (boolean expect-fleet-pre-auth-cookie-enforce?)
-                                              :expect-fleet-cell-shadow-read-only? (boolean expect-fleet-cell-shadow-read-only?)})
+                                              :expect-fleet-cell-shadow-read-only? (boolean expect-fleet-cell-shadow-read-only?)
+                                              :expect-fleet-cell-shadow-active-cutover? (boolean expect-fleet-cell-shadow-active-cutover?)})
         ok? (and (:ok? ev) all-healthz-ok?)
         dur-ms (long (/ (- (System/nanoTime) t0) 1000000))]
     {:status (if ok? :pass :fail)
@@ -649,7 +652,7 @@
            require-env2-positive? expect-env2-emit? expect-env2-pin-persist?
            expect-fleet-env2-pin-persist? expect-env2-pin-enforce?
            expect-fleet-env2-pin-enforce? expect-fleet-pre-auth-cookie-enforce?
-           expect-fleet-cell-shadow-read-only?
+           expect-fleet-cell-shadow-read-only? expect-fleet-cell-shadow-active-cutover?
            exec-fn http-get-fn http-get-bytes-fn http-head-fn http-post-fn]
     :or {wave-sha "live"
          relays default-relays
@@ -662,7 +665,8 @@
          expect-env2-pin-enforce? false
          expect-fleet-env2-pin-enforce? false
          expect-fleet-pre-auth-cookie-enforce? false
-         expect-fleet-cell-shadow-read-only? false}}]
+         expect-fleet-cell-shadow-read-only? false
+         expect-fleet-cell-shadow-active-cutover? false}}]
   (let [bin (or light-node-bin (soak/default-light-node-bin))
         sd (or state-dir (str (System/getProperty "user.home") "/.bitecho/light-node"))
         r1 (run-live-int-1-fleet-parity {:relays relays
@@ -672,7 +676,8 @@
                                          :expect-fleet-env2-pin-persist? expect-fleet-env2-pin-persist?
                                          :expect-fleet-env2-pin-enforce? expect-fleet-env2-pin-enforce?
                                          :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth-cookie-enforce?
-                                         :expect-fleet-cell-shadow-read-only? expect-fleet-cell-shadow-read-only?})
+                                         :expect-fleet-cell-shadow-read-only? expect-fleet-cell-shadow-read-only?
+                                         :expect-fleet-cell-shadow-active-cutover? expect-fleet-cell-shadow-active-cutover?})
         r2 (run-live-int-2-artifact-lifecycle {:light-node-bin bin :state-dir sd :exec-fn exec-fn})
         r3 (run-live-int-3-canary-active-sri {:endpoints endpoints
                                               :http-get-fn http-get-fn
@@ -707,7 +712,7 @@
     (assoc verdict :markdown-report (li/render-markdown-report verdict))))
 
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist] [--expect-fleet-env2-pin-persist] [--expect-env2-pin-enforce] [--expect-fleet-env2-pin-enforce] [--expect-fleet-pre-auth-cookie-enforce] [--expect-fleet-cell-shadow-read-only]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist] [--expect-fleet-env2-pin-persist] [--expect-env2-pin-enforce] [--expect-fleet-env2-pin-enforce] [--expect-fleet-pre-auth-cookie-enforce] [--expect-fleet-cell-shadow-read-only] [--expect-fleet-cell-shadow-active-cutover]`"
   [& args]
   (let [pos-args (remove #(str/starts-with? (str %) "--") args)
         wave-sha (or (first pos-args) "live")
@@ -720,6 +725,7 @@
         expect-fleet-pin-enforce? (boolean (some #{"--expect-fleet-env2-pin-enforce"} args))
         expect-fleet-pre-auth? (boolean (some #{"--expect-fleet-pre-auth-cookie-enforce"} args))
         expect-fleet-cs-ro? (boolean (some #{"--expect-fleet-cell-shadow-read-only"} args))
+        expect-fleet-cs-cutover? (boolean (some #{"--expect-fleet-cell-shadow-active-cutover"} args))
         res (run-bip059-live-integration! {:wave-sha wave-sha
                                            :require-env2-positive? req-env2?
                                            :expect-env2-emit? expect-emit?
@@ -728,7 +734,8 @@
                                            :expect-env2-pin-enforce? expect-pin-enforce?
                                            :expect-fleet-env2-pin-enforce? expect-fleet-pin-enforce?
                                            :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth?
-                                           :expect-fleet-cell-shadow-read-only? expect-fleet-cs-ro?})]
+                                           :expect-fleet-cell-shadow-read-only? expect-fleet-cs-ro?
+                                           :expect-fleet-cell-shadow-active-cutover? expect-fleet-cs-cutover?})]
     (when out-path
       (spit out-path (:markdown-report res)))
     (println (:markdown-report res))

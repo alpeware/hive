@@ -309,6 +309,12 @@
               (set runner/cli-command-inventory))))))
 
 #?(:clj
+   (deftest deletion-gate-runner-gc2a-schema-v2-digest-binding-test
+     (testing "Gate G-C2a runner verifies Schema v2 checkpoint digest binds [:durable :bridge/htlc :htlcs] and [:cells] mutations"
+       (let [res (runner/run-s-gc2a-live-active-cutover-probes! {:relays []})]
+         (is (true? (:schema-v2-digest-binds-htlc? res)) (pr-str res))))))
+
+#?(:clj
    (deftest g-c1-in-memory-500-op-multi-ledger-gauntlet-test
      (testing "S-GC-3: 500-op multi-ledger Cell-Shadow gauntlet (escrows, bounties, vaults + puzzle rotation + bootstrap sunset, rollup voucher channels, mid-run snapshot re-hydration, bit-identical checkpoint digests)"
        (let [res (runner/run-s-gc-3-model-based-gauntlet! {:seed 20261226 :ops 200})
