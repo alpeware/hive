@@ -444,6 +444,9 @@
         restarts (long (or (:unhandled-restarts t) 0))
         stalled? (boolean (:stalled? t))
         cell-active? (true? (:cell-shadow-active? t))
+        cell-mode (some-> (:cell-shadow-mode t) name str/lower-case)
+        cell-active-count (long (or (:cell-shadow-active-cells t) 0))
+        cell-healthy (:cell-shadow-healthy? t)
         cell-div (:cell-shadow-divergences t)
         cell-cons (:cell-shadow-conservation-errors t)
         cell-pcid (:cell-shadow-puzzle-cid-drifts t)
@@ -456,6 +459,10 @@
       (pos? halt-err) (conj :halt-errors-nonzero)
       (pos? restarts) (conj :unhandled-restarts-nonzero)
       stalled? (conj :finalized-epoch-stalled)
+      (and (= "disabled" cell-mode) (pos? cell-active-count))
+      (conj :cell-mode-disabled-with-live-cells)
+      (and cell-active? (false? cell-healthy))
+      (conj :cell-shadow-unhealthy)
       (and cell-active? (or (nil? cell-div) (nil? cell-cons) (nil? cell-pcid) (nil? cell-merr)))
       (conj :cell-shadow-telemetry-missing)
       (and (integer? cell-div) (pos? (long cell-div))) (conj :cell-shadow-divergence-nonzero)
@@ -464,6 +471,46 @@
       (and (integer? cell-merr) (pos? (long cell-merr))) (conj :cell-shadow-mirror-error-nonzero)
       (true? (:cell-shadow-legacy-mutation-detected? t)) (conj :cell-shadow-mutated-legacy-state)
       (true? (:browser-sci-bundle-contaminated? t)) (conj :browser-sci-split-violated))))
+
+(defn evaluate-gate0-cell-conservation
+  "Pure Safety Gate 0 (`N1`/`N2`/`N3a`) 9-bucket Cell conservation & mode-authority evaluator.
+   Verifies:
+   1. All 9 buckets (`:liquid`, `:escrows`, `:bounties`, `:vaults`, `:rollup-escrows`,
+      `:htlc`, `:root-unallocated`, `:total-burned`, `:sunset-custody-burned`) are non-negative
+      integers and sum exactly to `:genesis-plus-minted` (`lhs == rhs`).
+   2. Whenever `:active-cells > 0`, `:mode` MUST NOT be `:disabled` (`N1` guard).
+   3. `:healthy?` is `true`, `:divergence-count == 0`, and `:conservation-error-count == 0`."
+  [{:keys [mode healthy? active-cells divergence-count conservation-error-count
+           buckets genesis-plus-minted]}]
+  (let [b (or buckets {})
+        req-keys [:liquid :escrows :bounties :vaults :rollup-escrows
+                  :htlc :root-unallocated :total-burned :sunset-custody-burned]
+        vals-ok? (and (map? buckets)
+                      (every? #(let [v (get b %)] (and (integer? v) (not (neg? (long v))))) req-keys)
+                      (integer? genesis-plus-minted)
+                      (not (neg? (long genesis-plus-minted))))
+        lhs (if vals-ok?
+              (reduce + 0 (map #(long (get b %)) req-keys))
+              -1)
+        rhs (if (integer? genesis-plus-minted) (long genesis-plus-minted) -2)
+        mode-str (some-> mode name str/lower-case)
+        act-n (long (or active-cells 0))
+        div-n (long (or divergence-count 0))
+        cons-n (long (or conservation-error-count 0))
+        breaches (cond-> []
+                   (not vals-ok?) (conj :invalid-bucket-values)
+                   (and vals-ok? (not= lhs rhs)) (conj :nine-bucket-supply-mismatch)
+                   (and (= "disabled" mode-str) (pos? act-n)) (conj :cell-mode-disabled-with-live-cells)
+                   (false? healthy?) (conj :cell-shadow-unhealthy)
+                   (pos? div-n) (conj :cell-shadow-divergence-nonzero)
+                   (pos? cons-n) (conj :cell-shadow-conservation-breach))]
+    {:ok? (empty? breaches)
+     :lhs lhs
+     :rhs rhs
+     :delta (if vals-ok? (- lhs rhs) nil)
+     :mode mode-str
+     :active-cells act-n
+     :breaches breaches}))
 
 (defn verify-shrinkage-delta
   "Pure `BIP-048 §5.2` mechanical shrinkage ratchet (`AGENTS.md` Rule 2 / v1.4 Axiom `L1`).

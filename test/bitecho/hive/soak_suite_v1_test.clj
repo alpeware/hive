@@ -1,6 +1,7 @@
 (ns bitecho.hive.soak-suite-v1-test
   "Unit + mock-boundary tests for `bitecho.hive.scenarios.soak-suite-v1`."
   (:require [bitecho.hive.scenarios.soak-suite-v1 :as suite]
+            [bitecho.hive.soak-gate :as sg]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]])
   (:import [java.nio.charset StandardCharsets]
@@ -303,7 +304,38 @@
       (is (= ["https://ns3.bitecho.org"] (:lag-blip-suppressed-relays blip-res)))
       (is (= 145.0 (get-in sustained-res [:telemetry :event-loop-lag-p95-ms])))
       (is (empty? (:lag-blip-suppressed-relays sustained-res)))
-      (is (= 140.0 (get-in fail-recheck-res [:telemetry :event-loop-lag-p95-ms]))))))
+      (is (= 140.0 (get-in fail-recheck-res [:telemetry :event-loop-lag-p95-ms])))))
+  (testing "Safety Gate 0 (N1/N3): poll-fleet-telemetry extracts live cell_shadow telemetry from /statusz so conservation/mode regressions block promotion"
+    (let [mk-cell-body (fn [mode active-cells cons-err]
+                         (str "{\"finalized_epoch\":6600,\"stalled\":false,"
+                              "\"latency\":{\"state_save_latency_ms\":{\"p95\":4},\"event_loop_lag_ms\":{\"p95\":8}},"
+                              "\"memory\":{\"heap_used_bytes\":44000000},"
+                              "\"cell_shadow\":{\"healthy\":true,\"mode\":\"" mode "\",\"active_cells\":" active-cells
+                              ",\"divergence_count\":0,\"conservation_error_count\":" cons-err
+                              ",\"puzzle_cid_drift_count\":0,\"mirror_error_count\":0}}"))
+          healthy-fleet (suite/poll-fleet-telemetry
+                         {:relays ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
+                          :sleep-fn (fn [_] nil)
+                          :http-get-fn (fn [_ _] {:ok? true :status 200 :body (mk-cell-body "active-cutover" 13 0)})})
+          n1-misconfig-fleet (suite/poll-fleet-telemetry
+                              {:relays ["https://ns1.bitecho.org" "https://ns2.bitecho.org"]
+                               :sleep-fn (fn [_] nil)
+                               :http-get-fn (fn [url _]
+                                              (if (str/includes? url "ns2")
+                                                {:ok? true :status 200 :body (mk-cell-body "disabled" 13 0)}
+                                                {:ok? true :status 200 :body (mk-cell-body "active-cutover" 13 0)}))})
+          cons-breach-fleet (suite/poll-fleet-telemetry
+                             {:relays ["https://ns1.bitecho.org"]
+                              :sleep-fn (fn [_] nil)
+                              :http-get-fn (fn [_ _] {:ok? true :status 200 :body (mk-cell-body "active-cutover" 13 1)})})]
+      (is (true? (get-in healthy-fleet [:telemetry :cell-shadow-active?])))
+      (is (= 13 (get-in healthy-fleet [:telemetry :cell-shadow-active-cells])))
+      (is (= 0 (get-in healthy-fleet [:telemetry :cell-shadow-conservation-errors])))
+      (is (empty? (sg/check-telemetry-ceilings (:telemetry healthy-fleet))))
+      (is (some #{:cell-mode-disabled-with-live-cells}
+                (sg/check-telemetry-ceilings (:telemetry n1-misconfig-fleet))))
+      (is (some #{:cell-shadow-conservation-breach}
+                (sg/check-telemetry-ceilings (:telemetry cons-breach-fleet)))))))
 
 (deftest test-wave16b-bip058-devnet-cutover-and-genesis-scenarios-test
   (testing "Track A :s-bip058-devnet-cutover verifies atomic epoch-boundary BIP-058 activation with zero balance/supply/escrow loss, zero multi-node digest skew, and fault detection"

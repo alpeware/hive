@@ -839,3 +839,72 @@
                                            (true? (:promote? dec)))))))
                :seed 2026122605)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-gate0-9-bucket-cell-conservation-and-mode-safety-test
+  (testing "Safety Gate 0 (N1/N2/N3a): 9-bucket Cell conservation (incl. :htlc ECHO) passes iff lhs == rhs, mode is :active-cutover when cells > 0, and cap/conservation errors == 0"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [liquid (gen/choose 0 500000)
+                              escrows (gen/choose 0 200000)
+                              bounties (gen/choose 0 200000)
+                              vaults (gen/choose 0 1000000)
+                              rollup (gen/choose 0 200000)
+                              htlc (gen/choose 1 200000)
+                              root-unalloc (gen/choose 0 500000)
+                              burned (gen/choose 0 100000)
+                              sunset-burned (gen/choose 0 50000)
+                              active-cells (gen/choose 1 64)
+                              fault (gen/elements [:none
+                                                   :omit-htlc-drift
+                                                   :disabled-with-nonempty-cells
+                                                   :conservation-error-nonzero
+                                                   :divergence-nonzero
+                                                   :unhealthy])]
+                             (let [total (+ liquid escrows bounties vaults rollup htlc root-unalloc burned sunset-burned)
+                                   base {:mode :active-cutover
+                                         :healthy? true
+                                         :active-cells active-cells
+                                         :divergence-count 0
+                                         :conservation-error-count 0
+                                         :buckets {:liquid liquid
+                                                   :escrows escrows
+                                                   :bounties bounties
+                                                   :vaults vaults
+                                                   :rollup-escrows rollup
+                                                   :htlc htlc
+                                                   :root-unallocated root-unalloc
+                                                   :total-burned burned
+                                                   :sunset-custody-burned sunset-burned}
+                                         :genesis-plus-minted total}
+                                   sample (case fault
+                                            :none base
+                                            :omit-htlc-drift (assoc-in base [:buckets :htlc] 0)
+                                            :disabled-with-nonempty-cells (assoc base :mode :disabled)
+                                            :conservation-error-nonzero (assoc base :conservation-error-count 1)
+                                            :divergence-nonzero (assoc base :divergence-count 1)
+                                            :unhealthy (assoc base :healthy? false))
+                                   ev (sg/evaluate-gate0-cell-conservation sample)]
+                               (if (= :none fault)
+                                 (and (true? (:ok? ev))
+                                      (empty? (:breaches ev))
+                                      (= total (:lhs ev) (:rhs ev)))
+                                 (and (false? (:ok? ev))
+                                      (seq (:breaches ev))))))
+               :seed 2026122701)]
+      (is (:pass? res) (pr-str res))))
+  (testing "check-telemetry-ceilings fails closed when :cell-shadow-mode is :disabled while :cell-shadow-active-cells > 0 (N1)"
+    (is (some #{:cell-mode-disabled-with-live-cells}
+              (sg/check-telemetry-ceilings
+               (assoc healthy-telemetry
+                      :cell-shadow-mode "disabled"
+                      :cell-shadow-active-cells 13))))
+    (is (empty?
+         (sg/check-telemetry-ceilings
+          (assoc healthy-telemetry
+                 :cell-shadow-active? true
+                 :cell-shadow-mode "active-cutover"
+                 :cell-shadow-active-cells 13
+                 :cell-shadow-divergences 0
+                 :cell-shadow-conservation-errors 0
+                 :cell-shadow-puzzle-cid-drifts 0
+                 :cell-shadow-mirror-errors 0))))))

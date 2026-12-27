@@ -795,19 +795,37 @@
   (if (:ok? r)
     (try
       (let [d (json/read-str (:body r))
-            {:keys [sc4-errors halt-errors]} (extract-sc4-and-halt-counts d)]
-        {:ok? true
-         :relay base
-         :epoch (long (or (get d "finalized_epoch") 0))
-         :state-save-p95-ms (double (or (get-in d ["latency" "state_save_latency_ms" "p95"]) 0.0))
-         :event-loop-lag-p95-ms (double (or (get-in d ["latency" "event_loop_lag_ms" "p95"]) 0.0))
-         :heap-used-mib (/ (double (or (get-in d ["memory" "heap-used-bytes"])
-                                       (get-in d ["memory" "heap_used_bytes"])
-                                       0.0))
-                           1048576.0)
-         :sc4-errors sc4-errors
-         :halt-errors halt-errors
-         :stalled? (boolean (get d "stalled"))})
+            {:keys [sc4-errors halt-errors]} (extract-sc4-and-halt-counts d)
+            cs (get d "cell_shadow")
+            cs-present? (map? cs)
+            cs-mode (when cs-present?
+                      (some-> (or (get cs "mode")
+                                  (get-in d ["security_flags" "cell_shadow_mode"]))
+                              str str/trim str/lower-case))
+            cs-active? (and cs-present?
+                            (not (contains? #{nil "" "disabled"} cs-mode)))]
+        (cond-> {:ok? true
+                 :relay base
+                 :epoch (long (or (get d "finalized_epoch") 0))
+                 :state-save-p95-ms (double (or (get-in d ["latency" "state_save_latency_ms" "p95"]) 0.0))
+                 :event-loop-lag-p95-ms (double (or (get-in d ["latency" "event_loop_lag_ms" "p95"]) 0.0))
+                 :heap-used-mib (/ (double (or (get-in d ["memory" "heap-used-bytes"])
+                                               (get-in d ["memory" "heap_used_bytes"])
+                                               0.0))
+                                   1048576.0)
+                 :sc4-errors sc4-errors
+                 :halt-errors halt-errors
+                 :stalled? (boolean (get d "stalled"))}
+          cs-present?
+          (assoc :cell-shadow-present? true
+                 :cell-shadow-active? cs-active?
+                 :cell-shadow-mode cs-mode
+                 :cell-shadow-healthy? (boolean (get cs "healthy" true))
+                 :cell-shadow-active-cells (long (or (get cs "active_cells") 0))
+                 :cell-shadow-divergences (long (or (get cs "divergence_count") 0))
+                 :cell-shadow-conservation-errors (long (or (get cs "conservation_error_count") 0))
+                 :cell-shadow-puzzle-cid-drifts (long (or (get cs "puzzle_cid_drift_count") 0))
+                 :cell-shadow-mirror-errors (long (or (get cs "mirror_error_count") 0)))))
       (catch Exception e
         {:ok? false :relay base :error (.getMessage e)}))
     {:ok? false :relay base :status (:status r)}))
@@ -849,13 +867,28 @@
      :all-ok? (= (count ok-samples) (count relays))
      :lag-blip-suppressed-relays suppressed-relays
      :telemetry (if (seq ok-samples)
-                  {:state-save-p95-ms (apply max (map :state-save-p95-ms ok-samples))
-                   :event-loop-lag-p95-ms (apply max (map :event-loop-lag-p95-ms ok-samples))
-                   :heap-used-mib (apply max (map :heap-used-mib ok-samples))
-                   :sc4-errors (apply + (map :sc4-errors ok-samples))
-                   :halt-errors (apply + (map :halt-errors ok-samples))
-                   :unhandled-restarts 0
-                   :stalled? (boolean (some :stalled? ok-samples))}
+                  (let [cs-samples (vec (filter :cell-shadow-present? ok-samples))
+                        has-disabled-with-cells? (boolean (some #(and (= "disabled" (:cell-shadow-mode %))
+                                                                      (pos? (long (or (:cell-shadow-active-cells %) 0))))
+                                                                cs-samples))]
+                    (cond-> {:state-save-p95-ms (apply max (map :state-save-p95-ms ok-samples))
+                             :event-loop-lag-p95-ms (apply max (map :event-loop-lag-p95-ms ok-samples))
+                             :heap-used-mib (apply max (map :heap-used-mib ok-samples))
+                             :sc4-errors (apply + (map :sc4-errors ok-samples))
+                             :halt-errors (apply + (map :halt-errors ok-samples))
+                             :unhandled-restarts 0
+                             :stalled? (boolean (some :stalled? ok-samples))}
+                      (seq cs-samples)
+                      (assoc :cell-shadow-active? (boolean (some :cell-shadow-active? cs-samples))
+                             :cell-shadow-mode (if has-disabled-with-cells?
+                                                 "disabled"
+                                                 (:cell-shadow-mode (first cs-samples)))
+                             :cell-shadow-healthy? (every? #(true? (:cell-shadow-healthy? %)) cs-samples)
+                             :cell-shadow-active-cells (apply max (map #(long (or (:cell-shadow-active-cells %) 0)) cs-samples))
+                             :cell-shadow-divergences (apply + (map #(long (or (:cell-shadow-divergences %) 0)) cs-samples))
+                             :cell-shadow-conservation-errors (apply + (map #(long (or (:cell-shadow-conservation-errors %) 0)) cs-samples))
+                             :cell-shadow-puzzle-cid-drifts (apply + (map #(long (or (:cell-shadow-puzzle-cid-drifts %) 0)) cs-samples))
+                             :cell-shadow-mirror-errors (apply + (map #(long (or (:cell-shadow-mirror-errors %) 0)) cs-samples)))))
                   {:state-save-p95-ms 9999.0
                    :event-loop-lag-p95-ms 9999.0
                    :heap-used-mib 9999.0
