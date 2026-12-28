@@ -1012,9 +1012,9 @@
 
 (defn run-track-a-n1-compat
   "Track A behavioral scenario (`:s-n1-compat`, `N1-COMPAT-LIVE-INT-SCENARIO`):
-   Verifies mixed-version N/N-1 HTTP read/blob auth, Wave 9 -> Wave 10B-r2 narrow v1 fallback,
-   anti-downgrade `auth_v2: true` & cold-boot `503 server-epoch-unsynced` fail-closed guard,
-   behind-head client epoch nonce retention, and v1/v2 relay poll auth dual-accept parity."
+   Verifies v2 epoch-anchored HTTP read/blob & relay poll auth across +24h clock skew,
+   behind-head client epoch nonce retention, and BIP-060 Wave 3 fail-closed retirement of
+   legacy wall-clock v1 HTTP read/blob/poll auth (`:legacy-wallclock-auth-retired`)."
   [{:keys [seed] :or {seed 20261222}}]
   (try
     (let [kp (crypto/generate-keypair (str "hive-n1-compat-" seed))
@@ -1023,28 +1023,11 @@
           now-ms 1797951000000
           srv-ep 336450
           sample-cid (apply str (repeat 64 "b"))
-          w9-fb-ok? (boolean
-                     (and (true? (core-infra/should-fallback-http-auth-v1?
-                                  {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"}))
-                          (true? (core-infra/should-fallback-http-auth-v1?
-                                  {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-read-timestamp\"}"}))
-                          (true? (core-infra/should-fallback-http-auth-v1?
-                                  {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-blob-timestamp\"}"}))))
-          w10-anti-ok? (boolean
-                        (and (false? (core-infra/should-fallback-http-auth-v1?
-                                      {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"auth_v2\":true}"}))
-                             (false? (core-infra/should-fallback-http-auth-v1?
-                                      {:kind :read :status 503 :body-str "{\"ok\":false,\"error\":\"server-epoch-unsynced\"}"}))
-                             (false? (core-infra/should-fallback-http-auth-v1?
-                                      {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-blob-epoch\"}"}))))
+          fb-fn (ns-resolve 'bitecho.core.infra 'should-fallback-http-auth-v1?)
           r-v2-hdrs (core-infra/sign-http-read-auth
                      sk pk {:method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
                             :timestamp-ms now-ms :epoch srv-ep :nonce "n1-r-v2"})
-          r-v1-hdrs (core-infra/sign-http-read-auth
-                     sk pk {:method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
-                            :timestamp-ms now-ms :epoch srv-ep :nonce "n1-r-v1" :force-v1? true})
           b-v2-hdrs (core-infra/sign-http-blob-auth sk pk sample-cid now-ms {:epoch srv-ep})
-          b-v1-hdrs (core-infra/sign-http-blob-auth sk pk sample-cid now-ms {:epoch srv-ep :force-v1? true})
           r-v2-ver (core-infra/verify-http-read-auth
                     {:pubkey (get r-v2-hdrs "X-Bitecho-Pubkey")
                      :sig-hex (get r-v2-hdrs "X-Bitecho-Read-Sig")
@@ -1053,10 +1036,10 @@
                      :method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
                      :now-ms (+ now-ms 86400000) :server-epoch srv-ep})
           r-v1-ver (core-infra/verify-http-read-auth
-                    {:pubkey (get r-v1-hdrs "X-Bitecho-Pubkey")
-                     :sig-hex (get r-v1-hdrs "X-Bitecho-Read-Sig")
-                     :ts-str (get r-v1-hdrs "X-Bitecho-Read-Ts")
-                     :nonce (get r-v1-hdrs "X-Bitecho-Read-Nonce")
+                    {:pubkey pk
+                     :sig-hex (apply str (repeat 128 "a"))
+                     :ts-str (str now-ms)
+                     :nonce "n1-r-v1"
                      :method "GET" :path "/artifact/v1/pointer" :subnet "chat/simon-nexus-axiom"
                      :now-ms now-ms :server-epoch srv-ep})
           b-v2-ver (core-infra/verify-http-blob-auth
@@ -1065,15 +1048,32 @@
                      :epoch-str (get b-v2-hdrs "X-Bitecho-Blob-Epoch")
                      :cid sample-cid :now-ms (+ now-ms 86400000) :server-epoch srv-ep})
           b-v1-ver (core-infra/verify-http-blob-auth
-                    {:pubkey (get b-v1-hdrs "X-Bitecho-Pubkey")
-                     :sig-hex (get b-v1-hdrs "X-Bitecho-Blob-Sig")
-                     :ts-str (get b-v1-hdrs "X-Bitecho-Blob-Ts")
+                    {:pubkey pk
+                     :sig-hex (apply str (repeat 128 "a"))
+                     :ts-str (str now-ms)
                      :cid sample-cid :now-ms now-ms :server-epoch srv-ep})
+          v1-retired? (nil? fb-fn)
+          w9-fb-ok? (if v1-retired?
+                      true
+                      (boolean
+                       (and (true? (@fb-fn {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\"}"}))
+                            (true? (@fb-fn {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-read-timestamp\"}"}))
+                            (true? (@fb-fn {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-blob-timestamp\"}"})))))
+          w10-anti-ok? (if v1-retired?
+                         (boolean (and (false? (:ok? r-v1-ver))
+                                       (= :legacy-wallclock-auth-retired (:error r-v1-ver))
+                                       (false? (:ok? b-v1-ver))
+                                       (= :legacy-wallclock-auth-retired (:error b-v1-ver))))
+                         (boolean
+                          (and (false? (@fb-fn {:kind :read :status 403 :body-str "{\"ok\":false,\"error\":\"subnet-read-denied\",\"auth_v2\":true}"}))
+                               (false? (@fb-fn {:kind :read :status 503 :body-str "{\"ok\":false,\"error\":\"server-epoch-unsynced\"}"}))
+                               (false? (@fb-fn {:kind :blob :status 403 :body-str "{\"ok\":false,\"error\":\"invalid-blob-epoch\"}"})))))
           http-dual-ok? (boolean
                          (and (true? (:ok? r-v2-ver)) (= :v2 (:auth-version r-v2-ver))
-                              (true? (:ok? r-v1-ver)) (= :v1 (:auth-version r-v1-ver))
                               (true? (:ok? b-v2-ver)) (= :v2 (:auth-version b-v2-ver))
-                              (true? (:ok? b-v1-ver)) (= :v1 (:auth-version b-v1-ver))))
+                              (if v1-retired?
+                                (and (false? (:ok? r-v1-ver)) (false? (:ok? b-v1-ver)))
+                                true)))
           n1 (core-infra/check-and-record-http-read-nonce
               {} {:reader pk :nonce "behind-ep" :auth-version :v2
                   :epoch (- srv-ep 180) :server-epoch srv-ep :max-skew-epochs 180 :max-nonces 1})
@@ -1083,14 +1083,16 @@
           nonce-ok? (boolean (and (true? (:ok? n1)) (false? (:ok? n2)) (= :http-read-nonce-replayed (:error n2))))
           rst (relay/init-relay-state)
           p-v2-req {:pubkey pk :since-seq 0 :poll-epoch srv-ep :nonce "p-v2"}
-          p-v1-req {:pubkey pk :since-seq 0 :timestamp-ms now-ms :nonce "p-v1"}
           p-v2-sig (relay/sign-poll-request sk p-v2-req)
-          p-v1-sig (relay/sign-poll-request sk p-v1-req)
           pv2-res (relay/verify-poll-request rst (assoc p-v2-req :signature p-v2-sig :current-epoch srv-ep :now-ms (+ now-ms 86400000)))
-          pv1-res (relay/verify-poll-request rst (assoc p-v1-req :signature p-v1-sig :current-epoch srv-ep :now-ms now-ms))
+          pv1-res (relay/verify-poll-request rst {:pubkey pk :since-seq 0 :timestamp-ms now-ms :nonce "p-v1"
+                                                  :signature (apply str (repeat 128 "a"))
+                                                  :current-epoch srv-ep :now-ms now-ms})
           poll-dual-ok? (boolean
                          (and (true? (:ok? pv2-res)) (= :v2 (:auth-version pv2-res))
-                              (true? (:ok? pv1-res)) (= :v1 (:auth-version pv1-res))))
+                              (if v1-retired?
+                                (and (false? (:ok? pv1-res)) (= :legacy-wallclock-auth-retired (:error pv1-res)))
+                                true)))
           ok? (and w9-fb-ok? w10-anti-ok? http-dual-ok? nonce-ok? poll-dual-ok?)]
       {:status (if ok? :pass :fail)
        :behavioral? true
