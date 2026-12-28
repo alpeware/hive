@@ -172,7 +172,7 @@
   (let [effects (or (:effects res) [])
         envs (or (:net-envelopes res) [])]
     (reduce (fn [[fn-st outcomes] eff]
-              (case (:effect eff)
+              (case (or (:op eff) (:effect eff))
                 :http/post-directory
                 (let [[fn' out] (sim-http-post-directory-pop fn-st (:pop eff))]
                   [fn' (conj outcomes (assoc out :effect :http/post-directory))])

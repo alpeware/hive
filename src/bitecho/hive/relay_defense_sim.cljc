@@ -181,7 +181,9 @@
                                       :decode-fn (fn [] (swap! decode-counter inc) {:sender "x"})
                                       :verify-sig-fn (fn [_] (swap! verify-counter inc) true)})
                         rej? (not= :allow (:action d))
-                        has-diag? (some #(= :diagnose (:effect %)) effs)]
+                        has-diag? (some #(or (= :fx/diagnose (:fx/type %))
+                                             (= :diagnose (:effect %)))
+                                        effs)]
                     [s' (if rej? (inc rej) rej) (if (and rej? has-diag?) (inc dc) dc)]))
                 [st0 0 0]
                 (range attack-oversize-frames))
@@ -200,8 +202,12 @@
                                       :decode-fn (fn [] {:sender "bad" :target-pubkey target-hex})
                                       :verify-sig-fn (fn [_] false)})
                         rej? (not= :allow (:action d))
-                        has-diag? (or (some #(= :diagnose (:effect %)) effs)
-                                      (some #(= :obs-record (:effect %)) effs))]
+                        has-diag? (or (some #(or (= :fx/diagnose (:fx/type %))
+                                                 (= :diagnose (:effect %)))
+                                            effs)
+                                      (some #(or (= :obs-record (:op %))
+                                                 (= :obs-record (:effect %)))
+                                            effs))]
                     [s' (if rej? (inc rej) rej) (if (and rej? has-diag?) (inc dc) dc)]))
                 [st1 atk-rej-1 diag-1]
                 (range attack-invalid-sig-frames))
