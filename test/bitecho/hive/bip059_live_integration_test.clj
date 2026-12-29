@@ -68,7 +68,32 @@
       (is (= :pass (:status r-blip)))
       (is (= 1 (count (filter :lag-blip-suppressed? (get-in r-blip [:details :samples])))))
       (is (= :fail (:status r-sustained)))
-      (is (some #{:event-loop-lag-p95-exceeded} (get-in r-sustained [:details :telemetry-breaches]))))))
+      (is (some #{:event-loop-lag-p95-exceeded} (get-in r-sustained [:details :telemetry-breaches])))))
+  (testing "INC-2026-12-29: LIVE-INT-1 enforces /relay/v1/chain-state >= 4/6 unique validator snapshot quorum when :min-snapshot-quorum is set"
+    (let [mk-snaps (fn [n]
+                     (json/write-str
+                      {"ok" true
+                       "snapshots" (mapv (fn [i] {"validator-pubkey" (str "pk-val-" i) "finalized-epoch" 20339})
+                                         (range n))}))
+          ok-get (fn [url _]
+                   (cond
+                     (str/ends-with? url "/healthz") {:ok? true :status 200 :body "{\"ok\":true}"}
+                     (str/includes? url "/relay/v1/chain-state") {:ok? true :status 200 :body (mk-snaps 5)}
+                     :else {:ok? true :status 200 :body (mock-statusz 332300)}))
+          bad-get (fn [url _]
+                    (cond
+                      (str/ends-with? url "/healthz") {:ok? true :status 200 :body "{\"ok\":true}"}
+                      (str/includes? url "/relay/v1/chain-state")
+                      {:ok? true :status 200 :body (mk-snaps (if (str/includes? url "ns2") 2 5))}
+                      :else {:ok? true :status 200 :body (mock-statusz 332300)}))
+          r-ok (runner/run-live-int-1-fleet-parity {:http-get-fn ok-get :min-snapshot-quorum 4})
+          r-bad (runner/run-live-int-1-fleet-parity {:http-get-fn bad-get :min-snapshot-quorum 4})]
+      (is (= :pass (:status r-ok)))
+      (is (empty? (get-in r-ok [:details :snapshot-quorum-failures])))
+      (is (= :fail (:status r-bad)))
+      (is (some #{:insufficient-snapshot-quorum} (get-in r-bad [:details :issues])))
+      (is (= [{:relay "https://ns2.bitecho.org" :count 2 :required 4}]
+             (get-in r-bad [:details :snapshot-quorum-failures]))))))
 
 (deftest live-int-4-envelope-v2-relay-adversarial-test
   (testing "LIVE-INT-4 passes when live signed ML-DSA-65 v2 succeeds and all 6 adversarial probes reject (< 500)"

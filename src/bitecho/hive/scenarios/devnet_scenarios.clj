@@ -22,6 +22,7 @@
             [bitecho.index.artifact-browser :as ab]
             [bitecho.index.datalog :as ridx]
             [bitecho.light-node.cli :as cli]
+            [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.service-gateway :as gw]
             [clojure.string :as str]))
 
@@ -1138,10 +1139,33 @@
                    :advertise? false}
         priv-spec (assoc priv-base :descriptor-hash (gw/compute-local-service-spec-hash priv-base))
         dl-spec (gw/make-native-datalog-service-spec {:advertise? true})
-        gw-init (gw/init-gateway-state {:provider-principal (:pubkey prov)
-                                        :provider-privkey (:privkey prov)})
-        [gw1 _] (gw/transition-gateway gw-init {:type :register-service :service priv-spec})
-        [gw2 _] (gw/transition-gateway gw1 {:type :register-service :service dl-spec})
+        gw-init (pipeline/init-pipeline-state {:provider-principal (:pubkey prov)
+                                               :signing-configured? true
+                                               :role :relay})
+        [gw1 _] (pipeline/register-service gw-init (assoc priv-spec :executor-id :exec/plugin))
+        [gw2 _] (pipeline/register-service gw1 (assoc dl-spec :executor-id :exec/datalog))
+        admit-dl (fn [st req]
+                   (let [[s1 fx1] (pipeline/admit-call st (assoc req :service-id gw/native-datalog-service-id :op :datalog-query) {})
+                         cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx1))
+                         wal-fx (first (filter #(and (= :fx/persist (:fx/type %)) (= :wal-append-fsync (:op %))) fx1))
+                         diag-fx (first (filter #(= :fx/diagnose (:fx/type %)) fx1))]
+                     (cond
+                       cached {:ok? true :cached? true :gateway s1 :result (:result cached) :settlement-receipt (:settlement-receipt cached)}
+                       wal-fx (let [[s2 fx2] (pipeline/complete-wal-write s1 {:lease-id (:lease-id wal-fx) :kind :reserve :ok? true})
+                                    ex (first (filter #(= :fx/exec (:fx/type %)) fx2))]
+                                {:ok? (some? ex) :cached? false :gateway s2 :lease-id (:lease-id ex)
+                                 :lease-generation (:lease-generation ex) :service-generation (:service-generation ex)})
+                       :else {:ok? false :gateway s1 :error (or (:code diag-fx) :rpc-payment-rejected)})))
+        complete-dl (fn [st req]
+                      (let [[s1 fx1] (pipeline/complete-execution st req)
+                            wal-fx (first (filter #(and (= :fx/persist (:fx/type %)) (= :commit (get-in % [:record :kind]))) fx1))
+                            send1 (first (filter #(= :fx/send (:fx/type %)) fx1))
+                            diag1 (first (filter #(= :fx/diagnose (:fx/type %)) fx1))]
+                        (if wal-fx
+                          (let [[s2 fx2] (pipeline/complete-wal-write s1 {:lease-id (:lease-id req) :kind :commit :ok? true})
+                                send2 (first (filter #(= :fx/send (:fx/type %)) fx2))]
+                            {:ok? (boolean (:ok? send2)) :gateway s2 :result (:result send2) :settlement-receipt (:settlement-receipt send2)})
+                          {:ok? (boolean (:ok? send1)) :gateway s1 :error (or (:error send1) (:code diag1) :datalog-query-failed)})))
         ;; 1. Private quote gate
         q-priv-default (gw/dry-run-quote-service gw2 {:service-id "hidden-oracle"
                                                       :op :plugin.hidden-oracle/eval
@@ -1159,7 +1183,7 @@
                                             :op :datalog-query
                                             :current-epoch 500})
         query-payload {:where '[[:e :a :v]] :subnet-id "devnet.bitecho.org"}
-        unpaid-res (gw/admit-native-datalog-gateway-request
+        unpaid-res (admit-dl
                     gw2 {:sender (:pubkey caller)
                          :req-id "s15-unpaid-1"
                          :payload query-payload
@@ -1196,11 +1220,12 @@
                             :max-price-ech 100
                             :quote-binding (:quote q-dl)
                             :caller-auth ca}}
-        admit-res (gw/admit-native-datalog-gateway-request gw2 paid-req)
-        comp-res (gw/complete-native-datalog-gateway-request
+        admit-res (admit-dl gw2 paid-req)
+        comp-res (complete-dl
                   (:gateway admit-res)
                   {:lease-id (:lease-id admit-res)
-                   :generation (:generation admit-res)
+                   :lease-generation (:lease-generation admit-res)
+                   :service-generation (:service-generation admit-res)
                    :provider-privkey (:privkey prov)
                    :ok? true
                    :result {:results [[1 :p "v"]] :count 1 :total-count 1 :truncated? false}
@@ -1216,7 +1241,7 @@
                       (= 0 (:provider-credit-ech rcpt))
                       (= :datalog-query (:op rcpt)))
         ;; 4. Idempotent replay returns cached receipt with 0 extra debit
-        retry-res (gw/admit-native-datalog-gateway-request (:gateway comp-res) (assoc paid-req :now-ms 1030))
+        retry-res (admit-dl (:gateway comp-res) (assoc paid-req :now-ms 1030))
         replay-ok? (and (true? (:ok? retry-res))
                         (true? (:cached? retry-res))
                         (= rcpt (:settlement-receipt retry-res))

@@ -49,11 +49,11 @@
    When `:expect-fleet-cell-shadow-active-cutover?` is truthy (opt-in `--expect-fleet-cell-shadow-active-cutover`
    for Gen-2 Gate `G-C2a` active Cell write cutover), requires `:cell-shadow-mode == \"active-cutover\"`,
    `:cell-shadow-healthy? true`, and `:cell-shadow-error-count == 0`."
-  [samples & [{:keys [max-epoch-skew min-relays expect-env2-emit?
+  [samples & [{:keys [max-epoch-skew min-relays min-snapshot-quorum expect-env2-emit?
                       expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?
                       expect-fleet-pre-auth-cookie-enforce? expect-fleet-cell-shadow-read-only?
                       expect-fleet-cell-shadow-active-cutover?]
-               :or {max-epoch-skew 2 min-relays 3 expect-env2-emit? false
+               :or {max-epoch-skew 2 min-relays 3 min-snapshot-quorum nil expect-env2-emit? false
                     expect-fleet-env2-pin-persist? false expect-fleet-env2-pin-enforce? false
                     expect-fleet-pre-auth-cookie-enforce? false expect-fleet-cell-shadow-read-only? false
                     expect-fleet-cell-shadow-active-cutover? false}}]]
@@ -118,6 +118,16 @@
                  (and (true? expect-fleet-env2-pin-persist?) (not (true? (:pin-persist? e2)))) (conj :envelope-v2-pin-persist-expected-true)
                  (and (not expect-env2-emit?) (integer? (:tx-v2 e2)) (pos? (long (:tx-v2 e2)))) (conj :envelope-v2-tx-nonzero))))
            ok-xs)))
+        snapshot-quorum-failures
+        (if (and (integer? min-snapshot-quorum) (pos? (long min-snapshot-quorum)))
+          (vec (keep (fn [s]
+                       (let [cnt (long (or (:snapshot-quorum-count s) 0))]
+                         (when (< cnt (long min-snapshot-quorum))
+                           {:relay (or (:relay s) :unknown)
+                            :count cnt
+                            :required (long min-snapshot-quorum)})))
+                     ok-xs))
+          [])
         issues (cond-> []
                  (< (count ok-xs) (long min-relays)) (conj :insufficient-healthy-relays)
                  (seq unreachable) (conj :unreachable-relays)
@@ -125,7 +135,8 @@
                  (> skew (long max-epoch-skew)) (conj :epoch-skew-exceeded)
                  (seq telemetry-breaches) (conj :telemetry-ceiling-breach)
                  (seq pqc-missing) (conj :pqc-enforcement-missing)
-                 (seq hard-hold-violations) (conj :hard-hold-violation))]
+                 (seq hard-hold-violations) (conj :hard-hold-violation)
+                 (seq snapshot-quorum-failures) (conj :insufficient-snapshot-quorum))]
     {:ok? (empty? issues)
      :relay-count (count xs)
      :healthy-count (count ok-xs)
@@ -137,6 +148,7 @@
      :telemetry-breaches telemetry-breaches
      :pqc-missing pqc-missing
      :hard-hold-violations hard-hold-violations
+     :snapshot-quorum-failures snapshot-quorum-failures
      :issues issues}))
 
 (defn evaluate-sri-matrix

@@ -430,3 +430,24 @@
                                                         (:hard-hold-violations ev))))))))
                :seed 20261230)]
       (is (:pass? res) (pr-str res)))))
+
+(deftest prop-fleet-parity-snapshot-quorum-gate-test
+  (testing "INC-2026-12-29: :min-snapshot-quorum fails closed whenever any relay returns fewer than required unique validator snapshots"
+    (let [res (tc/quick-check
+               60
+               (prop/for-all [min-q (gen/choose 1 6)
+                              c1 (gen/choose 0 6)
+                              c2 (gen/choose 0 6)
+                              c3 (gen/choose 0 6)]
+                             (let [samples [(assoc healthy-relay-base :relay "https://ns1.bitecho.org" :snapshot-quorum-count c1)
+                                            (assoc healthy-relay-base :relay "https://ns2.bitecho.org" :snapshot-quorum-count c2)
+                                            (assoc healthy-relay-base :relay "https://ns3.bitecho.org" :snapshot-quorum-count c3)]
+                                   ev (li/evaluate-fleet-parity samples {:min-snapshot-quorum min-q})
+                                   all-met? (and (>= c1 min-q) (>= c2 min-q) (>= c3 min-q))]
+                               (and (= all-met? (:ok? ev))
+                                    (= (not all-met?)
+                                       (boolean (some #{:insufficient-snapshot-quorum} (:issues ev))))
+                                    (= (count (filter #(< % min-q) [c1 c2 c3]))
+                                       (count (:snapshot-quorum-failures ev))))))
+               :seed 20261231)]
+      (is (:pass? res) (pr-str res)))))

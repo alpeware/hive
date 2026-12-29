@@ -229,10 +229,13 @@
    Wave 15B 2-sample lag gate (`Axiom 2971`): rechecks any relay with first-sample lag
    exceeding `:max-event-loop-lag-p95-ms` after `recheck-delay-ms` via `sg/resolve-two-sample-lag-ms`."
   [{:keys [relays http-get-fn timeout-ms max-epoch-skew recheck-delay-ms sleep-fn
+           min-snapshot-quorum snapshot-probe-pubkey
            expect-env2-emit? expect-fleet-env2-pin-persist? expect-fleet-env2-pin-enforce?
            expect-fleet-pre-auth-cookie-enforce? expect-fleet-cell-shadow-read-only?
            expect-fleet-cell-shadow-active-cutover?]
     :or {relays default-relays timeout-ms 10000 max-epoch-skew 2 recheck-delay-ms 2000
+         min-snapshot-quorum nil
+         snapshot-probe-pubkey "302a300506032b6570032100365bd3dc35b4f609d6ac147c129c5b791798765b181d53341e58d6fcf1c6cd62"
          expect-env2-emit? false expect-fleet-env2-pin-persist? false
          expect-fleet-env2-pin-enforce? false expect-fleet-pre-auth-cookie-enforce? false
          expect-fleet-cell-shadow-read-only? false expect-fleet-cell-shadow-active-cutover? false}}]
@@ -240,6 +243,7 @@
         get! (or http-get-fn http-get-string)
         sleep! (or sleep-fn #(Thread/sleep (long %)))
         lag-ceil (:max-event-loop-lag-p95-ms sg/telemetry-ceilings)
+        check-snap-q? (and (integer? min-snapshot-quorum) (pos? (long min-snapshot-quorum)))
         samples (mapv (fn [base]
                         (let [sz1 (parse-statusz-sample base (get! (str base "/statusz") timeout-ms))
                               sz (if (and (:ok? sz1)
@@ -258,12 +262,27 @@
                                          (:blip-suppressed? resolved)
                                          (assoc :initial-lag-blip-ms (:initial-blip-ms resolved)))))
                                    sz1)
-                              hz (get! (str base "/healthz") timeout-ms)]
-                          (assoc sz :healthz-ok? (boolean (:ok? hz)))))
+                              hz (get! (str base "/healthz") timeout-ms)
+                              snap-q-cnt (when check-snap-q?
+                                           (let [cs (get! (str base "/relay/v1/chain-state?pubkey=" snapshot-probe-pubkey) timeout-ms)]
+                                             (if (:ok? cs)
+                                               (try
+                                                 (let [d (json/read-str (:body cs))
+                                                       snaps (get d "snapshots")]
+                                                   (if (sequential? snaps)
+                                                     (count (distinct (keep #(or (get % "validator-pubkey")
+                                                                                 (get % "validator_pubkey"))
+                                                                            snaps)))
+                                                     0))
+                                                 (catch Exception _ 0))
+                                               0)))]
+                          (cond-> (assoc sz :healthz-ok? (boolean (:ok? hz)))
+                            check-snap-q? (assoc :snapshot-quorum-count snap-q-cnt))))
                       relays)
         all-healthz-ok? (every? :healthz-ok? samples)
         ev (li/evaluate-fleet-parity samples {:max-epoch-skew max-epoch-skew
                                               :min-relays (count relays)
+                                              :min-snapshot-quorum min-snapshot-quorum
                                               :expect-env2-emit? (boolean expect-env2-emit?)
                                               :expect-fleet-env2-pin-persist? (boolean expect-fleet-env2-pin-persist?)
                                               :expect-fleet-env2-pin-enforce? (boolean expect-fleet-env2-pin-enforce?)
@@ -653,6 +672,7 @@
            expect-fleet-env2-pin-persist? expect-env2-pin-enforce?
            expect-fleet-env2-pin-enforce? expect-fleet-pre-auth-cookie-enforce?
            expect-fleet-cell-shadow-read-only? expect-fleet-cell-shadow-active-cutover?
+           min-snapshot-quorum
            exec-fn http-get-fn http-get-bytes-fn http-head-fn http-post-fn]
     :or {wave-sha "live"
          relays default-relays
@@ -666,12 +686,14 @@
          expect-fleet-env2-pin-enforce? false
          expect-fleet-pre-auth-cookie-enforce? false
          expect-fleet-cell-shadow-read-only? false
-         expect-fleet-cell-shadow-active-cutover? false}}]
+         expect-fleet-cell-shadow-active-cutover? false
+         min-snapshot-quorum nil}}]
   (let [bin (or light-node-bin (soak/default-light-node-bin))
         sd (or state-dir (str (System/getProperty "user.home") "/.bitecho/light-node"))
         r1 (run-live-int-1-fleet-parity {:relays relays
                                          :http-get-fn http-get-fn
                                          :timeout-ms timeout-ms
+                                         :min-snapshot-quorum min-snapshot-quorum
                                          :expect-env2-emit? expect-env2-emit?
                                          :expect-fleet-env2-pin-persist? expect-fleet-env2-pin-persist?
                                          :expect-fleet-env2-pin-enforce? expect-fleet-env2-pin-enforce?
@@ -712,7 +734,7 @@
     (assoc verdict :markdown-report (li/render-markdown-report verdict))))
 
 (defn -main
-  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist] [--expect-fleet-env2-pin-persist] [--expect-env2-pin-enforce] [--expect-fleet-env2-pin-enforce] [--expect-fleet-pre-auth-cookie-enforce] [--expect-fleet-cell-shadow-read-only] [--expect-fleet-cell-shadow-active-cutover]`"
+  "CLI entrypoint: `clojure -M -m bitecho.hive.scenarios.bip059-live-integration [wave-sha] [report-out-path] [--require-env2-positive] [--expect-env2-emit] [--expect-env2-pin-persist] [--expect-fleet-env2-pin-persist] [--expect-env2-pin-enforce] [--expect-fleet-env2-pin-enforce] [--expect-fleet-pre-auth-cookie-enforce] [--expect-fleet-cell-shadow-read-only] [--expect-fleet-cell-shadow-active-cutover] [--expect-fleet-snapshot-quorum]`"
   [& args]
   (let [pos-args (remove #(str/starts-with? (str %) "--") args)
         wave-sha (or (first pos-args) "live")
@@ -726,6 +748,7 @@
         expect-fleet-pre-auth? (boolean (some #{"--expect-fleet-pre-auth-cookie-enforce"} args))
         expect-fleet-cs-ro? (boolean (some #{"--expect-fleet-cell-shadow-read-only"} args))
         expect-fleet-cs-cutover? (boolean (some #{"--expect-fleet-cell-shadow-active-cutover"} args))
+        expect-snap-quorum? (boolean (some #{"--expect-fleet-snapshot-quorum"} args))
         res (run-bip059-live-integration! {:wave-sha wave-sha
                                            :require-env2-positive? req-env2?
                                            :expect-env2-emit? expect-emit?
@@ -735,7 +758,8 @@
                                            :expect-fleet-env2-pin-enforce? expect-fleet-pin-enforce?
                                            :expect-fleet-pre-auth-cookie-enforce? expect-fleet-pre-auth?
                                            :expect-fleet-cell-shadow-read-only? expect-fleet-cs-ro?
-                                           :expect-fleet-cell-shadow-active-cutover? expect-fleet-cs-cutover?})]
+                                           :expect-fleet-cell-shadow-active-cutover? expect-fleet-cs-cutover?
+                                           :min-snapshot-quorum (when expect-snap-quorum? 4)})]
     (when out-path
       (spit out-path (:markdown-report res)))
     (println (:markdown-report res))
