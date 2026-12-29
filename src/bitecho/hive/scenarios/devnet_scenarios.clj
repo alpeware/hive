@@ -75,7 +75,8 @@
                                                           :subscribed-subnets subscribed-subnets
                                                           :epoch epoch}
                                                    directory-pubkey (assoc :directory-pubkey directory-pubkey)))
-               (assoc :account {:balance (long balance)
+               (assoc :read-index-ops ridx/read-index-ops
+                      :account {:balance (long balance)
                                 :spendable (long balance)
                                 :nonce 0
                                 :seq 0}))]
@@ -710,8 +711,11 @@
         disk-blobs (:storage-blobs (:state a4))
         wire-bytes (hub-persistence/encode-light-state (:state a4))
         decoded-raw (fressian/decode-local-persistence-wire wire-bytes)
-        decoded-st (-> (hub-persistence/decode-light-state wire-bytes)
-                       (assoc :storage-blobs disk-blobs :blobs disk-blobs))
+        decoded-st (let [st (-> (hub-persistence/decode-light-state wire-bytes)
+                                (assoc :storage-blobs disk-blobs
+                                       :blobs disk-blobs
+                                       :read-index-ops ridx/read-index-ops))]
+                     (assoc st :read-index (ridx/hydrate-read-index st)))
         cold-a (assoc a4 :state decoded-st)
         [_ cold-get] (exec-cmd cold-a {"cmd" "storage-get" "subnet_id" sub "slot" slot})
         ;; 4. Cross-node replicated read on Beta (delivering all 4 wire envelopes)
