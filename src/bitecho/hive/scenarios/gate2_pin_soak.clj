@@ -4,7 +4,6 @@
    `G2-LIVE-2`, `S-INFRA-ROLL` + `30m`/`>=180`-epoch post-roll shadow tail)
    and delegating all scoring to pure Sans-IO `bitecho.hive.gate2-scenarios`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -310,9 +309,11 @@
                        :browser {:rotated-unicast-downgrades (- (long (get br-c2 "env2_would_reject_downgrade_count" 0)) br-bcast-dg)
                                  :d5-mixed-gossip-downgrades br-bcast-dg
                                  :d5-mixed-gossip-observed (long (get br-c1 "env2_mixed_subnet_v1_gossip_allowed_count" 0))}}}))
-          ;; Post-Wave-49b (G-A): unconditional :v 1 agent wire rejection at t=0 across all 3 shells
-          (let [v1-bcast-dead? (nil? (core-mesh/unwrap-authenticated-agent-event wire-bcast {:net-uri "devnet.bitecho.org"}))
-                v1-uni-dead? (nil? (core-mesh/unwrap-authenticated-agent-event wire-unicast {:net-uri "devnet.bitecho.org"}))
+          ;; Post-Wave-49b / BIP-062 (P6): unconditional :v 1 agent wire rejection via canonical admit-wire-frame
+          (let [admit-fn (or (env2-var 'admit-wire-frame)
+                             (env2-var 'unwrap-authenticated-agent-event-detailed))
+                v1-bcast-dead? (not (:ok? (@admit-fn wire-bcast {:mode :agent-event :net-uri "devnet.bitecho.org"})))
+                v1-uni-dead? (not (:ok? (@admit-fn wire-unicast {:mode :agent-event :net-uri "devnet.bitecho.org"})))
                 hit (if (and d5-deleted-ok? v1-bcast-dead? v1-uni-dead?) 1 0)]
             (g2/evaluate-alias-and-d5-matrix
              {:unauth-v2-pins 0

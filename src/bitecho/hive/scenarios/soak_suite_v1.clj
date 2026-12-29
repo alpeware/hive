@@ -8,7 +8,6 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.config :as config]
             [bitecho.core.infra :as core-infra]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.core.record-codec :as rc]
@@ -1391,15 +1390,17 @@
           wire-v2 (if encode-wire-var
                     (@encode-wire-var v2-env)
                     (env2/canonical-envelope-v2-bytes v2-env))
-          unwrapped-v2 (core-mesh/unwrap-authenticated-agent-event wire-v2 {:net-uri net-uri})
+          admit-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'admit-wire-frame)
+                       (ns-resolve 'bitecho.rpc.envelope-v2 'unwrap-authenticated-agent-event-detailed))
+          unwrapped-v2 (:event (@admit-fn wire-v2 {:mode :agent-event :net-uri net-uri}))
           v2-rt-ok? (and (= 2 (:v v2-env))
                          (some? unwrapped-v2)
                          (= 2 (:envelope-version unwrapped-v2))
                          (= :rpc-req (:type unwrapped-v2))
                          (= (:req-id req) (:req-id unwrapped-v2))
                          (= pid (:sender unwrapped-v2)))
-          ;; 3. Pre-Wave-49b N-1 v1 decode OR post-Wave-49b fail-closed :v 1 retirement
-          unwrapped-v1 (core-mesh/unwrap-authenticated-agent-event (fressian/encode-wire v1-env) {:net-uri net-uri})
+          ;; 3. Pre-Wave-49b N-1 v1 decode OR post-Wave-49b / BIP-062 fail-closed :v 1 retirement
+          unwrapped-v1 (:event (@admit-fn (fressian/encode-wire v1-env) {:mode :agent-event :net-uri net-uri}))
           n1-ok? (if (or unconditional-v2? (nil? unwrapped-v1))
                    (nil? unwrapped-v1)
                    (and (= :rpc-req (:type unwrapped-v1))
