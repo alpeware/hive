@@ -7,7 +7,8 @@
    - INV-5: Paired CRN commercial-subnet halt fault isolation + traffic diversion + isolated partner SLA pause
    - INV-7: Zero silent failures (counted `:diagnose` events)
    - INV-8: Clean dissolution (0-take preserving `:custody-bucket`, revoking `:seat-lease`, LARG builder sovereign earned revenue untouched)."
-  (:require [bitecho.hive.sim.fabric :as fabric]
+  (:require [bitecho.economy.cell-shadow :as cell-shadow]
+            [bitecho.hive.sim.fabric :as fabric]
             [bitecho.hive.sim.lifecycle :as lifecycle]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -164,8 +165,8 @@
           fab-before (:fabric trial)
           builder-pk (get-in fab-before [:light-nodes :builder-larg-1 :pubkey-hex])
           builder-bal-before (get-in fab-before [:state :ledger builder-pk :balance])
-          parent-bal-before (get-in fab-before [:state :vaults "vault:root/ecosystem-reserve" :balance])
-          child-bal-before (get-in fab-before [:state :vaults "vault:root/ecosystem/builder-larg-1" :balance])
+          parent-bal-before (:balance (cell-shadow/get-vault (:state fab-before) "vault:root/ecosystem-reserve"))
+          child-bal-before (:balance (cell-shadow/get-vault (:state fab-before) "vault:root/ecosystem/builder-larg-1"))
           diss-res (lifecycle/dissolve-commercial-circle
                     fab-before
                     {:circle-path "root/austin/larg-builders"
@@ -174,12 +175,12 @@
                      :parent-vault-id "vault:root/ecosystem-reserve"})
           fab-after (:fabric diss-res)
           builder-bal-after (get-in fab-after [:state :ledger builder-pk :balance])
-          parent-bal-after (get-in fab-after [:state :vaults "vault:root/ecosystem-reserve" :balance])]
+          parent-bal-after (:balance (cell-shadow/get-vault (:state fab-after) "vault:root/ecosystem-reserve"))]
       (is (:ok? diss-res) (str "Dissolution failed: " diss-res))
       (is (:ok? (fabric/verify-fabric-conservation fab-after)))
       ;; 0-take return of unspent child vault principal to parent vault preserving :ecosystem bucket
       (is (= (+ parent-bal-before child-bal-before) parent-bal-after))
-      (is (= :ecosystem (get-in fab-after [:state :vaults "vault:root/ecosystem-reserve" :custody-bucket])))
+      (is (= :ecosystem (:custody-bucket (cell-shadow/get-vault (:state fab-after) "vault:root/ecosystem-reserve"))))
       ;; Seat-lease revoked
       (is (= :revoked (get-in fab-after [:state :entity-descriptors "root/austin/larg-builders/builder-larg-1" :status])))
       ;; LARG builder's earned sovereign market balance is 100% untouched!

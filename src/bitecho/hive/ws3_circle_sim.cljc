@@ -17,6 +17,7 @@
             [bitecho.circles.vault :as vault]
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.spend-dac :as spend-dac]))
 
@@ -520,7 +521,7 @@
              (range 1 (inc epochs)))
             final-balances (into (sorted-map)
                                  (map (fn [[vid v]] [vid (:balance v)])
-                                      (:vaults (:vst final))))
+                                      (cell-shadow/all-vaults (:vst final))))
             ;; Composite score: onboarding fill (17.5%) + faucet fill (17.5%) + FX fill (25%) + treasury preservation (25%) + blast-radius isolation (15%)
             faucet-fill (if (pos? (:faucet-demand final))
                           (/ (double (:faucet-settled final)) (double (:faucet-demand final)))
@@ -533,7 +534,7 @@
             treasury-pres (min 1.0 (/ total-rem (double (+ BOOTSTRAP-GENESIS-ECH TEAM-GENESIS-ECH PARTNERS-GENESIS-ECH ECOSYSTEM-GENESIS-ECH))))
             ;; Measured compromise-exposure blast-radius term (Axiom seq 985 M5):
             ;; Max single-epoch loss if `dac:faucet-inc001` is compromised as a fraction of ECOSYSTEM-GENESIS-ECH
-            faucet-vault-init-bal (long (get-in init [:vault-state :vaults (:faucet vault-ids) :balance] 0))
+            faucet-vault-init-bal (long (or (:balance (cell-shadow/get-vault (:vault-state init) (:faucet vault-ids))) 0))
             faucet-dac-bps (long (get-in init [:vault-state :vault-spend-dacs "dac:faucet-inc001" :max-per-epoch-bps] 500))
             max-faucet-compromise-ech (quot (* faucet-vault-init-bal faucet-dac-bps) 10000)
             faucet-exposure-frac (/ (double max-faucet-compromise-ech) (double ECOSYSTEM-GENESIS-ECH))

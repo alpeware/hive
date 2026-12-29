@@ -24,6 +24,7 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hive.rolling-upgrade-sim :as rolling-upgrade]
@@ -394,7 +395,17 @@
                                    :vest-duration-epochs p-vest)
                  new-src (fabric/canonical-sla-vesting-puzzle-source new-params)
                  new-ph (puzzle/puzzle-cid new-src)]
-             [(assoc-in s [:vaults vid :puzzle-hash] new-ph)
+             [(update s :cells
+                      (fn [cm]
+                        (reduce-kv (fn [acc cid c]
+                                     (assoc acc cid
+                                            (if (and (= :vault (:origin-kind c))
+                                                     (= vid (:origin-id c))
+                                                     (= :live (:status c)))
+                                              (assoc c :puzzle-cid new-ph)
+                                              c)))
+                                   {}
+                                   (or cm {}))))
               (assoc pmap vid (assoc new-params
                                      :puzzle-source new-src
                                      :puzzle-hash new-ph
@@ -945,7 +956,7 @@
             [fab1 ts1]
             (if (< ep sunset-ep)
               (let [vid "vault:root/bootstrap"
-                    v (get-in fab [:state :vaults vid])
+                    v (cell-shadow/get-vault (:state fab) vid)
                     bal (long (or (:balance v) 0))
                     lam (double (or (:bootstrap-drawdown-lambda scaled-cfg) 0.0))
                     interval-lam (- 1.0 (Math/pow (- 1.0 lam) (double interval)))
@@ -975,7 +986,7 @@
         ;; 2. Core-Team linear vesting after cliff
         (if (>= ep core-cliff)
           (let [vid "vault:root/core-team/simon"
-                v (get-in fab1 [:state :vaults vid])
+                v (cell-shadow/get-vault (:state fab1) vid)
                 bal (long (or (:balance v) 0))
                 total-grant 2520000000
                 already-released (- total-grant bal)
@@ -1024,7 +1035,7 @@
         (reduce
          (fn [{:keys [fabric partner-stats]} [pid subnet-id]]
            (let [vid (str "vault:root/partners/" (name pid))
-                 v (get-in fabric [:state :vaults vid])
+                 v (cell-shadow/get-vault (:state fabric) vid)
                  p-info (get-in fabric [:vault-puzzles vid])
                  bal (long (or (:balance v) 0))
                  total-grant (long (:total-grant-ech p-info))
@@ -1136,7 +1147,7 @@
               partner-summary (into (sorted-map)
                                     (map (fn [[pid ps]]
                                            [pid (assoc ps :remaining-vault-ech
-                                                       (get-in st [:vaults (str "vault:root/partners/" (name pid)) :balance] 0))]))
+                                                       (:balance (cell-shadow/get-vault st (str "vault:root/partners/" (name pid))) 0))]))
                                     partner-stats)
               larg-bal (into (sorted-map)
                              (map (fn [lid]

@@ -32,6 +32,7 @@
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.fressian :as fressian]
             [bitecho.hive.sim.fabric :as fabric]
             [bitecho.hub.persistence :as hub-persistence]
@@ -912,7 +913,7 @@
    (fund-endogenous-provider-stake fabric provider-pubkey epoch edge-fx-pool 50))
   ([fabric provider-pubkey epoch edge-fx-pool take-bps]
    (let [vid "vault:root/ecosystem-reserve"
-         v (get-in fabric [:state :vaults vid])
+         v (cell-shadow/get-vault (:state fabric) vid)
          p-info (get-in fabric [:vault-puzzles vid])
          clamped-bps (max 50 (min 200 (max 1 (long (or take-bps 50)))))
          gross-amt (+ (long (Math/ceil (/ (double min-node-stake-ech)

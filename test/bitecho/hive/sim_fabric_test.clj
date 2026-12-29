@@ -9,6 +9,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hive.sim.fabric :as fabric]
@@ -81,7 +82,7 @@
     (let [fab (fabric/init-fabric {:seed 20261124})
           st (:state fab)
           cons-res (fabric/verify-fabric-conservation fab)
-          vaults (:vaults st)
+          vaults (cell-shadow/all-vaults st)
           ledger (:ledger st)]
       (is (:ok? cons-res) (str "Conservation failed: " cons-res))
       (is (= 42000000000 (:total-cap-ech cons-res)))
@@ -138,7 +139,7 @@
                   (and (:ok? res)
                        (= 42000000000 (:total-cap-ech res))
                        (every? #(not (neg? (long (or (:balance %) 0)))) (vals (get-in fab [:state :ledger])))
-                       (every? #(not (neg? (long (or (:balance %) 0)))) (vals (get-in fab [:state :vaults])))))))
+                       (every? #(not (neg? (long (or (:balance %) 0)))) (vals (cell-shadow/all-vaults (:state fab))))))))
 
 ;; =============================================================================
 ;; INV-3: CRN Bit-Identical Determinism (Zero SecureRandom, String-Only Fork Paths)
@@ -194,7 +195,7 @@
     (let [fab (fabric/init-fabric {:seed 20261124})
           st (:state fab)
           vid "vault:root/ecosystem-faucet"
-          v (get-in st [:vaults vid])
+          v (cell-shadow/get-vault st vid)
           ;; 1. Direct vault/reject-vault-refund
           rej (vault/reject-vault-refund st vid)
           ;; 2. Puzzle returning :refund-remainder in :vault-mode? true
@@ -219,7 +220,7 @@
       (is (false? (:ok? sm-res)))
       (is (pos? (get-in (:fabric sm-res) [:diagnostics :failed-receipts] 0)))
       (is (pos? (get-in (:fabric sm-res) [:state :diagnostics :vault-refund-forbidden] 0)))
-      (is (= (:balance v) (get-in (:fabric sm-res) [:state :vaults vid :balance])))
+      (is (= (:balance v) (:balance (cell-shadow/get-vault (:state (:fabric sm-res)) vid))))
       (is (:ok? (fabric/verify-fabric-conservation (:fabric sm-res))))))
 
   (testing "One-shot Task Escrows settle via :lock-intent / :release-intent and refund 100% on timeout via :refund-intent"
@@ -278,14 +279,14 @@
               7)
           fab4 (:fabric r4)]
       (is (:ok? (fabric/verify-fabric-conservation fab1)))
-      (is (= :locked (get-in fab1 [:state :escrows "escrow-task-1" :status])))
-      (is (= :released (get-in fab2 [:state :escrows "escrow-task-1" :status])))
+      (is (= :locked (:status (cell-shadow/get-escrow (:state fab1) "escrow-task-1"))))
+      (is (nil? (cell-shadow/get-escrow (:state fab2) "escrow-task-1")))
       ;; 50 bps of 10,000 = 50 ECHO burned, 9,950 credited to provider
       (is (= 50 (get-in fab2 [:state :total-burned])))
       (is (= (+ 250000 9950) (get-in fab2 [:state :ledger provider-pk :balance])))
       (is (:ok? (fabric/verify-fabric-conservation fab2)))
       ;; Timeout refund returns 100% of 5,000 to buyer
-      (is (= :refunded (get-in fab4 [:state :escrows "escrow-task-2" :status])))
+      (is (nil? (cell-shadow/get-escrow (:state fab4) "escrow-task-2")))
       (is (= (- 250000 10000) (get-in fab4 [:state :ledger buyer-pk :balance])))
       (is (:ok? (fabric/verify-fabric-conservation fab4))))))
 
@@ -436,9 +437,9 @@
                                     :solution sol
                                     :epoch ep-q1})]
         (is (:ok? res) (str "Valid SLA vest rejected: " res))
-        (is (= (- total-grant claim-q1) (get-in res [:state :vaults vid :balance])))
-        (is (= (:puzzle-hash p-info) (get-in res [:state :vaults vid :puzzle-hash])))
-        (is (= 2 (get-in res [:state :vaults vid :vault-seq])))
+        (is (= (- total-grant claim-q1) (:balance (cell-shadow/get-vault (:state res) vid))))
+        (is (= (:puzzle-hash p-info) (:puzzle-hash (cell-shadow/get-vault (:state res) vid))))
+        (is (= 2 (:vault-seq (cell-shadow/get-vault (:state res) vid))))
         (is (:ok? (vault/verify-7-bucket-conservation (:state res))))))
 
     (testing "Pre-cliff spend is rejected"
@@ -607,7 +608,7 @@
                    (assoc-in [:blocks "p1-block-2"] b2)
                    (update :finalized-blocks conj "p1-block-2")
                    (assoc :latest-finalized-block-hash "p1-block-2")))]
-      (is (nil? (get-in st1 [:vaults "v-ignored"])))
+      (is (nil? (cell-shadow/get-vault st1 "v-ignored")))
       ;; BIP-026 (a7b9defd): unauthorized :vault-create fails loudly & :release-intent credits :total-burned atomically
       (is (= 1 (:failed-receipts-count st1)))
       (is (= 50 (get-in st2 [:epoch-settlement-takes 1])))
@@ -637,10 +638,16 @@
           founder-pk (:pubkey-hex founder)
           ;; Create a synthetic child circle with :bootstrap vault pointing to :ecosystem parent vault
           c-vid "vault:root/temp-boot-child"
-          st-with-child (-> st
-                            (assoc-in [:vaults c-vid] {:vault-id c-vid :entity-uri "sim.bitecho.org/root/temp-boot-child"
-                                                       :custody-bucket :bootstrap :puzzle-hash (fabric/deterministic-cid "p")
-                                                       :balance 5000 :vault-seq 1 :created-epoch 0 :status :active})
+          st-with-child (-> (:state (cell-shadow/direct-lock-cell
+                                     st
+                                     {:origin-kind :vault
+                                      :origin-id c-vid
+                                      :amount 5000
+                                      :seq 1
+                                      :epoch 0
+                                      :puzzle-cid (fabric/deterministic-cid "p")
+                                      :custody-bucket :bootstrap
+                                      :meta {:entity-uri "sim.bitecho.org/root/temp-boot-child"}}))
                             (assoc-in [:entity-descriptors "root/temp-boot-child"]
                                       {:entity-kind :circle :path "root/temp-boot-child" :vault-id c-vid}))
           prop-cid (fabric/deterministic-cid "dissolve|root/temp-boot-child|vault:root/ecosystem-reserve")

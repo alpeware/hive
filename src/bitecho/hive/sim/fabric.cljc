@@ -17,6 +17,7 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
+            [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.persistence :as hub-persistence]
@@ -241,7 +242,7 @@
    and the oracle `sla-attestation-tuple`."
   [{:keys [fabric vault-id epoch sla-score release-amount next-puzzle-hash signers oracle-keypair]}]
   (let [st (:state fabric)
-        v (get-in st [:vaults vault-id])
+        v (cell-shadow/get-vault st vault-id)
         p-info (get-in fabric [:vault-puzzles vault-id])
         beneficiary (:beneficiary-pubkey p-info)
         bal (long (:balance v))
@@ -293,7 +294,7 @@
    relocking any remainder to the same puzzle-hash."
   [{:keys [fabric vault-id receiver-pubkey release-amount next-puzzle-hash signers]}]
   (let [st (:state fabric)
-        v (get-in st [:vaults vault-id])
+        v (cell-shadow/get-vault st vault-id)
         bal (long (:balance v))
         rel-amt (long release-amount)
         relock-amt (- bal rel-amt)
@@ -428,8 +429,8 @@
   [state {:keys [circle-path parent-vault-id] :as params} ctx]
   (let [c-desc (get-in state [:entity-descriptors circle-path])
         c-vid (:vault-id c-desc)
-        c-vault (when c-vid (get-in state [:vaults c-vid]))
-        p-vault (when parent-vault-id (get-in state [:vaults parent-vault-id]))]
+        c-vault (when c-vid (cell-shadow/get-vault state c-vid))
+        p-vault (when parent-vault-id (cell-shadow/get-vault state parent-vault-id))]
     (if (and c-vault
              p-vault
              (pos? (long (or (:balance c-vault) 0)))
@@ -932,8 +933,8 @@
         gen-cust (long (or (:genesis-custody-supply st) 0))
         unminted (- total-supply-cap-ech (+ gen-cust minted))
         neg-ledger? (some #(neg? (long (or (:balance %) 0))) (vals (:ledger st)))
-        neg-vault? (some #(neg? (long (or (:balance %) 0))) (vals (:vaults st)))
-        neg-escrow? (some #(neg? (long (or (:amount %) 0))) (vals (:escrows st)))
+        neg-vault? (some #(neg? (long (or (:balance %) 0))) (vals (cell-shadow/all-vaults st)))
+        neg-escrow? (some #(neg? (long (or (:amount %) 0))) (vals (cell-shadow/all-escrows st)))
         neg-bucket? (or neg-ledger? neg-vault? neg-escrow?
                         (neg? unminted)
                         (neg? (long (or (:total-burned st) 0)))
@@ -1049,8 +1050,8 @@
                  :light-pks (into (sorted-map) (map (fn [[k v]] [(name k) (:pubkey-hex v)]) (:light-nodes fabric)))
                  :advisory-twin-pubkeys (vec (sort (or (:advisory-twin-pubkeys st) #{})))
                  :ledger (into (sorted-map) (map (fn [[pk a]] [pk (long (or (:balance a) 0))]) (:ledger st)))
-                 :vaults (into (sorted-map) (map (fn [[vid v]] [vid (select-keys v [:balance :vault-seq :puzzle-hash :status :custody-bucket])]) (:vaults st)))
-                 :escrows (into (sorted-map) (map (fn [[eid e]] [eid (select-keys e [:amount :status :payer :receiver])]) (:escrows st)))
+                 :vaults (into (sorted-map) (map (fn [[vid v]] [vid (select-keys v [:balance :vault-seq :puzzle-hash :status :custody-bucket])]) (cell-shadow/all-vaults st)))
+                 :escrows (into (sorted-map) (map (fn [[eid e]] [eid (select-keys e [:amount :status :payer :receiver])]) (cell-shadow/all-escrows st)))
                  :entity-descriptors (into (sorted-map)
                                            (map (fn [[p d]]
                                                   [p (select-keys d [:cid :status :vault-id :entity-kind :visibility :version])]))
