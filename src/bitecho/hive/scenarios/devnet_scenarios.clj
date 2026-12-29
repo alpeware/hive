@@ -7,6 +7,7 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as infra]
+            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -704,7 +705,7 @@
                         (data/init-data-state)
                         [r1 r2 r3 r4])
         p4 (get-in r4 [:response "pointer"])
-        val-chain (get-in val-res [:pointer-chains [(or (:pointer/subnet p4) sub) (:pointer/path p4)]])
+        val-chain (:chain-cids (record/state-chain-info val-res (or (:pointer/subnet p4) sub) (:pointer/path p4)))
         ;; 3. Cold-restart read-back (strip volatile caches via encode/decode, re-attach Tier-2 disk blobs)
         disk-blobs (:storage-blobs (:state a4))
         wire-bytes (hub-persistence/encode-light-state (:state a4))
@@ -719,7 +720,7 @@
         ;; 4. Cross-node replicated read on Beta (delivering all 4 wire envelopes)
         all-envs (vec (mapcat :net-envelopes [r1 r2 r3 r4]))
         [beta1 _] (deliver-envelopes beta all-envs)
-        beta-ptr (get-in (:state beta1) [:storage-pointers [sub (get-in r4 [:response "path"])]])
+        beta-ptr (record/state-resolve-pointer (:state beta1) sub (get-in r4 [:response "path"]))
         ;; 5. Auto-compaction trigger (rewrite 100% of payload so delta >= 0.75 * full -> emits :full)
         d-big {:completely-replaced (vec (for [i (range 40)] {:k i :v (str "new-payload-" i "-" (* i i))}))}
         [_ r-auto] (exec-cmd a4 {"cmd" "storage-put" "subnet_id" sub "slot" slot "mode" "auto" "local_only" true "data" d-big})
