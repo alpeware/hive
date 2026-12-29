@@ -15,7 +15,6 @@
      `trigger-auto-sync!` feeding pre-finalization snapshots into `bitecho.light-node.core/apply-verified-chain-state-snapshot`."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.infra :as infra]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
@@ -51,7 +50,6 @@
                   :signer-sk (:private-key kp)
                   :principal-id pid}
          :opts {:envelope-v2-emit? true
-                :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
                 :dsa-provider deterministic-mldsa65-provider
                 :principal-id pid
                 :sig-alg :mldsa65
@@ -65,7 +63,6 @@
         pqc-opts (or (:pqc-opts node) (:opts pqc-info))]
     (hub-dispatch/handle-command (:state node) cmd-map (:privkey node)
                                  (cond-> (merge {:envelope-v2-emit? true
-                                                 :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
                                                  :dsa-provider deterministic-mldsa65-provider}
                                                 pqc-opts)
                                    signer (assoc :mldsa65-signer signer)))))

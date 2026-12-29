@@ -9,7 +9,6 @@
    4. `clj-einsum` (`bitecho.hive.kv` shared-VRAM Gemma 4 E2B weights multiplexer with isolated per-agent KV caches)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.core.data :as data]
-            [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
@@ -148,7 +147,6 @@
                          :principal-id mldsa-pid})
          pqc-opts (when (:ok? mldsa-kp)
                     {:envelope-v2-emit? true
-                     :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
                      :dsa-provider deterministic-mldsa65-provider
                      :mldsa65-signer mldsa-signer
                      :principal-id mldsa-pid
@@ -307,7 +305,6 @@
                                    (:net-envelopes wire-res)
                                    (:privkey target-node)
                                    (cond-> (merge {:envelope-v2-emit? true
-                                                   :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
                                                    :dsa-provider deterministic-mldsa65-provider}
                                                   (:pqc-opts target-node))
                                      (:mldsa65-signer target-node) (assoc :mldsa65-signer (:mldsa65-signer target-node)))))
@@ -398,7 +395,6 @@
                  norm-cmd-map
                  (:privkey agent-node)
                  (cond-> (merge {:envelope-v2-emit? true
-                                 :envelope-v2-encoder core-mesh/wrap-agent-event-detailed
                                  :dsa-provider deterministic-mldsa65-provider}
                                 (:pqc-opts agent-node))
                    (:mldsa65-signer agent-node) (assoc :mldsa65-signer (:mldsa65-signer agent-node))))
