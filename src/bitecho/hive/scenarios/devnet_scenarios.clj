@@ -794,7 +794,7 @@
                                                 (:privkey alpha)
                                                 "bitecho.org/dev")
         commit (when (:ok? prep)
-                 (hub-storage/commit-artifact-put-outcome (:state alpha)
+                 (hub-dispatch/commit-artifact-put-compat (:state alpha)
                                                           (or (:publish-intent prep) (:prepared prep) prep)
                                                           {:ok? true :confirmed-replicas ["ns1"]}))
         reported-burn (long (or (get-in commit [:response "burn"]) 0))

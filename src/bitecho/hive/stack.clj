@@ -67,7 +67,9 @@
                                       (= :dial-failed (:type cmd))
                                       (and (= :drop-envelope (:type cmd)) (not= :open (:phase conn))))
                         [next-conn effs] (transition-shell-conn conn cmd)
-                        has-diag? (boolean (some #(= :diagnose (:type %)) effs))
+                        has-diag? (boolean (some #(or (= :fx/diagnose (:fx/type %))
+                                                      (= :diagnose (:type %)))
+                                                 effs))
                         silent? (and fail-cmd? (not has-diag?))]
                     {:conn next-conn
                      :all-effects (into all-effects effs)
