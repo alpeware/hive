@@ -5,7 +5,7 @@
    - Ratified 42B genesis split (45% allocated at genesis: 10% Bootstrap / 15% Team /
      10% Genesis Partners / 10% Ecosystem Grants; 55% `23.1B` `root-unallocated`)
    - Real `bitecho.core.circle/create-entity-descriptor` + `verify-entity-descriptor`
-   - Real `bitecho.circles.vault/init-vaults-state`, `create-vault`, `issue-vault-spend-dac`,
+   - Real `bitecho.circles.account/init-vaults-state`, `create-vault`, `issue-vault-spend-dac`,
      `spend-via-vault-dac`, and exact 7-bucket `verify-7-bucket-conservation` at EVERY epoch
    - Real `bitecho.economy.spend-dac/issue-spend-dac`, `sign-spend-dac-intent`,
      `validate-and-apply-spend-dac-debit` (including BIP-031 `:allowed-ops`), and `revoke-spend-dac`
@@ -17,6 +17,7 @@
             [bitecho.circles.vault :as vault]
             [bitecho.core.circle :as circle]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.economy.spend-dac :as spend-dac]))
@@ -168,17 +169,17 @@
                                                   {:vault-id "vault:root/ecosystem/faucet" :entity-uri (str net-uri "/root/ecosystem") :custody-bucket :ecosystem :balance faucet-eco}])
           (not has-eco?) (conj {:vault-id "vault:root/ecosystem-shared" :entity-uri (str net-uri "/root") :custody-bucket :ecosystem :balance ECOSYSTEM-GENESIS-ECH}))
         chartered (set (map :vault-id vault-specs))
-        vst0 (assoc (vault/init-vaults-state {:network-uri net-uri
-                                              :network-genesis-cid gen-cid
-                                              :genesis-custody-supply GENESIS-SUPPLY-ECH
-                                              :root-unallocated GENESIS-SUPPLY-ECH
-                                              :chartered-vaults chartered})
+        vst0 (assoc (account/init-vaults-state {:network-uri net-uri
+                                                :network-genesis-cid gen-cid
+                                                :genesis-custody-supply GENESIS-SUPPLY-ECH
+                                                :root-unallocated GENESIS-SUPPLY-ECH
+                                                :chartered-vaults chartered})
                     :root-owner-multisig root-ms)
         ;; Create all genesis vaults via real `vault/create-vault` with Ed25519 root signatures
         [vst1 defects-2]
         (reduce
          (fn [[vs defs] {:keys [vault-id entity-uri custody-bucket balance]}]
-           (let [tuple (vault/vault-create-signing-tuple
+           (let [tuple (account/vault-create-signing-tuple
                         {:network-uri net-uri
                          :network-genesis-cid gen-cid
                          :vault-id vault-id
@@ -219,7 +220,7 @@
         [vst2 defects-3]
         (reduce
          (fn [[vs defs] {:keys [dac-id vault-id holder bps]}]
-           (let [tuple (vault/dac-issue-signing-tuple
+           (let [tuple (account/dac-issue-signing-tuple
                         {:network-uri net-uri
                          :network-genesis-cid gen-cid
                          :dac-id dac-id
@@ -242,7 +243,7 @@
                [vs (conj defs {:stage :issue-vault-dac :dac-id dac-id :error (:error res)})])))
          [vst1 defects-2]
          dac-specs)
-        cons-res (vault/verify-7-bucket-conservation vst2)]
+        cons-res (account/verify-7-bucket-conservation vst2)]
     {:ok? (and (empty? defects-3) (true? (:ok? cons-res)))
      :seed seed
      :topology topology
@@ -263,7 +264,7 @@
 
 (defn- exec-vault-dac-spend
   [vst {:keys [net-uri gen-cid dac-id vault-id holder receiver amount epoch]}]
-  (let [tuple (vault/dac-spend-signing-tuple
+  (let [tuple (account/dac-spend-signing-tuple
                {:network-uri net-uri
                 :network-genesis-cid gen-cid
                 :dac-id dac-id
@@ -479,7 +480,7 @@
                                                  :epoch ep})
                      vst3 (if (:ok? r-fx) (:state r-fx) vst2)
                      ;; 5. Verify 7-bucket conservation at end of EVERY epoch
-                     cons-ep (vault/verify-7-bucket-conservation vst3)
+                     cons-ep (account/verify-7-bucket-conservation vst3)
                      cap-exceeded? (fn [r]
                                      (and (not (:ok? r))
                                           (= :vault-dac-epoch-cap-exceeded (:error r))))

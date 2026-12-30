@@ -3,7 +3,7 @@
 
    Wires real `alpeware/bitecho` (`f1eef45c`) pure Sans-IO `.cljc` primitives across all three
    node tiers (Infra Validator Nodes, Home Nodes, Light Nodes), exact 7-bucket 42B ECHO
-   conservation (`vault/verify-7-bucket-conservation`), canonical SLA-gated vesting SCI puzzles
+   conservation (`account/verify-7-bucket-conservation`), canonical SLA-gated vesting SCI puzzles
    (`puzzle/eval-puzzle` in `:vault-mode? true`), deterministic 3-arity `:shared-encrypted`
    descriptors, grow-only `:advisory-twin-pubkeys` isolation (`INV-TW1`/`INV-C5`), and a pure
    in-memory `NetworkBus` with deterministic fault injection.
@@ -16,6 +16,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
@@ -170,8 +171,8 @@
   [{:keys [beneficiary-pubkey allowed-signers threshold advisory-twin-pubkeys
            sla-oracle-pubkey cliff-epoch vest-duration-epochs min-sla-bps total-grant-ech]}]
   (let [beneficiary (circle/normalize-spki-pubkey beneficiary-pubkey)
-        allowed (set (circle/dedup-spki-pubkeys allowed-signers))
-        twins (set (circle/dedup-spki-pubkeys (or advisory-twin-pubkeys #{})))
+        allowed (set (principal/dedup-spki-pubkeys allowed-signers))
+        twins (set (principal/dedup-spki-pubkeys (or advisory-twin-pubkeys #{})))
         oracle-pk (circle/normalize-spki-pubkey sla-oracle-pubkey)
         k (long threshold)
         cliff (long cliff-epoch)
@@ -763,7 +764,7 @@
         initial-liquid-ech (reduce + 0 (map (comp long :initial-stake-ech) larg-builder-archetypes))
         root-signers [simon axiom]
         create-root-vault (fn [st spec]
-                            (let [tuple (vault/vault-create-signing-tuple
+                            (let [tuple (account/vault-create-signing-tuple
                                          {:network-uri network-uri
                                           :network-genesis-cid network-genesis-cid
                                           :vault-id (:vault-id spec)
@@ -784,12 +785,12 @@
                        :genesis-ledger genesis-ledger
                        :root-owner-multisig {:threshold 2 :pubkeys founding-pks}})
         sm0 (-> (state-machine/init-state (mapv :pubkey-hex (vals infra-nodes)) oracle-pk sm-cfg)
-                (merge (vault/init-vaults-state {:network-uri network-uri
-                                                 :network-genesis-cid network-genesis-cid
-                                                 :genesis-custody-supply genesis-custody-supply-ech
-                                                 :root-unallocated (- genesis-custody-supply-ech initial-liquid-ech)
-                                                 :chartered-vaults chartered-ids
-                                                 :ledger genesis-ledger}))
+                (merge (account/init-vaults-state {:network-uri network-uri
+                                                   :network-genesis-cid network-genesis-cid
+                                                   :genesis-custody-supply genesis-custody-supply-ech
+                                                   :root-unallocated (- genesis-custody-supply-ech initial-liquid-ech)
+                                                   :chartered-vaults chartered-ids
+                                                   :ledger genesis-ledger}))
                 (assoc :advisory-twin-pubkeys twin-set
                        :entity-descriptors descriptors
                        :root-owner-multisig {:threshold 2 :pubkeys founding-pks}
@@ -928,7 +929,7 @@
    every ledger account, vault, escrow, bounty-escrow, burned, sunset-burned, and unminted bucket."
   [fabric]
   (let [st (:state fabric)
-        v-res (vault/verify-7-bucket-conservation st)
+        v-res (account/verify-7-bucket-conservation st)
         minted (long (or (:total-minted st) 0))
         gen-cust (long (or (:genesis-custody-supply st) 0))
         unminted (- total-supply-cap-ech (+ gen-cust minted))

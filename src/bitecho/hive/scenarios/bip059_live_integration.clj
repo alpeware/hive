@@ -10,13 +10,13 @@
   (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
-            [bitecho.deploy.core :as deploy]
             [bitecho.fressian :as fressian]
             [bitecho.hive.live-integration :as li]
             [bitecho.hive.scenarios.soak-suite-v1 :as soak]
             [bitecho.hive.soak-gate :as sg]
             [bitecho.index.tracker :as tracker]
             [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.state.root :as state-root]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -370,7 +370,7 @@
                          {:ok? false :url url :status (:status r)}
                          (try
                            (let [m (edn/read-string (:body r))
-                                 v (deploy/verify-config-pointer
+                                 v (state-root/verify-config-pointer
                                     {:trusted-deploy-authorities #{(:author-pubkey m)}}
                                     m
                                     {:require-pqc-identity? true})

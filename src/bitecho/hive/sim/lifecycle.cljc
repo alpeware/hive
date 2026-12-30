@@ -23,6 +23,7 @@
             [bitecho.core.circle :as circle]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
@@ -354,7 +355,7 @@
                     :max-per-epoch-bps 500
                     :issued-epoch 0
                     :expires-epoch (+ sunset-ep 20000)}
-        dac-tuple (vault/dac-issue-signing-tuple
+        dac-tuple (account/dac-issue-signing-tuple
                    (assoc dac-params
                           :network-uri (:network-uri st0)
                           :network-genesis-cid (:network-genesis-cid st0)))
@@ -637,7 +638,7 @@
                                               :payer-pubkey (:pubkey-hex simon)
                                               :fee-ech 0}}
                         founding-signers)
-                v-check (circle/verify-validator-set-descriptor
+                v-check (principal/verify-validator-set-descriptor
                          v-desc
                          {:root-owner-multisig (get-in fab [:state :root-owner-multisig])
                           :network-uri (:network-uri fab)

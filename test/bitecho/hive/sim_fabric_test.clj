@@ -9,6 +9,7 @@
             [bitecho.core.data :as data]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
+            [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
@@ -440,7 +441,7 @@
         (is (= (- total-grant claim-q1) (:balance (cell-shadow/get-vault (:state res) vid))))
         (is (= (:puzzle-hash p-info) (:puzzle-hash (cell-shadow/get-vault (:state res) vid))))
         (is (= 2 (:vault-seq (cell-shadow/get-vault (:state res) vid))))
-        (is (:ok? (vault/verify-7-bucket-conservation (:state res))))))
+        (is (:ok? (account/verify-7-bucket-conservation (:state res))))))
 
     (testing "Pre-cliff spend is rejected"
       (let [sol (build-sol {:epoch (dec cliff)
@@ -613,7 +614,7 @@
       (is (= 1 (:failed-receipts-count st1)))
       (is (= 50 (get-in st2 [:epoch-settlement-takes 1])))
       (is (= 50 (:total-burned st2)))
-      (is (true? (:ok? (vault/verify-7-bucket-conservation st2))))))
+      (is (true? (:ok? (account/verify-7-bucket-conservation st2))))))
 
   (testing "P2: Hive scale-full-lifecycle-config enforces :validator-activation-lead-epochs >= 3 even for C >= 12"
     (let [scaled (lifecycle/scale-full-lifecycle-config {} 36)]

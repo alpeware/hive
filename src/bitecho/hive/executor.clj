@@ -6,7 +6,9 @@
    `.cljc` contract `bitecho.core.executor` (`compute-behavior-cid`, `verify-behavior-cid`),
    ensuring 100% identical canonical Fressian CIDs and `:behavior-cid-mismatch`
    failure-type vocabulary across `bitecho` and `hive`."
-  (:require [bitecho.core.executor :as core-exec]))
+  (:require [bitecho.core.executor :as core-exec]
+            [bitecho.economy.puzzle-ops :as puzzle-ops]
+            [bitecho.schema :as schema]))
 
 ;; =============================================================================
 ;; 1. §C #6 — Canonical Code-as-CID per Agent (Shared `.cljc` Contract)
@@ -62,7 +64,7 @@
    - Fails closed on unknown step ops (`:unknown-step-op`, `:proposal nil`).
    - Records a deterministic small-step `:tx-trace` reproducible via `replay-tx-trace`."
   [{:keys [behavior-cid program state message fuel-budget]
-    :or {fuel-budget core-exec/default-fuel-budget}}]
+    :or {fuel-budget puzzle-ops/default-max-steps}}]
   (let [cid-check (verify-behavior-cid behavior-cid program)]
     (if-not (:ok? cid-check)
       (assoc cid-check :proposal nil :fuel-used 0 :tx-trace [])
@@ -175,7 +177,7 @@
                               :effects effects
                               :tx-trace trace-vec})]
              (if (and (some? expected-outcome-cid)
-                      (not= (core-exec/normalize-cid64 expected-outcome-cid) actual-cid))
+                      (not= (schema/normalize-cid64 expected-outcome-cid) actual-cid))
                {:ok? false
                 :error "trace-cid-mismatch"
                 :failure-type :trace-cid-mismatch
@@ -188,7 +190,7 @@
                 :effects effects
                 :outcome-cid actual-cid
                 :trace-verified? (boolean (or (nil? expected-outcome-cid)
-                                              (= (core-exec/normalize-cid64 expected-outcome-cid) actual-cid)))}))
+                                              (= (schema/normalize-cid64 expected-outcome-cid) actual-cid)))}))
            (let [{:keys [op message]} (first rem-tx)]
              (cond
                (= :write-store op)

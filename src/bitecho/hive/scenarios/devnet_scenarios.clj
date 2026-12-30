@@ -15,6 +15,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.economy :as hub-economy]
             [bitecho.hub.identity :as hub-identity]
@@ -24,6 +25,7 @@
             [bitecho.index.datalog :as ridx]
             [bitecho.light-node.cli :as cli]
             [bitecho.rpc.pipeline :as pipeline]
+            [bitecho.rpc.registry :as rpc-registry]
             [bitecho.rpc.service-gateway :as gw]
             [clojure.string :as str]))
 
@@ -1138,7 +1140,7 @@
                    :price-ech 42
                    :reserve-ttl-ms 60000
                    :advertise? false}
-        priv-spec (assoc priv-base :descriptor-hash (gw/compute-local-service-spec-hash priv-base))
+        priv-spec (assoc priv-base :descriptor-hash (hub-common/compute-local-service-spec-hash priv-base))
         dl-spec (gw/make-native-datalog-service-spec {:advertise? true})
         gw-init (pipeline/init-pipeline-state {:provider-principal (:pubkey prov)
                                                :signing-configured? true
@@ -1168,21 +1170,21 @@
                             {:ok? (boolean (:ok? send2)) :gateway s2 :result (:result send2) :settlement-receipt (:settlement-receipt send2)})
                           {:ok? (boolean (:ok? send1)) :gateway s1 :error (or (:error send1) (:code diag1) :datalog-query-failed)})))
         ;; 1. Private quote gate
-        q-priv-default (gw/dry-run-quote-service gw2 {:service-id "hidden-oracle"
-                                                      :op :plugin.hidden-oracle/eval
-                                                      :current-epoch 500})
-        q-priv-op (gw/dry-run-quote-service gw2 {:service-id "hidden-oracle"
-                                                 :op :plugin.hidden-oracle/eval
-                                                 :current-epoch 500
-                                                 :include-private? true})
+        q-priv-default (pipeline/dry-run-quote-service gw2 {:service-id "hidden-oracle"
+                                                            :op :plugin.hidden-oracle/eval
+                                                            :current-epoch 500})
+        q-priv-op (pipeline/dry-run-quote-service gw2 {:service-id "hidden-oracle"
+                                                       :op :plugin.hidden-oracle/eval
+                                                       :current-epoch 500
+                                                       :include-private? true})
         priv-gate-ok? (and (false? (:ok? q-priv-default))
                            (= :rpc-service-not-registered (:error q-priv-default))
                            (true? (:ok? q-priv-op))
                            (= 42 (get-in q-priv-op [:quote :max-price-ech])))
         ;; 2. Unpaid Mode B :datalog-query fails closed
-        q-dl (gw/dry-run-quote-service gw2 {:service-id "core.datalog"
-                                            :op :datalog-query
-                                            :current-epoch 500})
+        q-dl (pipeline/dry-run-quote-service gw2 {:service-id "core.datalog"
+                                                  :op :datalog-query
+                                                  :current-epoch 500})
         query-payload {:where '[[:e :a :v]] :subnet-id "devnet.bitecho.org"}
         unpaid-res (admit-dl
                     gw2 {:sender (:pubkey caller)
@@ -1197,16 +1199,16 @@
                          :payment nil})
         unpaid-ok? (false? (:ok? unpaid-res))
         ;; 3. Paid Mode B :datalog-query (100 ECH) admission + settlement
-        ca (gw/sign-caller-auth (:privkey caller)
-                                {:channel-id "dac-s15-1"
-                                 :holder (:pubkey caller)
-                                 :recipient-principal nil
-                                 :settlement-mode :burn
-                                 :max-price-ech 100
-                                 :seq 1
-                                 :quote-hash (:quote-hash q-dl)
-                                 :req-id "s15-paid-1"
-                                 :payload-sha256 (gw/canonical-payload-sha256 query-payload)})
+        ca (pipeline/sign-caller-auth (:privkey caller)
+                                      {:channel-id "dac-s15-1"
+                                       :holder (:pubkey caller)
+                                       :recipient-principal nil
+                                       :settlement-mode :burn
+                                       :max-price-ech 100
+                                       :seq 1
+                                       :quote-hash (:quote-hash q-dl)
+                                       :req-id "s15-paid-1"
+                                       :payload-sha256 (rpc-registry/canonical-payload-sha256 query-payload)})
         paid-req {:sender (:pubkey caller)
                   :req-id "s15-paid-1"
                   :payload query-payload
@@ -1246,7 +1248,7 @@
         replay-ok? (and (true? (:ok? retry-res))
                         (true? (:cached? retry-res))
                         (= rcpt (:settlement-receipt retry-res))
-                        (true? (:ok? (gw/verify-settlement-receipt rcpt {:provider-pubkey (:pubkey prov)})))
+                        (true? (:ok? (pipeline/verify-settlement-receipt rcpt {:provider-pubkey (:pubkey prov)})))
                         (= 100 (get-in (:gateway comp-res) [:channel-hwm "dac-s15-1" :spent])))
         ;; 5. Browser :paid-mutation scope isolation (incl. nested payload.payment)
         peer-id (:pubkey prov)

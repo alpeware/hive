@@ -8,6 +8,7 @@
    - Utilization-adaptive pricing (raise >85% util, lower toward marginal cost <40% util)
    - Commercial subnet halt traffic diversion & closed-loop 42B buyer liquidity."
   (:require [bitecho.circles.vault :as vault]
+            [bitecho.economy.account :as account]
             [bitecho.hive.sim.fabric :as fabric]
             [bitecho.hive.sim.market :as market]
             [clojure.test :refer [deftest is testing]]
@@ -285,7 +286,7 @@
           dac-sigs (fabric/sign-multisig-tuple
                     [(get-in fab0 [:light-nodes :founder-simon])
                      (get-in fab0 [:light-nodes :agent-axiom])]
-                    (vault/dac-issue-signing-tuple
+                    (account/dac-issue-signing-tuple
                      (assoc dac-params
                             :network-uri (get-in fab0 [:state :network-uri])
                             :network-genesis-cid (get-in fab0 [:state :network-genesis-cid]))))

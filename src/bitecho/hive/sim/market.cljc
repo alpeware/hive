@@ -851,7 +851,7 @@
                          sig (when holder-node
                                (fabric/sign-canonical-tuple
                                 holder-node
-                                (vault/dac-spend-signing-tuple
+                                (account/dac-spend-signing-tuple
                                  {:network-uri (:network-uri st)
                                   :network-genesis-cid (:network-genesis-cid st)
                                   :dac-id faucet-dac-id

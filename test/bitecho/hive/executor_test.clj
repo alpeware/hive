@@ -3,6 +3,7 @@
    isolated fuel-bounded executor boundary, code-as-CID verification, zero store-write
    authority, `:fuel-exhausted` fail-closed semantics, and deterministic tx trace replay."
   (:require [bitecho.core.executor :as core-exec]
+            [bitecho.economy.puzzle-ops :as puzzle-ops]
             [bitecho.hive.executor :as exec]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
@@ -134,7 +135,7 @@
                                           :state {:counter 0}
                                           :message {:id "m-df" :text "ok"}})
           committed (exec/commit-executor-outcome-map {:counter 0} res)]
-      (is (= core-exec/default-fuel-budget (+ (:fuel-used res) (:fuel-remaining res))))
+      (is (= puzzle-ops/default-max-steps (+ (:fuel-used res) (:fuel-remaining res))))
       (is (true? (:committed? committed)))
       (is (= 1 (get-in committed [:state :counter])))
       (is (= 1 (get-in committed [:state :diagnostics :executor-ok])))))

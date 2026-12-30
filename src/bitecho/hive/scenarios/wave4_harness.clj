@@ -15,6 +15,7 @@
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as schema]
             [clojure.string :as str]))
 
 (defn- make-node
@@ -31,7 +32,7 @@
   "§C Item 7: Every verb in `cli/supported-cli-verbs` must be declared in `cli/command-specs`."
   []
   (let [all-verbs (set cli/supported-cli-verbs)
-        spec-verbs (set (keys cli/command-specs))
+        spec-verbs (set (keys schema/command-specs))
         missing (sort (remove spec-verbs all-verbs))]
     {:item :C7
      :ok? (empty? missing)

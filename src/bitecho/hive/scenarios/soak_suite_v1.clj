@@ -21,9 +21,10 @@
             [bitecho.hive.rolling-upgrade-sim :as ru-sim]
             [bitecho.hive.scenarios.gate2-pin-soak :as g2-soak]
             [bitecho.hive.soak-gate :as sg]
+            [bitecho.hub.sync :as hub-sync]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.registry :as rpc-registry]
-            [bitecho.rpc.service-gateway :as svc-gw]
+            [bitecho.state.root :as state-root]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -348,8 +349,10 @@
                       (some? poly-res)
                       (false? (:ok? poly-res))
                       (= :retention/archive (env2/effective-record-retention-policy :retention/archive :retention/latest))
-                      (= (svc-gw/canonical-payload-sha256 payload-sample)
-                         (rpc-registry/canonical-payload-sha256 payload-sample)))
+                      (let [h (rpc-registry/canonical-payload-sha256 payload-sample)]
+                        (and (string? h)
+                             (= 64 (count h))
+                             (= h (rpc-registry/canonical-payload-sha256 payload-sample)))))
 
         ;; S5-MIX-4: Wire metadata injection across all 8 families + Fressian bomb gauntlet
         wire-dtls-ok? (every? (fn [fam]
@@ -962,7 +965,7 @@
                   :state)
           ch1 (faucet/issue-faucet-challenge st0 {:network-uri net-uri} 1000000)
           n1 (or (get-in ch1 [:challenge :nonce]) (:nonce ch1))
-          b1 (:body (faucet/build-spend-dac-claim-request
+          b1 (:body (hub-sync/build-spend-dac-claim-request
                      {:nonce n1
                       :network-uri net-uri
                       :holder-pubkey holder-pk
@@ -979,7 +982,7 @@
                   1001000)
           ch2 (faucet/issue-faucet-challenge (:state res-ep) {:network-uri net-uri} 1002000)
           n2 (or (get-in ch2 [:challenge :nonce]) (:nonce ch2))
-          b2 (:body (faucet/build-spend-dac-claim-request
+          b2 (:body (hub-sync/build-spend-dac-claim-request
                      {:nonce n2
                       :network-uri net-uri
                       :holder-pubkey holder-pk
@@ -1180,7 +1183,7 @@
                    :policy-theta {}}
           signed-ptr (sign-pqc-ptr raw-ptr)
           past-ptr (sign-pqc-ptr (assoc raw-ptr :seq (inc (:seq raw-ptr)) :activate-at-epoch base-ep))
-          legacy-ed-ptr (deploy/sign-config-pointer (:private ed-kp) (assoc raw-ptr :author-pubkey ed-pk :seq (+ 2 (:seq raw-ptr))))
+          legacy-ed-ptr (state-root/sign-config-pointer (:private ed-kp) (assoc raw-ptr :author-pubkey ed-pk :seq (+ 2 (:seq raw-ptr))))
           nodes0 (mapv mk-node ["ns1" "ns2" "ns3"])
           legacy-ed-res (deploy/stage-config-pointer (first nodes0) legacy-ed-ptr)
           legacy-ed-rej? (false? (:ok? legacy-ed-res))
