@@ -332,7 +332,7 @@
 
 #?(:clj
    (deftest deletion-gate-runner-gc2a-schema-v2-digest-binding-test
-     (testing "Gate G-C2a runner verifies Schema v2 checkpoint digest binds [:durable :bridge/htlc :htlcs] and [:cells] mutations"
+     (testing "Gate G-C2a runner verifies Schema v2/v3 checkpoint digest binds [:durable :bridge/htlc :balances] and [:cells] mutations"
        (let [res (runner/run-s-gc2a-live-active-cutover-probes! {:relays []})]
          (is (true? (:schema-v2-digest-binds-htlc? res)) (pr-str res))))))
 

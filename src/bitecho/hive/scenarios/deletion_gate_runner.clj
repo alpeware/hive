@@ -1230,13 +1230,14 @@
                   {:max-skew 1
                    :require-shadow-read-only? false
                    :allowed-modes #{"active-cutover" "genesis-reserved"}})
-        ;; Verify Schema v2 checkpoint digest responds to [:durable :bridge/htlc :htlcs] and [:cells] mutations
+        ;; Verify Schema v2/v3 checkpoint digest responds to [:durable :bridge/htlc :balances] and [:cells] mutations
+        ;; (BIP-078B burned the legacy [:durable :bridge/htlc :htlcs] map; HTLCs live in [:cells] + htlc-core).
         base-v2 {:epoch 10
                  :schema-version 2
                  :config {:snapshot-schema-version 2}
-                 :durable {:bridge/htlc {:htlcs {"h1" {:amount 100}}}}
+                 :durable {:bridge/htlc {:balances {["alice" :btc] 100}}}
                  :cells {"c1" {:cell-id "c1" :origin :transfer :amount 500}}}
-        htlc-mut (assoc-in base-v2 [:durable :bridge/htlc :htlcs "h1" :amount] 200)
+        htlc-mut (assoc-in base-v2 [:durable :bridge/htlc :balances ["alice" :btc]] 200)
         cell-mut (assoc-in base-v2 [:cells "c1" :amount] 900)
         digest-of (fn [s] (deploy/compute-checkpoint-state-digest s))
         base-dig (digest-of base-v2)
