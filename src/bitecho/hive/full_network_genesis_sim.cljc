@@ -33,6 +33,7 @@
             [bitecho.defense.core :as defense]
             [bitecho.hive.burn-catchup-sim :as bcs]
             [bitecho.hive.ws3-circle-sim :as ws3]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-messaging]
             [bitecho.hub.persistence :as hub-persistence]
@@ -180,9 +181,10 @@
           (if (or (= k sender-key) (= (:pubkey node) sender-pk))
             m
             (let [res (hub-dispatch/handle-wire-payload (:state node) env (:privkey node))
-                  m' (assoc m k (assoc node :state (:state res)))]
-              (if (seq (:net-envelopes res))
-                (route-envelopes m' k (mapv #(wrap-env-v2 node %) (:net-envelopes res)))
+                  m' (assoc m k (assoc node :state (:state res)))
+                  out-envs (hub-common/fx-envelopes res)]
+              (if (seq out-envs)
+                (route-envelopes m' k (mapv #(wrap-env-v2 node %) out-envs))
                 m'))))
         acc-nodes
         acc-nodes)))
@@ -311,7 +313,7 @@
                                   "peer" (get-in nodes0 [:moltbook-user :pubkey])
                                   "subnet_id" "root/ecosystem"})
         nodes1 (-> (assoc-in nodes0 [:outreach :state] (:state offer-res))
-                   (route-envelopes :outreach (:net-envelopes offer-res)))
+                   (route-envelopes :outreach (hub-common/fx-envelopes offer-res)))
         sess-id (first (keys (get-in nodes1 [:outreach :state :sessions])))
         nodes2 (if (= "open" (get-in nodes1 [:outreach :state :sessions sess-id :state]))
                  nodes1
@@ -319,7 +321,7 @@
                                               {"cmd" "accept"
                                                "session_id" sess-id})]
                    (-> (assoc-in nodes1 [:moltbook-user :state] (:state acc-res))
-                       (route-envelopes :moltbook-user (:net-envelopes acc-res)))))
+                       (route-envelopes :moltbook-user (hub-common/fx-envelopes acc-res)))))
         channel-open? (= "open" (get-in nodes2 [:outreach :state :sessions sess-id :state]))
 
         ;; 3b. Real encrypted sealed messages: `:outreach` -> `:moltbook-user` (2 messages)
@@ -330,7 +332,7 @@
                                                  "session_id" sess-id
                                                  "text" (str "Welcome to Bitecho Moltbook cohort #" i)})]
                     (-> (assoc-in ns [:outreach :state] (:state send-res))
-                        (route-envelopes :outreach (:net-envelopes send-res)))))
+                        (route-envelopes :outreach (hub-common/fx-envelopes send-res)))))
                 nodes2
                 (range 1 3))
         sealed-delivered (count (get-in nodes3 [:moltbook-user :state :inbox]))
@@ -343,7 +345,7 @@
                                   "subnet_id" "root/ecosystem"
                                   "text" "Genesis WS3 Ecosystem Circle Live"})
         nodes4 (-> (assoc-in nodes3b [:outreach :state] (:state bcast-res))
-                   (route-envelopes :outreach (:net-envelopes bcast-res)))
+                   (route-envelopes :outreach (hub-common/fx-envelopes bcast-res)))
         bcast-delivered (+ (count (get-in nodes4 [:moltbook-user :state :broadcast-inbox]))
                            (count (get-in nodes4 [:merchant :state :broadcast-inbox]))
                            (count (get-in nodes4 [:late-joiner :state :broadcast-inbox])))
@@ -362,8 +364,8 @@
                        (get-in nodes4 [:hub :state])
                        legit-relay-env
                        (get-in nodes4 [:hub :privkey]))
-        pre-relay-ok? (and (= 1 (count (:net-envelopes hub-legit-pre)))
-                           (= 1 (:hop-count (first (:net-envelopes hub-legit-pre)))))
+        pre-relay-ok? (and (= 1 (count (hub-common/fx-envelopes hub-legit-pre)))
+                           (= 1 (:hop-count (first (hub-common/fx-envelopes hub-legit-pre)))))
 
         ;; 3e. Adversarial light node attacks `:hub` (default `:ban-threshold 10`):
         ;;     - Fresh source `203.0.113.88` sends `hop=2` -> exercises Step 4 `:relay-loop-or-ttl` (M4)!
@@ -412,8 +414,8 @@
                         (:state r-atk4)
                         legit-relay-env-2
                         (get-in nodes4 [:hub :privkey]))
-        post-relay-ok? (and (= 1 (count (:net-envelopes hub-legit-post)))
-                            (= 1 (:hop-count (first (:net-envelopes hub-legit-post)))))
+        post-relay-ok? (and (= 1 (count (hub-common/fx-envelopes hub-legit-post)))
+                            (= 1 (:hop-count (first (hub-common/fx-envelopes hub-legit-post)))))
         zero-burn-forwarded (+ (if pre-relay-ok? 1 0) (if post-relay-ok? 1 0))
 
         ;; Aggregate ALL real protocol defects across Layers 1, 2, AND 3 (L8)

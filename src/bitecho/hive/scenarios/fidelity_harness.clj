@@ -21,6 +21,7 @@
             [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-persistence]
@@ -167,7 +168,7 @@
    Never cheats by synthesizing server actions the node did not emit."
   [full-node sender-pubkey res]
   (let [effects (or (:effects res) [])
-        envs (or (:net-envelopes res) [])]
+        envs (hub-common/fx-envelopes res)]
     (reduce (fn [[fn-st outcomes] eff]
               (case (or (:op eff) (:effect eff))
                 :http/post-directory
@@ -190,7 +191,7 @@
   "Enqueues a signed transfer envelope from `exec-transfer` into `full-node`'s
    unfinalized `:mempool` (simulating 1-epoch BFT finalization lag)."
   [full-node tx-res]
-  (let [tx-env (first (:net-envelopes tx-res))
+  (let [tx-env (first (hub-common/fx-envelopes tx-res))
         inner-ev (or (get-in tx-env [:body :payload :event]) (:event tx-env))
         payload-bytes (or (get-in tx-env [:body :body :payload])
                           (get-in inner-ev [:message :payload]))
@@ -338,16 +339,16 @@
                                               "--capability-type" "storage/blob-pinning"
                                               "--price-echo" "25"
                                               "--burn-floor" "5"])
-        blob (get-in pub-res [:response "blob"])
-        ptr (get-in pub-res [:response "pointer"])
+        blob (hub-common/fx-reply pub-res "blob")
+        ptr (hub-common/fx-reply pub-res "pointer")
         [_fn1 rep-out] (sim-http-put-blob-and-pointer fn0 (:pubkey alpha) blob ptr)
-        ok? (and (true? (get-in pub-res [:response "ok"]))
+        ok? (and (true? (hub-common/fx-reply pub-res "ok"))
                  (true? (:ok? rep-out))
                  (= 200 (:status rep-out)))]
     {:bug :F2
      :class :D-C
      :ok? ok?
-     :evidence {:publish-ok (get-in pub-res [:response "ok"])
+     :evidence {:publish-ok (hub-common/fx-reply pub-res "ok")
                 :replication-outcome rep-out}}))
 
 (defn repro-f3-spend-dac-cli-flags
@@ -365,12 +366,12 @@
                                                "--holder" (:pubkey holder)
                                                "--cap" "5000"
                                                "--allowed-ops" "transfer"])
-        ok? (true? (get-in res [:response "ok"]))]
+        ok? (true? (hub-common/fx-reply res "ok"))]
     {:bug :F3
      :class :D-A
      :ok? ok?
      :evidence {:built-cmd-map cmd-map
-                :response (:response res)}}))
+                :response (hub-common/fx-reply res)}}))
 
 (defn repro-f4-directory-register-cold-lookup
   "F4 (Class D-B/D-C, S3): Alpha runs real CLI argv `directory-register --name ...`.
@@ -398,17 +399,17 @@
                                  r (handle-cmd-v2 beta cmd)]
                              [(assoc beta :state (:state r)) r cmd])
                            (exec-cli-args beta lookup-argv))
-        ok? (and (true? (get-in reg-res [:response "ok"]))
+        ok? (and (true? (hub-common/fx-reply reg-res "ok"))
                  (some? fetched-desc)
-                 (true? (get-in lookup-res [:response "ok"])))]
+                 (true? (hub-common/fx-reply lookup-res "ok")))]
     {:bug :F4
      :class :D-B
      :ok? ok?
-     :evidence {:register-ok (get-in reg-res [:response "ok"])
+     :evidence {:register-ok (hub-common/fx-reply reg-res "ok")
                 :effects-emitted (vec (or (:effects reg-res) []))
-                :envelopes-emitted (count (or (:net-envelopes reg-res) []))
+                :envelopes-emitted (count (hub-common/fx-envelopes reg-res))
                 :server-has-descriptor? (some? fetched-desc)
-                :cold-lookup-error (get-in lookup-res [:response "error"])}}))
+                :cold-lookup-error (hub-common/fx-reply lookup-res "error")}}))
 
 (defn repro-f5-storage-put-text-and-negative-space
   "F5 (Class D-A + Negative Space, S8):
@@ -432,16 +433,16 @@
                                                "--slot" "s20261204-f5-empty"
                                                "--mode" "reset"
                                                "--local-only"])
-        got-data (get-in get-text-res [:response "data"])
-        empty-rejected? (false? (get-in empty-put-res [:response "ok"]))
+        got-data (hub-common/fx-reply get-text-res "data")
+        empty-rejected? (false? (hub-common/fx-reply empty-put-res "ok"))
         ok? (and (= "hello-bip035" got-data)
                  empty-rejected?)]
     {:bug :F5
      :class :D-A
      :ok? ok?
-     :evidence {:text-put-ok (get-in put-text-res [:response "ok"])
+     :evidence {:text-put-ok (hub-common/fx-reply put-text-res "ok")
                 :text-get-data got-data
-                :empty-put-ok (get-in empty-put-res [:response "ok"])
+                :empty-put-ok (hub-common/fx-reply empty-put-res "ok")
                 :empty-put-rejected? empty-rejected?}}))
 
 (defn run-all-red-before-green-probes

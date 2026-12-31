@@ -10,6 +10,7 @@
    - C12: Vector live catch #2 — `plan-pointer-readthrough` plans `/artifact/v1/list` hydration for `capability-list`."
   (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.hub.storage :as hub-storage]
@@ -47,7 +48,7 @@
   []
   (let [{:keys [state privkey]} (make-node "wave4-c8")
         res (hub-dispatch/handle-command state {"cmd" "nonexistent-protocol-verb-v99"} privkey)
-        resp (:response res)
+        resp (hub-common/fx-reply res)
         st' (:state res)
         ft (or (get resp "failure_type") (get-in resp ["detail" "failure_type"]))
         diag-count (long (or (get-in st' [:diagnostics :protocol-mismatch]) 0))]

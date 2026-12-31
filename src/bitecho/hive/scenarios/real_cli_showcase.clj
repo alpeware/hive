@@ -10,6 +10,7 @@
   (:require [bitecho.hive.bounty-market :as bm]
             [bitecho.hive.scenarios.devnet-scenarios :as ds]
             [bitecho.hive.showcase.matrix :as mx]
+            [bitecho.hub.common :as hub-common]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
@@ -308,18 +309,18 @@
                                      "burn_floor" 0
                                      "seq" (long (or cap-seq 1))
                                      "metadata" (pr-str md)})
-        envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id subnet-id)) (:net-envelopes pub-res))
+        envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id subnet-id)) (hub-common/fx-envelopes pub-res))
         [buyer1 drop-info] (ds/deliver-envelopes-filtered buyer-node envs)
         [buyer2 res-wrap] (ds/exec-cmd buyer1
                                        {"cmd" "capability-resolve"
                                         "subnet_id" subnet-id
                                         "capability_id" cap-id
                                         "provider" (:pubkey pub')})
-        _ (when-not (and (true? (get-in pub-res [:response "ok"]))
+        _ (when-not (and (true? (hub-common/fx-reply pub-res "ok"))
                          (zero? (:dropped drop-info)))
             (throw (ex-info "Showcase wire capability publish failed"
-                            {:cap-id cap-id :pub-res (:response pub-res) :drop-info drop-info})))
-        proj (bm/project-resolved-capability db (:response res-wrap)
+                            {:cap-id cap-id :pub-res (hub-common/fx-reply pub-res) :drop-info drop-info})))
+        proj (bm/project-resolved-capability db (hub-common/fx-reply res-wrap)
                                              {:epoch (long epoch)
                                               :timestamp-ms (long ts-ms)
                                               :expected (cond-> {:cap/id cap-id

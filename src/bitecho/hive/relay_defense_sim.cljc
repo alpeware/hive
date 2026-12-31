@@ -11,6 +11,7 @@
             [bitecho.crypto :as crypto]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]))
 
 (defn- make-signed-relay-msg
@@ -293,10 +294,10 @@
                                                   :authenticated? true
                                                   :now-ms 1400})
         diag-rej (get-in r4 [:state :diagnostics :p2p-relay-defense-rejected] 0)
-        hop-fwd (count (:net-envelopes r1))
-        loop-fwd (count (:net-envelopes r2))
+        hop-fwd (count (hub-common/fx-envelopes r1))
+        loop-fwd (count (hub-common/fx-envelopes r2))
         unanch-shed (if (= :relay-pressure-shed (get-in r3 [:defense-decision :reason])) 1 0)
-        auth-drop (if (= 1 (count (:net-envelopes r4))) 0 1)
+        auth-drop (if (= 1 (count (hub-common/fx-envelopes r4))) 0 1)
         cons-drop (if (= :allow (:action dec-cons)) 0 1)]
     {:ok? (and (zero? hop-fwd)
                (zero? loop-fwd)
@@ -304,7 +305,7 @@
                (zero? auth-drop)
                (zero? cons-drop)
                (= 3 diag-rej)
-               (= 1 (:hop-count (first (:net-envelopes r4)))))
+               (= 1 (:hop-count (first (hub-common/fx-envelopes r4)))))
      :hop-exceeded-forwarded hop-fwd
      :self-loop-forwarded loop-fwd
      :unanchored-shed unanch-shed

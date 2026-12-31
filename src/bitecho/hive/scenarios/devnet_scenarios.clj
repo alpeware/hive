@@ -119,7 +119,7 @@
   (reduce (fn [[n evts] env]
             (let [r (hub-dispatch/handle-wire-payload (:state n) env (:privkey n))]
               [(assoc n :state (:state r))
-               (into evts (or (:stdout-events r) []))]))
+               (into evts (hub-common/fx-stdout-events r))]))
           [target-node []]
           envelopes))
 
@@ -181,7 +181,7 @@
                                           "price_echo" 25
                                           "burn_floor" 5
                                           "seq" 1})
-        [beta1 _] (deliver-envelopes-filtered beta (:net-envelopes pub-res))
+        [beta1 _] (deliver-envelopes-filtered beta (hub-common/fx-envelopes pub-res))
         unpack-calls (atom 0)
         [beta2 list-res] (with-redefs [storage/unpack-capability-descriptor
                                        (fn [& _]
@@ -199,11 +199,11 @@
                                            "subnet_id" "bitecho.org/lab-01"
                                            "capability_id" "s20261204-cap-01"
                                            "provider" (:pubkey alpha1)}))
-        subscribed-ok? (and (true? (get-in pub-res [:response "ok"]))
-                            (= 1 (get-in list-res [:response "count"]))
-                            (= "s20261204-cap-01" (get-in list-res [:response "capabilities" 0 "capability_id"]))
-                            (true? (get-in resolve-res [:response "ok"]))
-                            (= "s20261204-cap-01" (get-in resolve-res [:response "descriptor" "capability_id"]))
+        subscribed-ok? (and (true? (hub-common/fx-reply pub-res "ok"))
+                            (= 1 (hub-common/fx-reply list-res "count"))
+                            (= "s20261204-cap-01" (get-in (hub-common/fx-reply list-res) ["capabilities" 0 "capability_id"]))
+                            (true? (hub-common/fx-reply resolve-res "ok"))
+                            (= "s20261204-cap-01" (get-in (hub-common/fx-reply resolve-res) ["descriptor" "capability_id"]))
                             (zero? @unpack-calls))
         ;; Lock 2: subscribe-only visibility on bitecho.org/welcome-01
         welcome-sub "bitecho.org/welcome-01"
@@ -220,7 +220,7 @@
                                                 "price_echo" 0
                                                 "burn_floor" 0
                                                 "seq" 1})
-        w-envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id welcome-sub)) (:net-envelopes wpub-res))
+        w-envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id welcome-sub)) (hub-common/fx-envelopes wpub-res))
         [gamma1 drop-info] (deliver-envelopes-filtered gamma w-envs)
         [gamma2 unsub-list] (exec-cmd gamma1 {"cmd" "capability-list"
                                               "subnet_id" welcome-sub})
@@ -228,11 +228,11 @@
                                                  "subnet_id" welcome-sub
                                                  "capability_id" "sci-invite-kit-v1"
                                                  "provider" (:pubkey wpub1)})
-        unsub-hidden? (and (true? (get-in wpub-res [:response "ok"]))
+        unsub-hidden? (and (true? (hub-common/fx-reply wpub-res "ok"))
                            (= (count w-envs) (:dropped drop-info))
                            (pos? (:dropped drop-info))
-                           (= 0 (get-in unsub-list [:response "count"]))
-                           (false? (get-in unsub-resolve [:response "ok"])))
+                           (= 0 (hub-common/fx-reply unsub-list "count"))
+                           (false? (hub-common/fx-reply unsub-resolve "ok")))
         ;; Gamma subscribes to welcome-01 and receives replicated envelopes -> resolves with 0 re-verify unpacks
         [gamma4 sub-res] (exec-cmd gamma3 {"cmd" "subscribe-subnets"
                                            "subnets" [welcome-sub]})
@@ -252,11 +252,11 @@
                                              "subnet_id" welcome-sub
                                              "capability_id" "sci-invite-kit-v1"
                                              "provider" (:pubkey wpub1)}))
-        post-sub-ok? (and (true? (get-in sub-res [:response "ok"]))
+        post-sub-ok? (and (true? (hub-common/fx-reply sub-res "ok"))
                           (zero? (:dropped post-info))
-                          (= 1 (get-in post-list [:response "count"]))
-                          (true? (get-in post-resolve [:response "ok"]))
-                          (= "sci-invite-kit-v1" (get-in post-resolve [:response "descriptor" "capability_id"]))
+                          (= 1 (hub-common/fx-reply post-list "count"))
+                          (true? (hub-common/fx-reply post-resolve "ok"))
+                          (= "sci-invite-kit-v1" (get-in (hub-common/fx-reply post-resolve) ["descriptor" "capability_id"]))
                           (zero? @post-unpack-calls))
         checks {:s1/subscribed-resolve subscribed-ok?
                 :s1/unsubscribed-hidden unsub-hidden?
@@ -266,14 +266,14 @@
      :name "capability-publish-resolve"
      :ok? ok?
      :checks checks
-     :evidence {:publish-cid (get-in pub-res [:response "cid"])
-                :list-count (get-in list-res [:response "count"])
-                :resolve-ok (get-in resolve-res [:response "ok"])
+     :evidence {:publish-cid (hub-common/fx-reply pub-res "cid")
+                :list-count (hub-common/fx-reply list-res "count")
+                :resolve-ok (hub-common/fx-reply resolve-res "ok")
                 :unpack-reverify-calls @unpack-calls
                 :unsubscribed-dropped (:dropped drop-info)
                 :unsubscribed-diagnostics (:diagnostics drop-info)
-                :unsubscribed-list-count (get-in unsub-list [:response "count"])
-                :post-subscribe-list-count (get-in post-list [:response "count"])}}))
+                :unsubscribed-list-count (hub-common/fx-reply unsub-list "count")
+                :post-subscribe-list-count (hub-common/fx-reply post-list "count")}}))
 
 ;; =============================================================================
 ;; S2: Spend DAC Lifecycle (Allowed Op PASS, Disallowed Op & Post-Revoke FAIL)
@@ -326,22 +326,22 @@
                                             "amount" 100
                                             "nonce" "n-post-rev-1"
                                             "holder_privkey_hex" (:privkey-hex holder)})
-        ok? (and (true? (get-in issue-res [:response "ok"]))
-                 (true? (get-in allow-res [:response "ok"]))
-                 (= 1000 (get-in allow-res [:response "spent"]))
-                 (= 4000 (get-in allow-res [:response "remaining"]))
-                 (false? (get-in disallow-res [:response "ok"]))
-                 (false? (get-in overcap-res [:response "ok"]))
-                 (true? (get-in revoke-res [:response "ok"]))
-                 (false? (get-in post-rev-res [:response "ok"])))]
+        ok? (and (true? (hub-common/fx-reply issue-res "ok"))
+                 (true? (hub-common/fx-reply allow-res "ok"))
+                 (= 1000 (hub-common/fx-reply allow-res "spent"))
+                 (= 4000 (hub-common/fx-reply allow-res "remaining"))
+                 (false? (hub-common/fx-reply disallow-res "ok"))
+                 (false? (hub-common/fx-reply overcap-res "ok"))
+                 (true? (hub-common/fx-reply revoke-res "ok"))
+                 (false? (hub-common/fx-reply post-rev-res "ok")))]
     {:scenario :S2
      :name "spend-dac-lifecycle"
      :ok? ok?
-     :evidence {:issue-ok (get-in issue-res [:response "ok"])
-                :allow-spent (get-in allow-res [:response "spent"])
-                :disallow-error (get-in disallow-res [:response "error"])
-                :overcap-error (get-in overcap-res [:response "error"])
-                :post-revoke-error (get-in post-rev-res [:response "error"])}}))
+     :evidence {:issue-ok (hub-common/fx-reply issue-res "ok")
+                :allow-spent (hub-common/fx-reply allow-res "spent")
+                :disallow-error (hub-common/fx-reply disallow-res "error")
+                :overcap-error (hub-common/fx-reply overcap-res "error")
+                :post-revoke-error (hub-common/fx-reply post-rev-res "error")}}))
 
 ;; =============================================================================
 ;; S3: Directory Register + Cold Lookup & Verify
@@ -358,7 +358,7 @@
         [_ reg-res] (exec-cmd alpha {"cmd" "directory-register"
                                      "nickname" "s20261204-vec-nick"
                                      "domain" "bitecho.org"})
-        pop-map (get-in reg-res [:response "pop"])
+        pop-map (hub-common/fx-reply reg-res "pop")
         ;; Directory authority verifies PoP and signs descriptor
         pop-kw {:domain (get pop-map "domain")
                 :nickname (get pop-map "nickname")
@@ -378,19 +378,19 @@
         [_ verify-res] (exec-cmd beta2 {"cmd" "directory-verify"
                                         "nickname" "s20261204-vec-nick"
                                         "descriptor" signed-desc})
-        ok? (and (true? (get-in reg-res [:response "ok"]))
-                 (false? (get-in miss-res [:response "ok"]))
-                 (= "directory-entry-not-found" (get-in miss-res [:response "error"]))
-                 (true? (get-in lookup-res [:response "ok"]))
-                 (= (:pubkey alpha) (:pubkey (get-in lookup-res [:response "descriptor"])))
-                 (true? (get-in verify-res [:response "ok"])))]
+        ok? (and (true? (hub-common/fx-reply reg-res "ok"))
+                 (false? (hub-common/fx-reply miss-res "ok"))
+                 (= "directory-entry-not-found" (hub-common/fx-reply miss-res "error"))
+                 (true? (hub-common/fx-reply lookup-res "ok"))
+                 (= (:pubkey alpha) (:pubkey (hub-common/fx-reply lookup-res "descriptor")))
+                 (true? (hub-common/fx-reply verify-res "ok")))]
     {:scenario :S3
      :name "directory-register-cold-lookup"
      :ok? ok?
-     :evidence {:uri (get-in reg-res [:response "uri"])
-                :cold-miss-error (get-in miss-res [:response "error"])
-                :lookup-ok (get-in lookup-res [:response "ok"])
-                :verify-ok (get-in verify-res [:response "ok"])}}))
+     :evidence {:uri (hub-common/fx-reply reg-res "uri")
+                :cold-miss-error (hub-common/fx-reply miss-res "error")
+                :lookup-ok (hub-common/fx-reply lookup-res "ok")
+                :verify-ok (hub-common/fx-reply verify-res "ok")}}))
 
 ;; =============================================================================
 ;; S4: Plain ECH Transfers & Finalized Accounting Conservation
@@ -408,7 +408,7 @@
                                     "receiver" (:pubkey beta)
                                     "amount" amt
                                     "burn" burn-fee})
-        tx-env (first (:net-envelopes tx-res))
+        tx-env (first (hub-common/fx-envelopes tx-res))
         tx-obj (extract-transfer-from-envelope tx-env)
         sender-key (:sender tx-obj)
         ledger0 {sender-key {:balance 50000 :seq 0 :deps []}
@@ -416,7 +416,7 @@
         ledger1 (account/apply-transfer ledger0 tx-obj)
         a-bal (get-in ledger1 [sender-key :balance])
         b-bal (get-in ledger1 [(:pubkey beta) :balance])
-        ok? (and (true? (get-in tx-res [:response "ok"]))
+        ok? (and (true? (hub-common/fx-reply tx-res "ok"))
                  (some? tx-env)
                  (= a-bal (- 50000 amt))
                  (= b-bal (+ 10000 amt))
@@ -424,7 +424,7 @@
     {:scenario :S4
      :name "transfers"
      :ok? ok?
-     :evidence {:tx-ok (get-in tx-res [:response "ok"])
+     :evidence {:tx-ok (hub-common/fx-reply tx-res "ok")
                 :alpha-after a-bal
                 :beta-after b-bal
                 :burned burn-fee}}))
@@ -443,7 +443,7 @@
         puzzle-src "(if (= (:secret solution) \"bitecho-42\") [{:type :release :receiver (:receiver env) :amount (:amount env)}] [])"
         [payer1 hash-res] (exec-cmd payer {"cmd" "puzzle-hash"
                                            "puzzle_source" puzzle-src})
-        p-hash (get-in hash-res [:response "puzzle_hash"])
+        p-hash (hub-common/fx-reply hash-res "puzzle_hash")
         [payer2 good-eval] (exec-cmd payer1 {"cmd" "puzzle-eval"
                                              "puzzle_source" puzzle-src
                                              "solution" "{:secret \"bitecho-42\"}"
@@ -461,26 +461,26 @@
                                             "amount" 2500
                                             "puzzle_hash" p-hash
                                             "timeout_epoch" 200})
-        intent-id (or (get-in lock-res [:response "intent_id"])
-                      (get-in lock-res [:response "escrow_id"]))
+        intent-id (or (hub-common/fx-reply lock-res "intent_id")
+                      (hub-common/fx-reply lock-res "escrow_id"))
         [_ settle-res] (exec-cmd payer4 {"cmd" "release-intent"
                                          "intent_id" intent-id
                                          "puzzle_source" puzzle-src
                                          "solution" "{:secret \"bitecho-42\"}"})
-        ok? (and (true? (get-in hash-res [:response "ok"]))
+        ok? (and (true? (hub-common/fx-reply hash-res "ok"))
                  (= 64 (count p-hash))
-                 (true? (get-in good-eval [:response "valid"]))
-                 (false? (get-in bad-eval [:response "valid"]))
-                 (true? (get-in lock-res [:response "ok"]))
-                 (true? (get-in settle-res [:response "ok"])))]
+                 (true? (hub-common/fx-reply good-eval "valid"))
+                 (false? (hub-common/fx-reply bad-eval "valid"))
+                 (true? (hub-common/fx-reply lock-res "ok"))
+                 (true? (hub-common/fx-reply settle-res "ok")))]
     {:scenario :S5
      :name "sci-puzzles"
      :ok? ok?
      :evidence {:puzzle-hash p-hash
-                :good-valid (get-in good-eval [:response "valid"])
-                :bad-valid (get-in bad-eval [:response "valid"])
-                :lock-ok (get-in lock-res [:response "ok"])
-                :settle-ok (get-in settle-res [:response "ok"])}}))
+                :good-valid (hub-common/fx-reply good-eval "valid")
+                :bad-valid (hub-common/fx-reply bad-eval "valid")
+                :lock-ok (hub-common/fx-reply lock-res "ok")
+                :settle-ok (hub-common/fx-reply settle-res "ok")}}))
 
 ;; =============================================================================
 ;; S6: Subcircles (Child Subnet Anchor + Lock 1 ns1 ACL Parity + Isolation)
@@ -493,9 +493,9 @@
   [anchor-res _parent-sub infra-policy parent-auth-pubkey sender-pubkey & [put-blob-dac]]
   (let [effs (or (:effects anchor-res) [])
         blob (or (:blob (first (filter #(= :put-blob (:type %)) effs)))
-                 (get-in anchor-res [:response "anchor" :blob]))
+                 (get-in (hub-common/fx-reply anchor-res) ["anchor" :blob]))
         ptr (or (:pointer (first (filter #(= :publish-pointer (:type %)) effs)))
-                (get-in anchor-res [:response "anchor" :pointer]))
+                (get-in (hub-common/fx-reply anchor-res) ["anchor" :pointer]))
         inst0 (:instance (subnet/init-subnet-instance infra-policy {:node-id parent-auth-pubkey
                                                                     :all-nodes #{parent-auth-pubkey}}))]
     (if (and ptr blob inst0)
@@ -573,20 +573,20 @@
                                          "subnet_id" child-sub
                                          "text" "s20261204-child-zero-burn-rejected"
                                          "burn" 0})
-        zero-burn-rejected? (and (false? (get-in zero-burn-res [:response "ok"]))
-                                 (= "burn-below-floor" (get-in zero-burn-res [:response "error"])))
+        zero-burn-rejected? (and (false? (hub-common/fx-reply zero-burn-res "ok"))
+                                 (= "burn-below-floor" (hub-common/fx-reply zero-burn-res "error")))
         [_ bcast-res] (exec-cmd pa1 {"cmd" "broadcast"
                                      "subnet_id" child-sub
                                      "text" "s20261204-child-only-secret"
                                      "burn" 100})
-        [child-b1 _] (deliver-envelopes child-b (:net-envelopes bcast-res))
-        [parent1 _] (deliver-envelopes parent-only (:net-envelopes bcast-res))
+        [child-b1 _] (deliver-envelopes child-b (hub-common/fx-envelopes bcast-res))
+        [parent1 _] (deliver-envelopes parent-only (hub-common/fx-envelopes bcast-res))
         [_ child-inbox] (exec-cmd child-b1 {"cmd" "inbox" "subnet_id" child-sub "peek" true})
         [_ parent-inbox] (exec-cmd parent1 {"cmd" "inbox" "subnet_id" parent-sub "peek" true})
-        child-msgs (or (get-in child-inbox [:response "broadcasts"])
-                       (get-in child-inbox [:response "messages"]) [])
-        parent-msgs (or (get-in parent-inbox [:response "broadcasts"])
-                        (get-in parent-inbox [:response "messages"]) [])
+        child-msgs (or (hub-common/fx-reply child-inbox "broadcasts")
+                       (hub-common/fx-reply child-inbox "messages") [])
+        parent-msgs (or (hub-common/fx-reply parent-inbox "broadcasts")
+                        (hub-common/fx-reply parent-inbox "messages") [])
         dropped-count (long (or (get-in (:state parent1) [:diagnostics :subnet-mismatch-dropped]) 0))
         isolation-ok? (and zero-burn-rejected?
                            (= 1 (count child-msgs))
@@ -624,20 +624,20 @@
                                             "callee" (:pubkey beta)
                                             "price" 10
                                             "burn" 100})
-        sid (get-in offer-res [:response "session_id"])
-        [beta1 _] (deliver-envelopes beta (:net-envelopes offer-res))
+        sid (hub-common/fx-reply offer-res "session_id")
+        [beta1 _] (deliver-envelopes beta (hub-common/fx-envelopes offer-res))
         [beta2 accept-res] (exec-cmd beta1 {"cmd" "accept"
                                             "session_id" sid})
-        [alpha2 _] (deliver-envelopes alpha1 (:net-envelopes accept-res))
+        [alpha2 _] (deliver-envelopes alpha1 (hub-common/fx-envelopes accept-res))
         ;; 2. P2P offer (with UDP + HTTPS relay candidate) -> P2P answer -> connected
         [alpha3 p2p-off] (exec-cmd alpha2 {"cmd" "p2p-offer"
                                            "session_id" sid
                                            "candidates" "a=candidate:1 1 udp 2122260223 192.0.2.1 5042 typ host\na=candidate:2 1 tcp 1015021823 35.212.172.159 443 typ relay"})
-        [beta3 _] (deliver-envelopes beta2 (:net-envelopes p2p-off))
+        [beta3 _] (deliver-envelopes beta2 (hub-common/fx-envelopes p2p-off))
         [beta4 p2p-ans] (exec-cmd beta3 {"cmd" "p2p-answer"
                                          "session_id" sid
                                          "candidates" "a=candidate:1 1 udp 2122260223 198.51.100.2 5043 typ host"})
-        [alpha4 _] (deliver-envelopes alpha3 (:net-envelopes p2p-ans))
+        [alpha4 _] (deliver-envelopes alpha3 (hub-common/fx-envelopes p2p-ans))
         [alpha5 _] (exec-cmd alpha4 {"cmd" "p2p-channel-state" "session_id" sid "connected" true})
         [beta5 _] (exec-cmd beta4 {"cmd" "p2p-channel-state" "session_id" sid "connected" true})
         ;; 3. Zero-burn P2P send #1
@@ -645,7 +645,7 @@
                                          "session_id" sid
                                          "text" "s20261204-p2p-msg-1"
                                          "burn" 0})
-        [beta6 _] (deliver-envelopes beta5 (:net-envelopes send1))
+        [beta6 _] (deliver-envelopes beta5 (hub-common/fx-envelopes send1))
         ;; 4. Simulate drop -> re-establish -> send #2
         [alpha7 drop-res] (exec-cmd alpha6 {"cmd" "p2p-channel-state" "session_id" sid "connected" false "error" "ice-disconnected"})
         [alpha8 re-res] (exec-cmd alpha7 {"cmd" "p2p-channel-state" "session_id" sid "connected" true})
@@ -653,17 +653,17 @@
                                     "session_id" sid
                                     "text" "s20261204-p2p-msg-2"
                                     "burn" 0})
-        [beta7 _] (deliver-envelopes beta6 (:net-envelopes send2))
+        [beta7 _] (deliver-envelopes beta6 (hub-common/fx-envelopes send2))
         [_ inbox-res] (exec-cmd beta7 {"cmd" "inbox" "peek" true})
-        texts (mapv #(or (get % "text") (:text %)) (get-in inbox-res [:response "messages"]))
-        ok? (and (true? (get-in offer-res [:response "ok"]))
-                 (true? (get-in accept-res [:response "ok"]))
-                 (true? (get-in p2p-off [:response "ok"]))
-                 (true? (get-in p2p-ans [:response "ok"]))
-                 (true? (get-in send1 [:response "ok"]))
-                 (true? (get-in drop-res [:response "ok"]))
-                 (true? (get-in re-res [:response "ok"]))
-                 (true? (get-in send2 [:response "ok"]))
+        texts (mapv #(or (get % "text") (:text %)) (hub-common/fx-reply inbox-res "messages"))
+        ok? (and (true? (hub-common/fx-reply offer-res "ok"))
+                 (true? (hub-common/fx-reply accept-res "ok"))
+                 (true? (hub-common/fx-reply p2p-off "ok"))
+                 (true? (hub-common/fx-reply p2p-ans "ok"))
+                 (true? (hub-common/fx-reply send1 "ok"))
+                 (true? (hub-common/fx-reply drop-res "ok"))
+                 (true? (hub-common/fx-reply re-res "ok"))
+                 (true? (hub-common/fx-reply send2 "ok"))
                  (= ["s20261204-p2p-msg-1" "s20261204-p2p-msg-2"] texts))]
     {:scenario :S7
      :name "p2p-connections"
@@ -699,14 +699,14 @@
                  :path-acl [{:pattern "storage/*"
                              :principal {:type :pubkey :pubkey (:pubkey alpha)}}]}
         val-res (reduce (fn [v-st r]
-                          (let [blob (get-in r [:response "blob"])
-                                ptr (get-in r [:response "pointer"])
+                          (let [blob (hub-common/fx-reply r "blob")
+                                ptr (hub-common/fx-reply r "pointer")
                                 v1 (update v-st :blobs #(or (:state (data/put-blob % blob)) (data/put-blob % blob)))
                                 ap (data/apply-pointer v1 ptr val-ctx)]
                             (if (:ok? ap) (:state ap) (reduced ap))))
                         (data/init-data-state)
                         [r1 r2 r3 r4])
-        p4 (get-in r4 [:response "pointer"])
+        p4 (hub-common/fx-reply r4 "pointer")
         val-chain (:chain-cids (record/state-chain-info val-res (or (:pointer/subnet p4) sub) (:pointer/path p4)))
         ;; 3. Cold-restart read-back (strip volatile caches via encode/decode, re-attach Tier-2 disk blobs)
         disk-blobs (:storage-blobs (:state a4))
@@ -720,39 +720,39 @@
         cold-a (assoc a4 :state decoded-st)
         [_ cold-get] (exec-cmd cold-a {"cmd" "storage-get" "subnet_id" sub "slot" slot})
         ;; 4. Cross-node replicated read on Beta (delivering all 4 wire envelopes)
-        all-envs (vec (mapcat :net-envelopes [r1 r2 r3 r4]))
+        all-envs (vec (mapcat hub-common/fx-envelopes [r1 r2 r3 r4]))
         [beta1 _] (deliver-envelopes beta all-envs)
-        beta-ptr (record/state-resolve-pointer (:state beta1) sub (get-in r4 [:response "path"]))
+        beta-ptr (record/state-resolve-pointer (:state beta1) sub (hub-common/fx-reply r4 "path"))
         ;; 5. Auto-compaction trigger (rewrite 100% of payload so delta >= 0.75 * full -> emits :full)
         d-big {:completely-replaced (vec (for [i (range 40)] {:k i :v (str "new-payload-" i "-" (* i i))}))}
         [_ r-auto] (exec-cmd a4 {"cmd" "storage-put" "subnet_id" sub "slot" slot "mode" "auto" "local_only" true "data" d-big})
         ;; 6. BIP-034 read index check on cold state
         indexed-stor (ridx/query-pointers (:read-index decoded-st) {:kind :storage :subnet sub})
-        ok? (and (= "full" (get-in r1 [:response "mode"]))
-                 (= "delta" (get-in r2 [:response "mode"]))
-                 (= "delta" (get-in r3 [:response "mode"]))
-                 (= "delta" (get-in r4 [:response "mode"]))
+        ok? (and (= "full" (hub-common/fx-reply r1 "mode"))
+                 (= "delta" (hub-common/fx-reply r2 "mode"))
+                 (= "delta" (hub-common/fx-reply r3 "mode"))
+                 (= "delta" (hub-common/fx-reply r4 "mode"))
                  (= 4 (count val-chain))
                  (not (contains? decoded-raw :storage-read-cache))
                  (not (contains? decoded-raw :read-index))
-                 (true? (get-in cold-get [:response "ok"]))
-                 (= d3 (get-in cold-get [:response "data"]))
+                 (true? (hub-common/fx-reply cold-get "ok"))
+                 (= d3 (hub-common/fx-reply cold-get "data"))
                  (some? beta-ptr)
                  (= 4 (:pointer/seq beta-ptr))
-                 (= "full" (get-in r-auto [:response "mode"]))
+                 (= "full" (hub-common/fx-reply r-auto "mode"))
                  (= 1 (count indexed-stor))
                  (= :delta (:pointer/mode (first indexed-stor)))
                  (= 3 (:pointer/chain-depth (first indexed-stor))))]
     {:scenario :S8
      :name "bip035-delta-chain-full-depth"
      :ok? ok?
-     :evidence {:modes [(get-in r1 [:response "mode"])
-                        (get-in r2 [:response "mode"])
-                        (get-in r3 [:response "mode"])
-                        (get-in r4 [:response "mode"])
-                        (get-in r-auto [:response "mode"])]
+     :evidence {:modes [(hub-common/fx-reply r1 "mode")
+                        (hub-common/fx-reply r2 "mode")
+                        (hub-common/fx-reply r3 "mode")
+                        (hub-common/fx-reply r4 "mode")
+                        (hub-common/fx-reply r-auto "mode")]
                 :validator-chain-len (count val-chain)
-                :cold-read-ok (get-in cold-get [:response "ok"])
+                :cold-read-ok (hub-common/fx-reply cold-get "ok")
                 :beta-replicated-seq (:pointer/seq beta-ptr)
                 :datalog-depth (:pointer/chain-depth (first indexed-stor))}}))
 
@@ -776,16 +776,16 @@
                                      "path" "lab/s20261204-art.txt"
                                      "hex" payload-hex
                                      "seq" 1})
-        cid (get-in put-res [:response "cid"])
-        [beta1 _] (deliver-envelopes beta (:net-envelopes put-res))
+        cid (hub-common/fx-reply put-res "cid")
+        [beta1 _] (deliver-envelopes beta (hub-common/fx-envelopes put-res))
         [_ get-res] (exec-cmd beta1 {"cmd" "artifact-get"
                                      "subnet_id" "bitecho.org/dev"
                                      "path" "lab/s20261204-art.txt"})
-        got-cid (get-in get-res [:response "cid"])
-        got-hex (get-in get-res [:response "data_hex"])
-        roundtrip-ok? (and (true? (get-in put-res [:response "ok"]))
+        got-cid (hub-common/fx-reply get-res "cid")
+        got-hex (hub-common/fx-reply get-res "data_hex")
+        roundtrip-ok? (and (true? (hub-common/fx-reply put-res "ok"))
                            (= 64 (count cid))
-                           (true? (get-in get-res [:response "ok"]))
+                           (true? (hub-common/fx-reply get-res "ok"))
                            (= cid got-cid)
                            (= payload-hex got-hex))
         ;; #8 real 2-phase commit-artifact-put-outcome burn parity probe (no stubs)
@@ -801,8 +801,8 @@
                  (hub-dispatch/commit-artifact-put-compat (:state alpha)
                                                           (or (:publish-intent prep) (:prepared prep) prep)
                                                           {:ok? true :confirmed-replicas ["ns1"]}))
-        reported-burn (long (or (get-in commit [:response "burn"]) 0))
-        debit-envs (or (:net-envelopes commit) [])
+        reported-burn (long (or (hub-common/fx-reply commit "burn") 0))
+        debit-envs (or (hub-common/fx-envelopes commit) [])
         burn-envelope-ok? (and (true? (:ok? commit))
                                (or (zero? reported-burn)
                                    (boolean (seq debit-envs))))
@@ -840,13 +840,13 @@
                                            "subnet_id" "bitecho.org/lab-01"
                                            "text" "s20261204-bcast-zero-burn-rejected"
                                            "burn" 0})
-        zero-burn-rejected? (and (false? (get-in zero-burn-res [:response "ok"]))
-                                 (= "burn-below-floor" (get-in zero-burn-res [:response "error"])))
+        zero-burn-rejected? (and (false? (hub-common/fx-reply zero-burn-res "ok"))
+                                 (= "burn-below-floor" (hub-common/fx-reply zero-burn-res "error")))
         [_ bcast-res] (exec-cmd alpha {"cmd" "broadcast"
                                        "subnet_id" "bitecho.org/lab-01"
                                        "text" "s20261204-bcast-01"
                                        "burn" 100})
-        envs (:net-envelopes bcast-res)
+        envs (hub-common/fx-envelopes bcast-res)
         [beta1 _] (deliver-envelopes beta envs)
         [gamma1 _] (deliver-envelopes gamma envs)
         [delta1 _] (deliver-envelopes delta envs)
@@ -854,12 +854,12 @@
         [_ g-in] (exec-cmd gamma1 {"cmd" "inbox" "subnet_id" "bitecho.org/lab-01" "peek" true})
         [_ d-in] (exec-cmd delta1 {"cmd" "inbox" "subnet_id" "bitecho.org/lab-01" "peek" true})
         extract-text #(or (get % "text") (:text %))
-        b-texts (mapv extract-text (get-in b-in [:response "broadcasts"]))
-        g-texts (mapv extract-text (get-in g-in [:response "broadcasts"]))
-        d-texts (mapv extract-text (get-in d-in [:response "broadcasts"]))
+        b-texts (mapv extract-text (hub-common/fx-reply b-in "broadcasts"))
+        g-texts (mapv extract-text (hub-common/fx-reply g-in "broadcasts"))
+        d-texts (mapv extract-text (hub-common/fx-reply d-in "broadcasts"))
         d-dropped (long (or (get-in (:state delta1) [:diagnostics :subnet-mismatch-dropped]) 0))
         ok? (and zero-burn-rejected?
-                 (true? (get-in bcast-res [:response "ok"]))
+                 (true? (hub-common/fx-reply bcast-res "ok"))
                  (= ["s20261204-bcast-01"] b-texts)
                  (= ["s20261204-bcast-01"] g-texts)
                  (empty? d-texts)
@@ -897,26 +897,26 @@
                                                        :revoked-epoch 10})
         [agent1 attach-res] (exec-cmd agent {"cmd" "dac-attach" "dac" valid-dac})
         [agent2 revoke-res] (exec-cmd agent1 {"cmd" "dac-revoke" "revocation" revocation})
-        attach-revoke-ok? (and (true? (get-in attach-res [:response "ok"]))
-                               (true? (get-in revoke-res [:response "ok"])))
+        attach-revoke-ok? (and (true? (hub-common/fx-reply attach-res "ok"))
+                               (true? (hub-common/fx-reply revoke-res "ok")))
         ;; --dac-file (parsed map) spend-DAC rejection
         [agent3 file-res] (exec-cmd agent2 {"cmd" "dac-attach"
                                             "dac" {"type" "spend-dac"
                                                    "dac_id" "probe-20"
                                                    "cap" 100}})
-        dac-file-ok? (and (false? (get-in file-res [:response "ok"]))
-                          (= "wrong-dac-schema-use-spend-dac" (get-in file-res [:response "error"])))
+        dac-file-ok? (and (false? (hub-common/fx-reply file-res "ok"))
+                          (= "wrong-dac-schema-use-spend-dac" (hub-common/fx-reply file-res "error")))
         ;; Inline --dac JSON parsed via real CLI `cli/build-cmd-map`
         inline-cmd (cli/build-cmd-map "dac-attach"
                                       ["--dac" "{\"type\":\"spend-dac\",\"dac_id\":\"probe-20\",\"cap\":100}"])
         [agent4 inline-res] (exec-cmd agent3 inline-cmd)
-        inline-ok? (and (false? (get-in inline-res [:response "ok"]))
-                        (= "wrong-dac-schema-use-spend-dac" (get-in inline-res [:response "error"])))
+        inline-ok? (and (false? (hub-common/fx-reply inline-res "ok"))
+                        (= "wrong-dac-schema-use-spend-dac" (hub-common/fx-reply inline-res "error")))
         ;; Malformed inline --dac via real CLI `cli/build-cmd-map`
         malformed-cmd (cli/build-cmd-map "dac-attach" ["--dac" "not-json-or-edn{"])
         [_ malformed-res] (exec-cmd agent4 malformed-cmd)
-        malformed-ok? (and (false? (get-in malformed-res [:response "ok"]))
-                           (= "malformed-dac" (get-in malformed-res [:response "error"])))
+        malformed-ok? (and (false? (hub-common/fx-reply malformed-res "ok"))
+                           (= "malformed-dac" (hub-common/fx-reply malformed-res "error")))
         checks {:s11/attach-revoke attach-revoke-ok?
                 :s11/dac-file-wrong-schema dac-file-ok?
                 :s11/inline-dac-wrong-schema inline-ok?
@@ -926,11 +926,11 @@
      :name "anchoring-dac-access-gate"
      :ok? ok?
      :checks checks
-     :evidence {:attach-ok (get-in attach-res [:response "ok"])
-                :revoke-ok (get-in revoke-res [:response "ok"])
-                :dac-file-error (get-in file-res [:response "error"])
-                :inline-dac-error (get-in inline-res [:response "error"])
-                :malformed-error (get-in malformed-res [:response "error"])}}))
+     :evidence {:attach-ok (hub-common/fx-reply attach-res "ok")
+                :revoke-ok (hub-common/fx-reply revoke-res "ok")
+                :dac-file-error (hub-common/fx-reply file-res "error")
+                :inline-dac-error (hub-common/fx-reply inline-res "error")
+                :malformed-error (hub-common/fx-reply malformed-res "error")}}))
 
 ;; =============================================================================
 ;; S12: Welcome-01 Greeter / Newcomer Onboarding (#17 — Exploratory)
@@ -956,18 +956,18 @@
                                           "subnet_id" welcome-sub
                                           "text" "Welcome to bitecho.org/welcome-01!"
                                           "burn" 0})
-        [nc2 deliver-info] (deliver-envelopes-filtered nc1 (:net-envelopes bcast-res))
+        [nc2 deliver-info] (deliver-envelopes-filtered nc1 (hub-common/fx-envelopes bcast-res))
         [nc3 nc-inbox] (exec-cmd nc2 {"cmd" "inbox" "subnet_id" welcome-sub "peek" true})
         puzzle-src "(if (= (:secret solution) \"welcome-01\") [{:type :release :receiver (:receiver env) :amount (:amount env)}] [])"
         [g2 hash-res] (exec-cmd g1 {"cmd" "puzzle-hash" "puzzle_source" puzzle-src})
-        p-hash (get-in hash-res [:response "puzzle_hash"])
+        p-hash (hub-common/fx-reply hash-res "puzzle_hash")
         [g3 lock-res] (exec-cmd g2 {"cmd" "lock-intent"
                                     "receiver" (:pubkey nc3)
                                     "amount" 500
                                     "puzzle_hash" p-hash
                                     "timeout_epoch" 200})
-        intent-id (or (get-in lock-res [:response "intent_id"])
-                      (get-in lock-res [:response "escrow_id"]))
+        intent-id (or (hub-common/fx-reply lock-res "intent_id")
+                      (hub-common/fx-reply lock-res "escrow_id"))
         [nc4 eval-res] (exec-cmd nc3 {"cmd" "puzzle-eval"
                                       "puzzle_source" puzzle-src
                                       "solution" "{:secret \"welcome-01\"}"
@@ -985,16 +985,16 @@
                                      "subnet_id" welcome-sub
                                      "text" "Hello greeter, invite claimed!"
                                      "burn" 0})
-        bcasts (get-in nc-inbox [:response "broadcasts"])
-        ok? (and (true? (get-in sub-res [:response "ok"]))
-                 (true? (get-in bcast-res [:response "ok"]))
+        bcasts (hub-common/fx-reply nc-inbox "broadcasts")
+        ok? (and (true? (hub-common/fx-reply sub-res "ok"))
+                 (true? (hub-common/fx-reply bcast-res "ok"))
                  (zero? (:dropped deliver-info))
                  (= 1 (count bcasts))
-                 (true? (get-in lock-res [:response "ok"]))
-                 (true? (get-in eval-res [:response "valid"]))
-                 (true? (get-in rel-res [:response "ok"]))
-                 (true? (get-in pet-res [:response "ok"]))
-                 (true? (get-in reply-res [:response "ok"])))]
+                 (true? (hub-common/fx-reply lock-res "ok"))
+                 (true? (hub-common/fx-reply eval-res "valid"))
+                 (true? (hub-common/fx-reply rel-res "ok"))
+                 (true? (hub-common/fx-reply pet-res "ok"))
+                 (true? (hub-common/fx-reply reply-res "ok")))]
     {:scenario :S12
      :name "welcome-greeter-onboarding"
      :exploratory? true
@@ -1002,10 +1002,10 @@
      :checks {:s12/onboarding-roundtrip ok?}
      :evidence {:welcome-received (count bcasts)
                 :intent-id intent-id
-                :puzzle-valid (get-in eval-res [:response "valid"])
-                :release-ok (get-in rel-res [:response "ok"])
-                :petname-ok (get-in pet-res [:response "ok"])
-                :reply-ok (get-in reply-res [:response "ok"])}}))
+                :puzzle-valid (hub-common/fx-reply eval-res "valid")
+                :release-ok (hub-common/fx-reply rel-res "ok")
+                :petname-ok (hub-common/fx-reply pet-res "ok")
+                :reply-ok (hub-common/fx-reply reply-res "ok")}}))
 
 ;; =============================================================================
 ;; S13: Governance BIP Hydration (#14 — bip/* artifact -> bip-status ok:true)
@@ -1049,23 +1049,23 @@
         ok? (and (true? (:needed? plan))
                  (= :bip (:kind plan))
                  (true? (:ok? hyd))
-                 (true? (get-in hyd-status [:response "ok"]))
-                 (= (:blob/cid blob) (get-in hyd-status [:response "cid"]))
-                 (true? (get-in put-res [:response "ok"]))
-                 (true? (get-in status-res [:response "ok"]))
-                 (= "BIP-039" (get-in status-res [:response "bip_id"]))
-                 (= (get-in put-res [:response "cid"])
-                    (get-in status-res [:response "cid"])))]
+                 (true? (hub-common/fx-reply hyd-status "ok"))
+                 (= (:blob/cid blob) (hub-common/fx-reply hyd-status "cid"))
+                 (true? (hub-common/fx-reply put-res "ok"))
+                 (true? (hub-common/fx-reply status-res "ok"))
+                 (= "BIP-039" (hub-common/fx-reply status-res "bip_id"))
+                 (= (hub-common/fx-reply put-res "cid")
+                    (hub-common/fx-reply status-res "cid")))]
     {:scenario :S13
      :name "governance-bip-hydration"
      :ok? ok?
      :checks {:s13/bip-hydration ok?}
      :evidence {:readthrough-needed (:needed? plan)
                 :hydrate-ok (:ok? hyd)
-                :hydrate-status-ok (get-in hyd-status [:response "ok"])
-                :put-cid (get-in put-res [:response "cid"])
-                :status-ok (get-in status-res [:response "ok"])
-                :status-cid (get-in status-res [:response "cid"])}}))
+                :hydrate-status-ok (hub-common/fx-reply hyd-status "ok")
+                :put-cid (hub-common/fx-reply put-res "cid")
+                :status-ok (hub-common/fx-reply status-res "ok")
+                :status-cid (hub-common/fx-reply status-res "cid")}}))
 
 ;; =============================================================================
 ;; S14: Portability Export / Import State (#21 — real cli/parse-cli-command)
@@ -1081,8 +1081,8 @@
         [src1 _] (exec-cmd src {"cmd" "petname-set" "petname" "nexus" "pubkey" (:pubkey peer)})
         exp-parsed (cli/parse-cli-command "export-state")
         [_ exp-res] (exec-cmd src1 (:cmd-map exp-parsed))
-        snap-hex (get-in exp-res [:response "state_hex"])
-        sha (get-in exp-res [:response "sha256"])
+        snap-hex (hub-common/fx-reply exp-res "state_hex")
+        sha (hub-common/fx-reply exp-res "sha256")
         fresh (make-in-memory-node :port-fresh {:seed "s14-fresh" :epoch 0})
         imp-parsed (cli/parse-cli-command (str "import-state --state-hex " snap-hex " --sha256 " sha))
         [fresh1 imp-res] (exec-cmd fresh (:cmd-map imp-parsed))
@@ -1093,14 +1093,14 @@
                                      "sha256" "0000000000000000000000000000000000000000000000000000000000000000"})
         roundtrip-ok? (and (true? (:ok? exp-parsed))
                            (true? (:ok? imp-parsed))
-                           (true? (get-in exp-res [:response "ok"]))
-                           (true? (get-in imp-res [:response "ok"]))
+                           (true? (hub-common/fx-reply exp-res "ok"))
+                           (true? (hub-common/fx-reply imp-res "ok"))
                            (= (:pubkey peer) (get-in (:state fresh1) [:petnames "nexus"]))
                            (= 42 (long (get-in (:state fresh1) [:epoch] -1))))
-        tamper-ok? (and (false? (get-in no-sha-res [:response "ok"]))
-                        (= "missing-state-checksum" (get-in no-sha-res [:response "error"]))
-                        (false? (get-in bad-res [:response "ok"]))
-                        (= "invalid-state-checksum" (get-in bad-res [:response "error"])))
+        tamper-ok? (and (false? (hub-common/fx-reply no-sha-res "ok"))
+                        (= "missing-state-checksum" (hub-common/fx-reply no-sha-res "error"))
+                        (false? (hub-common/fx-reply bad-res "ok"))
+                        (= "invalid-state-checksum" (hub-common/fx-reply bad-res "error")))
         checks {:s14/export-import-roundtrip roundtrip-ok?
                 :s14/tamper-fail-closed tamper-ok?}
         ok? (every? true? (vals checks))]
@@ -1109,9 +1109,9 @@
      :ok? ok?
      :checks checks
      :evidence {:export-sha sha
-                :import-ok (get-in imp-res [:response "ok"])
-                :missing-sha-error (get-in no-sha-res [:response "error"])
-                :tamper-error (get-in bad-res [:response "error"])}}))
+                :import-ok (hub-common/fx-reply imp-res "ok")
+                :missing-sha-error (hub-common/fx-reply no-sha-res "error")
+                :tamper-error (hub-common/fx-reply bad-res "error")}}))
 
 ;; =============================================================================
 ;; S15: BIP-057 Unified Paid RPC Service Gateway & Browser Scope Isolation

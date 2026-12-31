@@ -16,6 +16,7 @@
             [bitecho.fressian :as fressian]
             [bitecho.hive.kv :as kv]
             [bitecho.hive.vopr-link :as vopr]
+            [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.shell.browser :as browser]
@@ -301,10 +302,10 @@
                           (:light-state target-node)
                           clean-wire
                           (:privkey target-node))
-                upgraded-replies (:net-envelopes
+                upgraded-replies (hub-common/fx-envelopes
                                   (hub-dispatch/maybe-upgrade-command-envelopes
                                    (:state wire-res)
-                                   (:net-envelopes wire-res)
+                                   (hub-common/fx-envelopes wire-res)
                                    (:privkey target-node)
                                    (cond-> (merge {:envelope-v2-emit? true
                                                    :dsa-provider deterministic-mldsa65-provider}
@@ -318,7 +319,7 @@
                          :wire/sctp-tsn tsn
                          :wire/attempts attempt
                          :wire/retransmissions retransmissions
-                         :wire/stdout-events (vec (:stdout-events wire-res))}
+                         :wire/stdout-events (vec (hub-common/fx-stdout-events wire-res))}
                 st' (-> st
                         (assoc :world world2
                                :next-tsn tsn)
@@ -401,7 +402,7 @@
                                 (:pqc-opts agent-node))
                    (:mldsa65-signer agent-node) (assoc :mldsa65-signer (:mldsa65-signer agent-node))))
         net-state1 (assoc-in net-state [:agents agent-id :light-state] (:state cmd-res))
-        out-envs (vec (:net-envelopes cmd-res))
+        out-envs (vec (hub-common/fx-envelopes cmd-res))
         [net-state2 wire-cids]
         (reduce (fn [[st cids] env]
                   (reduce (fn [[st-t cids-t] peer-id]
@@ -419,7 +420,7 @@
                 [net-state1 []]
                 out-envs)]
     [net-state2
-     (assoc (:response cmd-res) "wire_envelope_cids" wire-cids)
+     (assoc (hub-common/fx-reply cmd-res) "wire_envelope_cids" wire-cids)
      wire-cids]))
 
 (defn establish-e2ee-p2p-session-pair

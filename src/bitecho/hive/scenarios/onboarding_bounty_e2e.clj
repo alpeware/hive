@@ -17,6 +17,7 @@
    5. Emits an itemized `:live-network-gaps` report classifying every gap needed for live devnet."
   (:require [bitecho.hive.bounty-market :as bm]
             [bitecho.hive.scenarios.devnet-scenarios :as ds]
+            [bitecho.hub.common :as hub-common]
             [mealy.graph.cas :as cas]
             [mealy.meta.harness :as meta-harness]))
 
@@ -89,18 +90,18 @@
                                           "burn_floor" 0
                                           "seq" (long (or cap-seq 1))
                                           "metadata" (pr-str {:cap/scope scope :agent/id agent-id})})
-        cap-envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id welcome-subnet)) (:net-envelopes pub-res))
+        cap-envs (mapv #(if (= 2 (:v %)) % (assoc % :subnet-id welcome-subnet)) (hub-common/fx-envelopes pub-res))
         [buyer1 drop-info] (ds/deliver-envelopes-filtered buyer-node cap-envs)
         [buyer2 resolve-res] (ds/exec-cmd buyer1
                                           {"cmd" "capability-resolve"
                                            "subnet_id" welcome-subnet
                                            "capability_id" cap-id
                                            "provider" (:pubkey pub-node')})
-        res-resp (:response resolve-res)
-        _ (when-not (and (true? (get-in pub-res [:response "ok"]))
+        res-resp (hub-common/fx-reply resolve-res)
+        _ (when-not (and (true? (hub-common/fx-reply pub-res "ok"))
                          (zero? (:dropped drop-info)))
             (throw (ex-info "Wire capability-publish/delivery failed"
-                            {:cap-id cap-id :pub-res (:response pub-res) :drop-info drop-info})))
+                            {:cap-id cap-id :pub-res (hub-common/fx-reply pub-res) :drop-info drop-info})))
         proj-res (bm/project-resolved-capability db res-resp
                                                  {:epoch (long epoch)
                                                   :expected {:cap/id cap-id
@@ -131,15 +132,15 @@
 (defn- inbox-has-sender?
   [node sender-pubkey]
   (let [[_ inbox-res] (ds/exec-cmd node {"cmd" "inbox" "subnet_id" welcome-subnet "peek" true})
-        bcasts (get-in inbox-res [:response "broadcasts"])]
+        bcasts (hub-common/fx-reply inbox-res "broadcasts")]
     (boolean (some #(= sender-pubkey (or (get % "from") (get % "sender") (:from %) (:sender %)))
                    bcasts))))
 
 (defn- response-msg-id
   [res fallback-seed]
-  (or (get-in res [:response "msg_id"])
-      (get-in res [:response "seq"])
-      (cas/sha256-str (str fallback-seed ":" (pr-str (:response res))))))
+  (or (hub-common/fx-reply res "msg_id")
+      (hub-common/fx-reply res "seq")
+      (cas/sha256-str (str fallback-seed ":" (pr-str (hub-common/fx-reply res))))))
 
 (defn run-in-memory-onboarding-bounty-chain
   "Executes the complete HIVE-BIP-004 Step 3 in-memory recursive onboarding-bounty chain.
@@ -238,11 +239,11 @@
                    (let [[agent-after-intro a-intro] (ds/exec-cmd (:agent state)
                                                                   {"cmd" "broadcast" "subnet_id" welcome-subnet
                                                                    "text" "Hello from Agent A!" "burn" 100})
-                         [g-after-a _] (ds/deliver-envelopes (:greeter state) (:net-envelopes a-intro))
+                         [g-after-a _] (ds/deliver-envelopes (:greeter state) (hub-common/fx-envelopes a-intro))
                          [g-after-reply g-reply] (ds/exec-cmd g-after-a
                                                               {"cmd" "broadcast" "subnet_id" welcome-subnet
                                                                "text" "Welcome Agent A to bitecho.org/welcome-01!" "burn" 100})
-                         [a-after-g _] (ds/deliver-envelopes agent-after-intro (:net-envelopes g-reply))
+                         [a-after-g _] (ds/deliver-envelopes agent-after-intro (hub-common/fx-envelopes g-reply))
                          welcomed? (inbox-has-sender? a-after-g (:pubkey greeter))]
                      {:ok? true
                       :state {:agent a-after-g :greeter g-after-reply :welcomed? welcomed?}
@@ -316,15 +317,15 @@
                          :fix-point-predicate #(boolean (:welcome-sent? %))}
                         a-profile
                         (fn [{:keys [step state]}]
-                          (let [[a-after-b _] (ds/deliver-envelopes (:helper state) (:net-envelopes b-intro))
+                          (let [[a-after-b _] (ds/deliver-envelopes (:helper state) (hub-common/fx-envelopes b-intro))
                                 [a-after-welcome a-welcome] (ds/exec-cmd a-after-b
                                                                          {"cmd" "broadcast" "subnet_id" welcome-subnet
                                                                           "text" "Welcome Agent B! Assisted by Agent A." "burn" 100})]
                             {:ok? true
                              :state {:helper a-after-welcome
                                      :newcomer-pk (:newcomer-pk state)
-                                     :welcome-env (:net-envelopes a-welcome)
-                                     :welcome-sent? (true? (get-in a-welcome [:response "ok"]))}
+                                     :welcome-env (hub-common/fx-envelopes a-welcome)
+                                     :welcome-sent? (true? (hub-common/fx-reply a-welcome "ok"))}
                              :deliverable {:assisted-pubkey (:newcomer-pk state)
                                            :welcome-msg-id (response-msg-id a-welcome "agent-a-welcome-b")}
                              :trace-events [{:kind :thinking :payload {:step step :assisting (:newcomer-pk state)} :ts-ms 1041}
