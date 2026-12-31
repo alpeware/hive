@@ -16,7 +16,7 @@
             [bitecho.hive.soak-gate :as sg]
             [bitecho.index.tracker :as tracker]
             [bitecho.rpc.envelope-v2 :as env2]
-            [bitecho.state.root :as state-root]
+            [bitecho.storage.app-release :as app-release]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -370,7 +370,7 @@
                          {:ok? false :url url :status (:status r)}
                          (try
                            (let [m (edn/read-string (:body r))
-                                 v (state-root/verify-config-pointer
+                                 v (app-release/verify-config-pointer
                                     {:trusted-deploy-authorities #{(:author-pubkey m)}}
                                     m
                                     {:require-pqc-identity? true})

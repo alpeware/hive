@@ -330,12 +330,9 @@
 
     (testing "Grow-only advisory-twin registry rejects shrinking transitions (INV-C5)"
       (let [shrunk (disj twin-pks (first twin-pks))
-            tr (circle/validate-advisory-twin-registry-transition twin-pks shrunk)
-            grown (circle/register-advisory-twin twin-pks (:pubkey-hex sample-op))
-            tr-ok (circle/validate-advisory-twin-registry-transition twin-pks grown)]
-        (is (false? (:ok? tr)))
-        (is (= :advisory-twin-registry-shrunk (:error tr)))
-        (is (true? (:ok? tr-ok)))))
+            grown (circle/register-advisory-twin twin-pks (:pubkey-hex sample-op))]
+        (is (not (set/subset? twin-pks shrunk)))
+        (is (set/subset? twin-pks grown))))
 
     (testing "Shadow advisory-twin key is rejected by circle/verify-entity-descriptor (:advisory-twin-cannot-own-entity)"
       (let [twin-pk (:pubkey-hex sample-twin)

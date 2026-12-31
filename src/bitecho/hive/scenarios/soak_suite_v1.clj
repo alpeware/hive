@@ -24,7 +24,7 @@
             [bitecho.hub.sync :as hub-sync]
             [bitecho.rpc.envelope-v2 :as env2]
             [bitecho.rpc.registry :as rpc-registry]
-            [bitecho.state.root :as state-root]
+            [bitecho.storage.app-release :as app-release]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -1129,9 +1129,9 @@
           ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
           sign-pqc-ptr (fn [ptr]
                          (let [full-ptr (assoc ptr :author-pubkey ms-pid)
-                               canon (deploy/canonical-config-pointer-map full-ptr)
+                               canon (app-release/canonical-config-pointer-map full-ptr)
                                cfg-hash (deploy/sha256-hex (crypto/canonical-signing-bytes canon))
-                               pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
+                               pbytes (crypto/canonical-signing-bytes (app-release/canonical-config-pointer-signing-payload canon))
                                sign-m (fn [s]
                                         (:proof (principal/sign-principal-proof
                                                  {:signer-alg :mldsa65
@@ -1183,7 +1183,11 @@
                    :policy-theta {}}
           signed-ptr (sign-pqc-ptr raw-ptr)
           past-ptr (sign-pqc-ptr (assoc raw-ptr :seq (inc (:seq raw-ptr)) :activate-at-epoch base-ep))
-          legacy-ed-ptr (state-root/sign-config-pointer (:private ed-kp) (assoc raw-ptr :author-pubkey ed-pk :seq (+ 2 (:seq raw-ptr))))
+          legacy-ed-ptr (let [p (assoc raw-ptr :author-pubkey ed-pk :seq (+ 2 (:seq raw-ptr)))
+                              c (app-release/canonical-config-pointer-map p)
+                              ch (deploy/sha256-hex (crypto/canonical-signing-bytes c))
+                              sig (basalt/bytes->hex (crypto/sign (:private ed-kp) (crypto/canonical-signing-bytes (app-release/canonical-config-pointer-signing-payload c))))]
+                          (merge p c {:config-hash ch :sig sig}))
           nodes0 (mapv mk-node ["ns1" "ns2" "ns3"])
           legacy-ed-res (deploy/stage-config-pointer (first nodes0) legacy-ed-ptr)
           legacy-ed-rej? (false? (:ok? legacy-ed-res))
