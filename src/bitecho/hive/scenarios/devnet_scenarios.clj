@@ -5,6 +5,7 @@
    `core.subnet`) across multiple in-memory light nodes + validator state so any divergence
    between in-memory execution and live devnet Mealy-agent runs is immediately visible."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.core.admit :as admit]
             [bitecho.core.data :as data]
             [bitecho.core.infra :as infra]
             [bitecho.core.record :as record]
@@ -1148,7 +1149,11 @@
         [gw1 _] (pipeline/register-service gw-init (assoc priv-spec :executor-id :exec/plugin))
         [gw2 _] (pipeline/register-service gw1 (assoc dl-spec :executor-id :exec/datalog))
         admit-dl (fn [st req]
-                   (let [[s1 fx1] (pipeline/admit-call st (assoc req :service-id gw/native-datalog-service-id :op :datalog-query) {})
+                   (let [[s1 _ fx1] (admit/admit :call
+                                                 st
+                                                 {:req (assoc req :service-id gw/native-datalog-service-id :op :datalog-query)
+                                                  :ctx {}}
+                                                 pipeline/call-stages)
                          cached (first (filter #(and (= :fx/send (:fx/type %)) (:idempotent-replay? %)) fx1))
                          wal-fx (first (filter #(and (= :fx/persist (:fx/type %))
                                                      (= :barrier (:op %))
