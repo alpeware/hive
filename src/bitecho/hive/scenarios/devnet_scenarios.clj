@@ -799,9 +799,11 @@
                                                 (:privkey alpha)
                                                 "bitecho.org/dev")
         commit (when (:ok? prep)
-                 (hub-dispatch/commit-artifact-put-compat (:state alpha)
-                                                          (or (:publish-intent prep) (:prepared prep) prep)
-                                                          {:ok? true :confirmed-replicas ["ns1"]}))
+                 (let [r (hub-common/fx-res
+                          (hub-storage/commit-artifact-put-outcome (:state alpha)
+                                                                   (or (:publish-intent prep) (:prepared prep) prep)
+                                                                   {:ok? true :confirmed-replicas ["ns1"]}))]
+                   (assoc r :ok? (boolean (or (:ok? r) (hub-common/fx-reply r "ok"))))))
         reported-burn (long (or (hub-common/fx-reply commit "burn") 0))
         debit-envs (or (hub-common/fx-envelopes commit) [])
         burn-envelope-ok? (and (true? (:ok? commit))
