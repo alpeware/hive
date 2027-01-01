@@ -31,6 +31,7 @@
             [bitecho.crypto.pqc :as pqc]
             [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
+            [bitecho.fressian :as fressian]
             [bitecho.hive.burn-catchup-sim :as bcs]
             [bitecho.hive.ws3-circle-sim :as ws3]
             [bitecho.hub.common :as hub-common]
@@ -373,16 +374,17 @@
         atk-pk (get-in nodes4 [:attacker :pubkey])
         atk-priv (get-in nodes4 [:attacker :privkey])
         merch-pk (get-in nodes4 [:merchant :pubkey])
-        atk-canon (str "bitecho-p2p-hub-relay-v1|root/ecosystem|" atk-pk "|" merch-pk "|atk-hop2")
-        atk-sig (basalt/bytes->hex (crypto/sign atk-priv (.getBytes atk-canon "UTF-8")))
-        atk-hop2 {:type :p2p-hub-relay
-                  :subnet-id "root/ecosystem"
-                  :session-id "atk-hop2"
-                  :sender atk-pk
-                  :target-pubkey merch-pk
-                  :hop-count 2
-                  :sealed-envelope {:type :sealed-message :ciphertext "loop"}
-                  :signature atk-sig}
+        atk-hop2 (assoc (:value (fressian/decode-wire-bounded
+                                 (get-in (hub-messaging/build-p2p-hub-relay-envelope
+                                          atk-pk
+                                          atk-priv
+                                          {:subnet-id "root/ecosystem"
+                                           :session-id "atk-hop2"
+                                           :target-pubkey merch-pk
+                                           :sealed-envelope {:type :sealed-message :ciphertext "loop"}})
+                                         [:event :message :payload])
+                                 :local-persistence))
+                        :hop-count 2)
         r-hop2 (hub-dispatch/handle-wire-p2p-hub-relay-guarded (:state hub-legit-pre) atk-hop2 (get-in nodes4 [:hub :privkey])
                                                                {:source-ip "203.0.113.88" :raw-bytes-len 512 :now-ms 10040})
         hop2-loop-reason? (= :relay-loop-or-ttl (get-in r-hop2 [:defense-decision :reason]))

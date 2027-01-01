@@ -12,7 +12,8 @@
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
-            [bitecho.hub.dispatch :as hub-dispatch]))
+            [bitecho.hub.dispatch :as hub-dispatch]
+            [bitecho.hub.messaging :as hub-messaging]))
 
 (defn- make-signed-relay-msg
   [sender-kp target-hex {:keys [subnet-id session-id hop-count payload-bytes]
@@ -21,18 +22,17 @@
                               hop-count 0
                               payload-bytes 64}}]
   (let [sender-hex (basalt/bytes->hex (:public sender-kp))
-        canonical (str "bitecho-p2p-hub-relay-v1|" subnet-id "|" sender-hex "|" target-hex "|" session-id)
-        sig-hex (basalt/bytes->hex (crypto/sign (:private sender-kp) (fressian/utf8->bytes canonical)))]
-    {:type :p2p-hub-relay
-     :subnet-id subnet-id
-     :session-id session-id
-     :sender sender-hex
-     :target-pubkey target-hex
-     :hop-count hop-count
-     :sealed-envelope {:type :sealed-message
-                       :session-id session-id
-                       :ciphertext (apply str (repeat payload-bytes "x"))}
-     :signature sig-hex}))
+        env (hub-messaging/build-p2p-hub-relay-envelope
+             sender-hex
+             (:private sender-kp)
+             {:subnet-id subnet-id
+              :session-id session-id
+              :target-pubkey target-hex
+              :sealed-envelope {:type :sealed-message
+                                :session-id session-id
+                                :ciphertext (apply str (repeat payload-bytes "x"))}})
+        decoded (:value (fressian/decode-wire-bounded (get-in env [:event :message :payload]) :local-persistence))]
+    (assoc decoded :hop-count hop-count)))
 
 (defn run-sybil-10k-flood-scenario
   "Runs a deterministic 10,000-key Sybil unanchored flood interleaved with legitimate
