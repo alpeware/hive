@@ -47,7 +47,7 @@
                        (str/ends-with? url "/app/chat.js")
                        {:ok? true :status 200 :body sample-chat-js}
                        :else
-                       {:ok? true :status 200 :body "{\"finalized_epoch\":306700,\"stalled\":false,\"latency\":{\"state_save_latency_ms\":{\"p95\":0},\"event_loop_lag_ms\":{\"p95\":5}},\"memory\":{\"heap_used_bytes\":44000000}}"}))
+                       {:ok? true :status 200 :body "{\"finalized_epoch\":306700,\"stalled\":false,\"os\":{\"cpu\":{\"usage_pct\":12.0,\"steal_pct\":0.0}},\"latency\":{\"state_save_latency_ms\":{\"p95\":0},\"event_loop_lag_ms\":{\"p95\":5}},\"memory\":{\"heap_used_bytes\":44000000}}"}))
           ok-head (fn [_ _] {:ok? true :status 200})
           bad-head (fn [_ _] {:ok? false :status 403})
           green (suite/run-soak-suite-v1!
@@ -426,3 +426,26 @@
       (is (= :pass (:status ok-sc)) (pr-str ok-sc))
       (is (= :fail (:status bad-sc)))
       (is (= :pass (:status self-sc))))))
+
+(deftest test-bip081-sc6-idle-cpu-lag-probe-test
+  (testing "Track B :s-idle-cpu-lag-regression passes when all relays are <25% CPU & <50ms lag p95 and fails closed on W6/W7 idle-CPU regression"
+    (let [mk-body (fn [cpu lag]
+                    (str "{\"finalized_epoch\":43200,"
+                         "\"os\":{\"cpu\":{\"usage_pct\":" cpu ",\"steal_pct\":0.02}},"
+                         "\"latency\":{\"event_loop_lag_ms\":{\"p95\":" lag "},\"state_save_latency_ms\":{\"p95\":0}},"
+                         "\"memory\":{\"heap-used-bytes\":60000000}}"))
+          ok-res (suite/run-probe-idle-cpu-lag-regression
+                  {:relays ["https://ns1.bitecho.org" "https://ns2.bitecho.org" "https://ns3.bitecho.org"]
+                   :http-get-fn (fn [_ _] {:ok? true :status 200 :body (mk-body 12.5 22.0)})})
+          bad-res (suite/run-probe-idle-cpu-lag-regression
+                   {:relays ["https://ns1.bitecho.org" "https://ns2.bitecho.org" "https://ns3.bitecho.org"]
+                    :http-get-fn (fn [_ _] {:ok? true :status 200 :body (mk-body 88.4 3100.0)})})
+          err-res (suite/run-probe-idle-cpu-lag-regression
+                   {:relays ["https://ns1.bitecho.org"]
+                    :http-get-fn (fn [_ _] {:ok? false :status 0 :error "timeout"})})]
+      (is (= :pass (:status ok-res)) (pr-str ok-res))
+      (is (true? (:behavioral? ok-res)))
+      (is (= :fail (:status bad-res)) (pr-str bad-res))
+      (is (some #{:idle-cpu-exceeded} (get-in bad-res [:details :breaches])))
+      (is (some #{:idle-lag-p95-exceeded} (get-in bad-res [:details :breaches])))
+      (is (= :fail (:status err-res))))))

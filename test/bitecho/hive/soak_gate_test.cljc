@@ -908,3 +908,57 @@
                  :cell-shadow-conservation-errors 0
                  :cell-shadow-puzzle-cid-drifts 0
                  :cell-shadow-mirror-errors 0))))))
+
+(deftest prop-bip081-sc6-idle-cpu-lag-regression-guard-test
+  (testing "BIP-081 §6 SC-6 pure idle-CPU & event-loop-lag regression evaluator passes iff non-empty, all reachable, numeric, CPU <= 25%, and lag p95 <= 50ms"
+    (let [sample-gen (gen/let [ok? (gen/elements [true true true false])
+                               cpu (gen/elements [5.0 12.5 24.9 25.0 25.1 84.9 92.5 nil])
+                               lag (gen/elements [1.0 18.0 49.9 50.0 50.1 2993.0 3234.0 nil])
+                               relay (gen/elements ["https://ns1.bitecho.org"
+                                                    "https://ns2.bitecho.org"
+                                                    "https://ns3.bitecho.org"])]
+                       {:relay relay
+                        :ok? ok?
+                        :cpu-usage-pct cpu
+                        :event-loop-lag-p95-ms lag})
+          res (tc/quick-check
+               100
+               (prop/for-all [samples (gen/vector sample-gen 0 4)]
+                             (let [ev (sg/evaluate-idle-cpu-lag-regression {:samples samples})
+                                   max-cpu (:max-cpu-usage-pct sg/idle-cpu-lag-ceilings)
+                                   max-lag (:max-event-loop-lag-p95-ms sg/idle-cpu-lag-ceilings)
+                                   sample-ok? (fn [s]
+                                                (and (true? (:ok? s))
+                                                     (number? (:cpu-usage-pct s))
+                                                     (number? (:event-loop-lag-p95-ms s))
+                                                     (<= (double (:cpu-usage-pct s)) max-cpu)
+                                                     (<= (double (:event-loop-lag-p95-ms s)) max-lag)))
+                                   expect-ok? (boolean (and (seq samples) (every? sample-ok? samples)))]
+                               (and (= expect-ok? (:ok? ev))
+                                    (= (not expect-ok?) (boolean (seq (:breaches ev)))))))
+               :seed 2027010101)]
+      (is (:pass? res) (pr-str res))))
+
+  (testing "Reproduces BIP-081 W6/W7 82-93% idle-CPU / ~3000ms lag regression (FAIL) vs clean W4/W5 baseline (PASS)"
+    (let [w6-regression (sg/evaluate-idle-cpu-lag-regression
+                         {:samples [{:relay "https://ns1.bitecho.org" :ok? true :cpu-usage-pct 92.5 :event-loop-lag-p95-ms 3234.0}
+                                    {:relay "https://ns2.bitecho.org" :ok? true :cpu-usage-pct 81.5 :event-loop-lag-p95-ms 2995.0}
+                                    {:relay "https://ns3.bitecho.org" :ok? true :cpu-usage-pct 84.9 :event-loop-lag-p95-ms 2993.0}]})
+          w5-clean (sg/evaluate-idle-cpu-lag-regression
+                    {:samples [{:relay "https://ns1.bitecho.org" :ok? true :cpu-usage-pct 12.0 :event-loop-lag-p95-ms 25.0}
+                               {:relay "https://ns2.bitecho.org" :ok? true :cpu-usage-pct 11.0 :event-loop-lag-p95-ms 17.0}
+                               {:relay "https://ns3.bitecho.org" :ok? true :cpu-usage-pct 10.0 :event-loop-lag-p95-ms 15.0}]})]
+      (is (false? (:ok? w6-regression)))
+      (is (some #{:idle-cpu-exceeded} (:breaches w6-regression)))
+      (is (some #{:idle-lag-p95-exceeded} (:breaches w6-regression)))
+      (is (= 3 (count (:offenders w6-regression))))
+      (is (true? (:ok? w5-clean)))
+      (is (empty? (:breaches w5-clean)))
+      (is (empty? (:offenders w5-clean)))))
+
+  (testing "check-telemetry-ceilings fails closed when :cpu-usage-pct > 25.0 and scenario-registry includes :s-idle-cpu-lag-regression"
+    (is (some #{:idle-cpu-usage-exceeded}
+              (sg/check-telemetry-ceilings (assoc healthy-telemetry :cpu-usage-pct 82.0))))
+    (is (empty?
+         (sg/check-telemetry-ceilings (assoc healthy-telemetry :cpu-usage-pct 18.0))))
+    (is (contains? sg/scenario-registry :s-idle-cpu-lag-regression))))

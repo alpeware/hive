@@ -299,12 +299,13 @@
 
 #?(:clj
    (deftest behavioral-g2-sim1-sim2-live1-and-flag-inventory-test
-     (testing "Live behavioral G2-SIM-1, G2-SIM-2 (Findings A+B + frozen build-gossip-envelope + :bitecho/type shadowing across 3 shells, 23 scenarios in soak_gate), and G2-LIVE-1 + S-LN-RECYCLE execute GREEN against Wave 45 bitecho"
+     (testing "Live behavioral G2-SIM-1, G2-SIM-2 (Findings A+B + frozen build-gossip-envelope + :bitecho/type shadowing across 3 shells, 24 scenarios in soak_gate), and G2-LIVE-1 + S-LN-RECYCLE execute GREEN against Wave 45 bitecho"
        (let [r-sim1 (runner/run-g2-sim-1-ttl-unpin-saturation!)
              r-sim2 (runner/run-g2-sim-2-alias-and-d5-matrix!)
              r-live1 (runner/run-g2-live-1-persist-fault-and-ln-recycle!)]
-         (is (= 23 (count sg/scenario-registry)))
+         (is (= 24 (count sg/scenario-registry)))
          (is (contains? sg/scenario-registry :s-g2-sim-2-alias-and-d5-matrix))
+         (is (contains? sg/scenario-registry :s-idle-cpu-lag-regression))
          (is (= :pass (:status r-sim1)) (pr-str r-sim1))
          (is (= :pass (:status r-sim2)) (pr-str r-sim2))
          (is (true? (:ok? r-live1)) (pr-str r-live1))

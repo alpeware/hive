@@ -21,7 +21,14 @@
   "BIP-048 §7.2 hard numeric telemetry ceilings."
   {:max-state-save-p95-ms 250.0
    :max-event-loop-lag-p95-ms 100.0
-   :max-heap-used-mib 384.0})
+   :max-heap-used-mib 384.0
+   :max-cpu-usage-pct 25.0})
+
+(def idle-cpu-lag-ceilings
+  "BIP-081 §6 SC-6 hard idle-CPU & event-loop-lag ceilings for steady-state relays."
+  {:max-cpu-usage-pct 25.0
+   :max-event-loop-lag-p95-ms 50.0
+   :min-samples 1})
 
 (def scenario-registry
   "Canonical Scenario Suite v1 registry mapping scenario IDs to tracks, ratchet
@@ -348,7 +355,19 @@
     :path-prefixes ["src/bitecho/shell/server_shared.cljc"
                     "src/bitecho/hub/persistence.cljc"
                     "src/bitecho/full_node_main.cljs"
-                    "src/bitecho/node_main.cljs"]}})
+                    "src/bitecho/node_main.cljs"]}
+
+   :s-idle-cpu-lag-regression
+   {:id :s-idle-cpu-lag-regression
+    :track :track-b
+    :title "BIP-081 §6 SC-6: Steady-state relay idle-CPU (<25%) & event-loop-lag p95 (<50ms) regression guard"
+    :ratchet-ref "BIP-081-SC6"
+    :path-prefixes ["src/bitecho/full_node_main.cljs"
+                    "src/bitecho/runtime.cljc"
+                    "src/bitecho/kernel.cljc"
+                    "src/bitecho/core/protocol/relay.cljc"
+                    "src/bitecho/sync/core.cljc"
+                    "src/bitecho/status/core.cljc"]}})
 
 (defn- path-matches-scenario?
   [path {:keys [path-prefixes]}]
@@ -470,7 +489,59 @@
       (and (integer? cell-pcid) (pos? (long cell-pcid))) (conj :cell-shadow-puzzle-cid-drift)
       (and (integer? cell-merr) (pos? (long cell-merr))) (conj :cell-shadow-mirror-error-nonzero)
       (true? (:cell-shadow-legacy-mutation-detected? t)) (conj :cell-shadow-mutated-legacy-state)
-      (true? (:browser-sci-bundle-contaminated? t)) (conj :browser-sci-split-violated))))
+      (true? (:browser-sci-bundle-contaminated? t)) (conj :browser-sci-split-violated)
+      (and (number? (:cpu-usage-pct t))
+           (> (double (:cpu-usage-pct t)) (:max-cpu-usage-pct telemetry-ceilings)))
+      (conj :idle-cpu-usage-exceeded))))
+
+(defn evaluate-idle-cpu-lag-regression
+  "Pure BIP-081 §6 SC-6 idle-CPU & event-loop-lag regression guard.
+   Fails closed unless `samples` is non-empty, every relay sample is `:ok? true` with
+   numeric `:cpu-usage-pct` and `:event-loop-lag-p95-ms`, and all samples satisfy
+   `cpu-usage-pct <= max-cpu-usage-pct` (default `25.0%`) and
+   `event-loop-lag-p95-ms <= max-event-loop-lag-p95-ms` (default `50.0ms`)."
+  [{:keys [samples ceilings]}]
+  (let [eff (merge idle-cpu-lag-ceilings ceilings)
+        max-cpu (double (:max-cpu-usage-pct eff))
+        max-lag (double (:max-event-loop-lag-p95-ms eff))
+        min-n (long (max 1 (long (or (:min-samples eff) 1))))
+        xs (vec (or samples []))
+        insufficient? (< (count xs) min-n)
+        offenders
+        (vec
+         (keep (fn [s]
+                 (let [ok? (true? (:ok? s))
+                       cpu (:cpu-usage-pct s)
+                       lag (:event-loop-lag-p95-ms s)
+                       missing? (or (not (number? cpu)) (not (number? lag)))
+                       cpu-bad? (and ok? (number? cpu) (> (double cpu) max-cpu))
+                       lag-bad? (and ok? (number? lag) (> (double lag) max-lag))
+                       reasons (cond-> []
+                                 (not ok?) (conj :unreachable-relay)
+                                 (and ok? missing?) (conj :missing-telemetry)
+                                 cpu-bad? (conj :idle-cpu-exceeded)
+                                 lag-bad? (conj :idle-lag-p95-exceeded))]
+                   (when (seq reasons)
+                     {:relay (:relay s)
+                      :cpu-usage-pct cpu
+                      :event-loop-lag-p95-ms lag
+                      :reasons reasons})))
+               xs))
+        breaches (vec (distinct (concat (when insufficient? [:insufficient-samples])
+                                        (mapcat :reasons offenders))))
+        num-cpus (keep #(when (and (true? (:ok? %)) (number? (:cpu-usage-pct %)))
+                          (double (:cpu-usage-pct %)))
+                       xs)
+        num-lags (keep #(when (and (true? (:ok? %)) (number? (:event-loop-lag-p95-ms %)))
+                          (double (:event-loop-lag-p95-ms %)))
+                       xs)]
+    {:ok? (empty? breaches)
+     :breaches breaches
+     :sample-count (count xs)
+     :max-observed-cpu-pct (when (seq num-cpus) (apply max num-cpus))
+     :max-observed-lag-p95-ms (when (seq num-lags) (apply max num-lags))
+     :offenders offenders
+     :ceilings eff}))
 
 (defn evaluate-gate0-cell-conservation
   "Pure Safety Gate 0 (`N1`/`N2`/`N3a`) 9-bucket Cell conservation & mode-authority evaluator.

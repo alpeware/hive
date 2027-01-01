@@ -805,7 +805,9 @@
                                   (get-in d ["security_flags" "cell_shadow_mode"]))
                               str str/trim str/lower-case))
             cs-active? (and cs-present?
-                            (not (contains? #{nil "" "disabled"} cs-mode)))]
+                            (not (contains? #{nil "" "disabled"} cs-mode)))
+            cpu-usage (get-in d ["os" "cpu" "usage_pct"])
+            cpu-steal (get-in d ["os" "cpu" "steal_pct"])]
         (cond-> {:ok? true
                  :relay base
                  :epoch (long (or (get d "finalized_epoch") 0))
@@ -818,6 +820,8 @@
                  :sc4-errors sc4-errors
                  :halt-errors halt-errors
                  :stalled? (boolean (get d "stalled"))}
+          (number? cpu-usage) (assoc :cpu-usage-pct (double cpu-usage))
+          (number? cpu-steal) (assoc :cpu-steal-pct (double cpu-steal))
           cs-present?
           (assoc :cell-shadow-present? true
                  :cell-shadow-active? cs-active?
@@ -870,6 +874,7 @@
      :lag-blip-suppressed-relays suppressed-relays
      :telemetry (if (seq ok-samples)
                   (let [cs-samples (vec (filter :cell-shadow-present? ok-samples))
+                        cpu-samples (vec (keep :cpu-usage-pct ok-samples))
                         has-disabled-with-cells? (boolean (some #(and (= "disabled" (:cell-shadow-mode %))
                                                                       (pos? (long (or (:cell-shadow-active-cells %) 0))))
                                                                 cs-samples))]
@@ -880,6 +885,8 @@
                              :halt-errors (apply + (map :halt-errors ok-samples))
                              :unhandled-restarts 0
                              :stalled? (boolean (some :stalled? ok-samples))}
+                      (seq cpu-samples)
+                      (assoc :cpu-usage-pct (apply max cpu-samples))
                       (seq cs-samples)
                       (assoc :cell-shadow-active? (boolean (some :cell-shadow-active? cs-samples))
                              :cell-shadow-mode (if has-disabled-with-cells?
@@ -1771,9 +1778,28 @@
     (catch Exception e
       {:status :fail :behavioral? true :error (.getMessage e)})))
 
+(defn run-probe-idle-cpu-lag-regression
+  "Track B (`BIP-081 §6 SC-6`): Polls `/statusz` across `relays` and delegates to pure
+   `sg/evaluate-idle-cpu-lag-regression` enforcing `<25%` idle CPU and `<50ms` event-loop lag p95."
+  [{:keys [relays http-get-fn timeout-ms ceilings samples]
+    :or {relays default-relays timeout-ms 10000}}]
+  (let [get! (or http-get-fn http-get-string)
+        t0 (System/currentTimeMillis)
+        xs (or samples
+               (mapv (fn [base]
+                       (parse-fleet-statusz base (get! (str base "/statusz") timeout-ms)))
+                     relays))
+        ev (sg/evaluate-idle-cpu-lag-regression {:samples xs :ceilings ceilings})
+        dur (- (System/currentTimeMillis) t0)]
+    {:status (if (:ok? ev) :pass :fail)
+     :behavioral? true
+     :duration-ms dur
+     :details ev}))
+
 (defn run-soak-suite-v1!
-  "Executes Scenario Suite v1.13 (Track A + Behavioral Track B + Fleet Telemetry + optional
-   `BIP-048 §5.2` shrinkage ratchet) and evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
+  "Executes Scenario Suite v1.16 (Track A + Behavioral Track B + Fleet Telemetry + optional
+   `BIP-048 §5.2` shrinkage ratchet + `BIP-081 §6 SC-6` idle-CPU/lag regression guard) and
+   evaluates `bitecho.hive.soak-gate/evaluate-soak-gate`."
   [{:keys [mode touched-paths light-node-bin state-dir relays twin-review shrinkage-delta
            require-shrinkage? elapsed-min elapsed-epochs exec-fn http-get-fn http-get-bytes-fn
            http-head-fn seed bitecho-root northstar-allow-net-increase?]
@@ -1810,6 +1836,7 @@
         s-e2ee (run-probe-e2ee-browser {:relays relays :http-get-fn http-get-fn :http-get-bytes-fn http-get-bytes-fn})
         s-upd (run-probe-upd-cursor-continuity {:light-node-bin light-node-bin :state-dir state-dir :exec-fn exec-fn})
         fleet (poll-fleet-telemetry {:relays relays :http-get-fn http-get-fn})
+        s-cpu (run-probe-idle-cpu-lag-regression {:samples (:samples fleet)})
         scenario-results {:s-validator-sc4 s-val
                           :s-cell-shadow-parity s-cell
                           :s-envelope-v2-mixed s-env2
@@ -1832,7 +1859,8 @@
                           :s-onboard-welcome s-onb
                           :s-storage-sync s-sync
                           :s-e2ee-browser s-e2ee
-                          :s-upd-cursor-continuity s-upd}
+                          :s-upd-cursor-continuity s-upd
+                          :s-idle-cpu-lag-regression s-cpu}
         decision (sg/evaluate-soak-gate
                   {:mode mode
                    :touched-paths touched-paths
@@ -1844,7 +1872,7 @@
                    :require-explicit-behavioral? true
                    :elapsed-min elapsed-min
                    :elapsed-epochs elapsed-epochs})]
-    {:suite-version "soak-suite-v1.15"
+    {:suite-version "soak-suite-v1.16"
      :seed seed
      :scenario-results scenario-results
      :fleet-telemetry fleet
