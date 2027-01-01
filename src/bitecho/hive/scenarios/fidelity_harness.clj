@@ -170,12 +170,15 @@
   (let [effects (or (:effects res) [])
         envs (hub-common/fx-envelopes res)]
     (reduce (fn [[fn-st outcomes] eff]
-              (case (or (:op eff) (:effect eff))
-                :http/post-directory
+              (case (or (when (and (= :fx/http (:fx/type eff)) (= :request (:op eff)))
+                          (:action eff))
+                        (:op eff)
+                        (:effect eff))
+                (:post-directory :http/post-directory)
                 (let [[fn' out] (sim-http-post-directory-pop fn-st (:pop eff))]
                   [fn' (conj outcomes (assoc out :effect :http/post-directory))])
 
-                :http/replicate-pointer
+                (:replicate-pointer :http/replicate-pointer)
                 (let [[fn' out] (sim-http-put-blob-and-pointer fn-st sender-pubkey (:blob eff) (:pointer eff))]
                   [fn' (conj outcomes (assoc out :effect :http/replicate-pointer))])
 
