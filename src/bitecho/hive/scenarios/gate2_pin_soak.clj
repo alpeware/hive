@@ -7,14 +7,14 @@
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hive.gate2-scenarios :as g2]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.ops :as hub-ops]
             [bitecho.hub.wire-ingress :as wire-ingress]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.principal :as principal]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -113,13 +113,13 @@
                                            raw-hex pid}
                                     v0-pid (assoc v0-pid pid))}}))
 
-(defn- env2-var [sym] (ns-resolve 'bitecho.rpc.envelope-v2 sym))
+(defn- env2-var [sym] (ns-resolve 'bitecho.primitive.envelope sym))
 (defn- ss-var [sym] (try (requiring-resolve (symbol "bitecho.shell.server-shared" (name sym))) (catch Exception _ nil)))
 (defn- hp-var [sym] (try (requiring-resolve (symbol "bitecho.hub.persistence" (name sym))) (catch Exception _ nil)))
 (defn- cm-var [sym] (ns-resolve 'bitecho.core.mesh sym))
 
 (defn run-g2-sim-1-ttl-unpin-saturation!
-  "Executes `G2-SIM-1` directly against production `bitecho.rpc.envelope-v2` (and adapts cleanly
+  "Executes `G2-SIM-1` directly against production `bitecho.primitive.envelope` (and adapts cleanly
    once `Wave 49b` / `G-A` retires shadow-pin scaffolding in favor of unconditional `:v 2`):
    - Fast-forwards synthetic epochs `100 -> 15,000` across `default-pin-ttl-epochs` (`10,080`):
      active peer slides at `5,000` and `11,000` (survives at `12,000`); idle peer pinned at `100`
@@ -237,7 +237,7 @@
                      (:spki-hex seat) (:ed-priv seat) (hub-common/freeze-payload inner-unicast) 100 "devnet.bitecho.org")
         wire-bcast (fressian/encode-wire env-bcast)
         wire-unicast (fressian/encode-wire env-unicast)
-        d5-deleted-ok? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'v1-mixed-subnet-gossip-frame?))
+        d5-deleted-ok? (nil? (ns-resolve 'bitecho.primitive.envelope 'v1-mixed-subnet-gossip-frame?))
         verdict
         (if (and init-fn rec-fn sum-fn pol-fn ss-init-fn ss-rec-fn ss-auth-v1-fn ss-stz-fn cm-rec-fn)
           (let [[st-unauth-v2 _] (@rec-fn

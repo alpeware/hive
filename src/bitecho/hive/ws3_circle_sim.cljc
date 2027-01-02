@@ -7,7 +7,7 @@
    - Real `bitecho.core.circle/create-entity-descriptor` + `verify-entity-descriptor`
    - Real `bitecho.circles.account/init-vaults-state`, `create-vault`, `issue-vault-spend-dac`,
      `spend-via-vault-dac`, and exact 7-bucket `verify-7-bucket-conservation` at EVERY epoch
-   - Real `bitecho.economy.spend-dac/issue-spend-dac`, `sign-spend-dac-intent`,
+   - Real `bitecho.primitive.grant/issue-spend-dac`, `sign-spend-dac-intent`,
      `validate-and-apply-spend-dac-debit` (including BIP-031 `:allowed-ops`), and `revoke-spend-dac`
      for multi-agent-per-epoch Moltbook guerrilla-outreach cohorts
    - Sweeps candidate WS3 circle topologies x §11 allocation profiles across `:steady-state`,
@@ -20,7 +20,7 @@
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
-            [bitecho.economy.spend-dac :as spend-dac]))
+            [bitecho.primitive.grant :as spend-dac]))
 
 (def ^:const GENESIS-SUPPLY-ECH "Total ratified genesis supply (42B ECH)." 42000000000)
 (def ^:const BOOTSTRAP-GENESIS-ECH "Ratified 10% Bootstrap genesis allocation (4.2B ECH)." 4200000000)
@@ -311,7 +311,7 @@
             faucet-pool-pk (:pubkey (gen-kp master-rng "faucet-user-sink"))
             fx-pool-pk (:pubkey (gen-kp master-rng "fx-bridge-sink"))
             merchant-pk (:pubkey (gen-kp master-rng "capability-merchant"))
-            ;; Seed initial Moltbook Spend-DAC ledger state (real `bitecho.economy.spend-dac`)
+            ;; Seed initial Moltbook Spend-DAC ledger state (real `bitecho.primitive.grant`)
             init-loop
             {:vst (:vault-state init)
              :sdac-ledger {:epoch 0 :ledger {(:pubkey outreach-lead) {:balance 0} (:pubkey faucet-steward) {:balance 0}} :spend-dacs {} :diagnostics {}}

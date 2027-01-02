@@ -5,7 +5,7 @@
    - Real `bitecho.core.circle` entity descriptors & signature verification
    - Real `bitecho.circles.vault` vaults, `issue-vault-spend-dac`, `spend-via-vault-dac`,
      and 7-bucket `verify-7-bucket-conservation` at every epoch
-   - Real `bitecho.economy.spend-dac` agent-to-agent delegation (Moltbook outreach cohorts)
+   - Real `bitecho.primitive.grant` agent-to-agent delegation (Moltbook outreach cohorts)
    - Candidate WS3 circle structure & §11 allocation sweep across `:steady-state`,
      `:viral-wave`, and `:extended-surge` regimes."
   (:require [bitecho.hive.ws3-circle-sim :as ws3]

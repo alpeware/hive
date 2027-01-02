@@ -3,9 +3,9 @@
    Multiplexes N isolated per-agent KV cache states (`:kv-state` atoms + child `DeviceArena`s)
    over a single loaded Gemma 4 E2B VRAM session (`:device-weights` allocated once in VRAM),
    and records every turn's KV state transition as a content-addressed Bitecho `Blob` chain."
-  (:require [bitecho.core.data :as data]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
+            [bitecho.primitive.blob :as data]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [einsum.models.gemma4.runtime :as gemma4-rt]
@@ -57,7 +57,7 @@
   "Computes a 64-hex SHA-256 manifest digest over `model-dir` and `precision`:
    - In `:seeded-mock` mode, returns a deterministic 64-hex SHA-256 digest without disk I/O.
    - Otherwise hashes `model.safetensors.index.json` if present, or the sorted `.safetensors`
-     shard filenames, byte lengths, and first 64 KiB header of each shard via `bitecho.core.data/compute-cid`."
+     shard filenames, byte lengths, and first 64 KiB header of each shard via `bitecho.primitive.blob/compute-cid`."
   ([model-dir precision]
    (compute-model-weights-digest model-dir precision :live-gemma4))
   ([model-dir precision mode]

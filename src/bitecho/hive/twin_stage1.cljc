@@ -15,8 +15,8 @@
    - Deterministic RFC 6962 Merkle Trace v2 root (`verify-stage1-trace`) and hard
      advisory-only flags (`:advisory-only? true`, `:real-consent-required? true`,
      `:simulated-consent-counts-as-real? false`)."
-  (:require [bitecho.core.data :as data]
-            [bitecho.hive.env :as env]
+  (:require [bitecho.hive.env :as env]
+            [bitecho.primitive.blob :as data]
             [clojure.string :as str]))
 
 ;; ---------------------------------------------------------------------------

@@ -13,12 +13,12 @@
             `release-intent` with 0.5% protocol settlement take burn).
    - Act 5: Cryptographic Verification & Live `MUT-01` Tamper Test (`BIP-005` Pointer + RFC 6962 Merkle root,
             10/10 zero-capability `replay-graph`, and inline `MUT-01` 1-byte tamper detection)."
-  (:require [bitecho.core.data :as data]
-            [bitecho.economy.escrow :as escrow]
+  (:require [bitecho.economy.escrow :as escrow]
             [bitecho.fressian :as fressian]
             [bitecho.hive.kv :as kv]
             [bitecho.hive.stack :as stack]
             [bitecho.hive.trace :as trace]
+            [bitecho.primitive.blob :as data]
             [clojure.edn :as edn]
             [clojure.string :as str]
             [mealy.agent.core :as agent-core]

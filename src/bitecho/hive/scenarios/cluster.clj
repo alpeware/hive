@@ -11,12 +11,12 @@
       `192.168.86.36:5610` and `vector` at `192.168.86.26:5610`) using length-prefixed RFC 4571 / Fressian
       wire packets with an explicit startup handshake barrier and turn/KV-Blob replication."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hive.kv :as kv]
             [bitecho.hive.stack :as stack]
             [bitecho.hive.trace :as trace]
+            [bitecho.primitive.blob :as data]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             [mealy.graph.binder :as binder])

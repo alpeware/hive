@@ -7,9 +7,9 @@
    - `create-initial-world`, `schedule-event`, `pop-event`
    - `slice-stream-bytes`, `reassemble-rfc4571-stream`, `route-packet`."
   (:require [bitecho.config :as config]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.primitive.blob :as data]
             [bitecho.shell.browser :as browser]
             [bitecho.state-machine :as sm]
             [bitecho.streamlet.core :as streamlet]

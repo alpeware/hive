@@ -10,10 +10,8 @@
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
-            [bitecho.core.record-codec :as rc]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell]
@@ -22,7 +20,9 @@
             [bitecho.hive.scenarios.gate2-pin-soak :as g2-soak]
             [bitecho.hive.soak-gate :as sg]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.pointer :as rc]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.registry :as rpc-registry]
             [bitecho.storage.app-release :as app-release]
             [clojure.data.json :as json]
@@ -207,8 +207,8 @@
 (defn run-track-a-envelope-v2-mixed
   "Track A (`S-ENVELOPE-V2-MIXED`, `BIP-059-S5` §8.2 `S5-MIX-1..5`):
    Executes all 5 mixed-fleet Envelope v2 & Bounded Fressian adversarial scenarios directly
-   against production `bitecho.rpc.envelope-v2`, `bitecho.fressian`, `bitecho.rpc.service-gateway`,
-   and `bitecho.crypto.principal`:
+   against production `bitecho.primitive.envelope`, `bitecho.fressian`, `bitecho.rpc.service-gateway`,
+   and `bitecho.primitive.principal`:
    - `S5-MIX-1`: 6-node rolling upgrade (`node1..3` + `ns1..3`), `GV-ENV2-01..12`, asymmetric v2/v1.
    - `S5-MIX-2`: 100 forged v2 frames (zero poisoning), SPKI+echp1 Alias-Closure downgrade ban,
                  and 5,000-key Sybil pin flood (Tier A survives, Tier B bounded).
@@ -248,8 +248,8 @@
                              "echp1ns2prev" (:pid ns2)}}
 
         ;; S5-MIX-1: GV-ENV2-01..12 + 6-node rolling upgrade / post-Wave-49b unconditional :v2
-        verify-gv-fn (ns-resolve 'bitecho.rpc.envelope-v2 'verify-s5-golden-vector)
-        s5-gvs (some-> (ns-resolve 'bitecho.rpc.envelope-v2 's5-golden-vectors) deref)
+        verify-gv-fn (ns-resolve 'bitecho.primitive.envelope 'verify-s5-golden-vector)
+        s5-gvs (some-> (ns-resolve 'bitecho.primitive.envelope 's5-golden-vectors) deref)
         gv-results (if (and verify-gv-fn s5-gvs)
                      (mapv @verify-gv-fn s5-gvs)
                      ;; BIP-081-W8 moved test-only s5-golden-vectors out of src/bitecho/rpc/envelope_v2.cljc:
@@ -273,15 +273,15 @@
                             [9 :rpc/call {:cap {:min-v 2 :max-v 2} :ext {:x-trace "gv10"}}]
                             [10 :rpc/reply {:cap {:min-v 2 :max-v 2}}]
                             [11 :gossip/msg {:ext {:x-trace "gv12"}}]]))
-        init-caps-fn (ns-resolve 'bitecho.rpc.envelope-v2 'init-peer-wire-caps)
-        set-ta-fn (ns-resolve 'bitecho.rpc.envelope-v2 'set-tier-a-peers)
-        trans-cap-fn (ns-resolve 'bitecho.rpc.envelope-v2 'transition-peer-wire-cap)
-        sel-wire-fn (ns-resolve 'bitecho.rpc.envelope-v2 'select-outbound-wire-version)
-        pin-ver-fn (ns-resolve 'bitecho.rpc.envelope-v2 'peer-pin-version)
-        unpin-fn (ns-resolve 'bitecho.rpc.envelope-v2 'apply-unpin-epoch)
-        decode-in-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire-v1-or-v2)
-                         (ns-resolve 'bitecho.rpc.envelope-v2 'decode-envelope-v2-wire)
-                         (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire))
+        init-caps-fn (ns-resolve 'bitecho.primitive.envelope 'init-peer-wire-caps)
+        set-ta-fn (ns-resolve 'bitecho.primitive.envelope 'set-tier-a-peers)
+        trans-cap-fn (ns-resolve 'bitecho.primitive.envelope 'transition-peer-wire-cap)
+        sel-wire-fn (ns-resolve 'bitecho.primitive.envelope 'select-outbound-wire-version)
+        pin-ver-fn (ns-resolve 'bitecho.primitive.envelope 'peer-pin-version)
+        unpin-fn (ns-resolve 'bitecho.primitive.envelope 'apply-unpin-epoch)
+        decode-in-fn (or (ns-resolve 'bitecho.primitive.envelope 'decode-inbound-wire-v1-or-v2)
+                         (ns-resolve 'bitecho.primitive.envelope 'decode-envelope-v2-wire)
+                         (ns-resolve 'bitecho.primitive.envelope 'decode-inbound-wire))
         shadow-cap-live? (boolean (and init-caps-fn set-ta-fn trans-cap-fn sel-wire-fn pin-ver-fn))
         [st0 _] (if shadow-cap-live?
                   (@set-ta-fn (@init-caps-fn {:emit-v2? true :pin-enforce? true
@@ -360,7 +360,7 @@
                                                                            :dsa-provider dsa-prov}))]
                              (boolean (and (:ok? sr) (:ok? vr) (not (:ok? vr-net))))))
                          [node1 dsa-signer hyb-signer])
-        decode-dual-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'decode-wire-dual)
+        decode-dual-fn (or (ns-resolve 'bitecho.primitive.envelope 'decode-wire-dual)
                            decode-in-fn)
         poly-bytes (fressian/encode-canonical {:v 2 :t :rpc/call :agent-pubkey "0011" :event {:type :ping}})
         poly-res (when decode-dual-fn
@@ -372,7 +372,7 @@
                       (true? (:ok? (env2/validate-rpc-call-channel :devops/service-restart :e2ee-session)))
                       (some? poly-res)
                       (false? (:ok? poly-res))
-                      (= :retention/archive (env2/effective-record-retention-policy :retention/archive :retention/latest))
+                      (= :retention/archive (rc/effective-retention-policy :retention/archive :retention/latest))
                       (let [h (rpc-registry/canonical-payload-sha256 payload-sample)]
                         (and (string? h)
                              (= 64 (count h))
@@ -1391,12 +1391,12 @@
                        (ns-resolve 'bitecho.core.mesh 'wrap-agent-event))
           wrap-det-var (resolve 'bitecho.core.mesh/wrap-agent-event-detailed)
           encode-wire-var (resolve 'bitecho.core.mesh/encode-agent-envelope-wire)
-          init-caps-fn (ns-resolve 'bitecho.rpc.envelope-v2 'init-peer-wire-caps)
-          trans-cap-fn (ns-resolve 'bitecho.rpc.envelope-v2 'transition-peer-wire-cap)
-          sel-wire-fn (ns-resolve 'bitecho.rpc.envelope-v2 'select-outbound-wire-version)
-          decode-in-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire-v1-or-v2)
-                           (ns-resolve 'bitecho.rpc.envelope-v2 'decode-envelope-v2-wire)
-                           (ns-resolve 'bitecho.rpc.envelope-v2 'decode-inbound-wire))
+          init-caps-fn (ns-resolve 'bitecho.primitive.envelope 'init-peer-wire-caps)
+          trans-cap-fn (ns-resolve 'bitecho.primitive.envelope 'transition-peer-wire-cap)
+          sel-wire-fn (ns-resolve 'bitecho.primitive.envelope 'select-outbound-wire-version)
+          decode-in-fn (or (ns-resolve 'bitecho.primitive.envelope 'decode-inbound-wire-v1-or-v2)
+                           (ns-resolve 'bitecho.primitive.envelope 'decode-envelope-v2-wire)
+                           (ns-resolve 'bitecho.primitive.envelope 'decode-inbound-wire))
           unconditional-v2? (or (true? (:envelope-v2-emit? off-pol)) (nil? wrap-v1-fn))
           v1-env (if (and wrap-v1-fn (not unconditional-v2?))
                    (@wrap-v1-fn req ed-pub-hex ed-priv)
@@ -1429,8 +1429,8 @@
           wire-v2 (if encode-wire-var
                     (@encode-wire-var v2-env)
                     (env2/canonical-envelope-v2-bytes v2-env))
-          admit-fn (or (ns-resolve 'bitecho.rpc.envelope-v2 'admit-wire-frame)
-                       (ns-resolve 'bitecho.rpc.envelope-v2 'unwrap-authenticated-agent-event-detailed))
+          admit-fn (or (ns-resolve 'bitecho.primitive.envelope 'admit-wire-frame)
+                       (ns-resolve 'bitecho.primitive.envelope 'unwrap-authenticated-agent-event-detailed))
           unwrapped-v2 (:event (@admit-fn wire-v2 {:mode :agent-event :net-uri net-uri}))
           v2-rt-ok? (and (= 2 (:v v2-env))
                          (some? unwrapped-v2)

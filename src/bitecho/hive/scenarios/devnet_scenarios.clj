@@ -5,15 +5,11 @@
    `core.subnet`) across multiple in-memory light nodes + validator state so any divergence
    between in-memory execution and live devnet Mealy-agent runs is immediately visible."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.admit :as admit]
-            [bitecho.core.data :as data]
             [bitecho.core.infra :as infra]
-            [bitecho.core.record :as record]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -25,6 +21,10 @@
             [bitecho.index.artifact-browser :as ab]
             [bitecho.index.datalog :as ridx]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.pointer :as record]
+            [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as rpc-registry]
             [bitecho.rpc.service-gateway :as gw]
@@ -1026,7 +1026,7 @@
                                                                                "subnet_id" "bitecho.org/dev"
                                                                                "bip_id" "BIP-039"})
         blob (data/make-blob bs "text/markdown")
-        ptr (data/sign-pointer
+        ptr (record/sign-pointer
              (:privkey node)
              {:pointer/subnet "bitecho.org/dev"
               :pointer/path "bip/BIP-039.md"

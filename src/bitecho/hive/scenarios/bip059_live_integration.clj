@@ -9,13 +9,13 @@
      and Markdown rendering to pure Sans-IO `bitecho.hive.live-integration`."
   (:require [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.fressian :as fressian]
             [bitecho.hive.live-integration :as li]
             [bitecho.hive.scenarios.soak-suite-v1 :as soak]
             [bitecho.hive.soak-gate :as sg]
             [bitecho.index.tracker :as tracker]
-            [bitecho.rpc.envelope-v2 :as env2]
+            [bitecho.primitive.envelope :as env2]
+            [bitecho.primitive.principal :as principal]
             [bitecho.storage.app-release :as app-release]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -197,7 +197,7 @@
                                                 (get-in d ["defense" "phase2" "enforce"])))
          :envelope-v2 (let [merged (merge (when (map? sf) sf)
                                           (when (map? e2) e2))
-                            shadow-retired? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'record-shadow-pin-observation))
+                            shadow-retired? (nil? (ns-resolve 'bitecho.primitive.envelope 'record-shadow-pin-observation))
                             emit-on? (boolean (or (get merged "emit_enabled") (get merged "env2_emit")))]
                         (when (or (map? e2)
                                   (contains? merged "env2_read")
@@ -576,7 +576,7 @@
                        (= (str/lower-case (str expected-binary-sha256))
                           (str/lower-case (str bin-sha))))
         sf (get st-json "security_flags")
-        shadow-pins-retired? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'record-shadow-pin-observation))
+        shadow-pins-retired? (nil? (ns-resolve 'bitecho.primitive.envelope 'record-shadow-pin-observation))
         sf-env2-present? (and (map? sf) (or (contains? sf "env2_read") (contains? sf "env2_emit")))
         sf-holds-ok? (if sf-env2-present?
                        (and (true? (get sf "env2_read"))

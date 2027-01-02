@@ -4,10 +4,11 @@
    and Bitecho wire envelope CIDs into content-addressed Fressian Blobs anchored by
    an Ed25519-signed `BIP-005` `Pointer` in subnet `\"hive/scenarios\"`."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hive.env :as env]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as pointer]
             [clojure.data.json :as json]
             [clojure.string :as str]))
 
@@ -37,7 +38,7 @@
    :turn/wire-envelope-cids (mapv str (or wire-envelope-cids []))})
 
 (defn make-turn-blob
-  "Encodes a canonical turn record into a `bitecho.core.data/make-blob` Fressian `Blob`.
+  "Encodes a canonical turn record into a `bitecho.primitive.blob/make-blob` Fressian `Blob`.
    Returns `[turn-with-cid blob]`."
   [turn-input]
   (let [canon (if (:trace/version turn-input)
@@ -80,15 +81,15 @@
                  :turn-cids []
                  :prev-cid nil}
                 turns)
-        merkle-root (data/compute-rfc6962-merkle-root turn-cids)
-        pointer (data/sign-pointer auth-priv
-                                   {:pointer/authority auth-pub
-                                    :pointer/subnet HIVE-SCENARIOS-SUBNET
-                                    :pointer/path pointer-path
-                                    :pointer/seq 1
-                                    :pointer/leader-term 1
-                                    :pointer/target merkle-root
-                                    :pointer/proof {:proof/type :self}})
+        merkle-root (pointer/compute-rfc6962-merkle-root turn-cids)
+        pointer (pointer/sign-pointer auth-priv
+                                      {:pointer/authority auth-pub
+                                       :pointer/subnet HIVE-SCENARIOS-SUBNET
+                                       :pointer/path pointer-path
+                                       :pointer/seq 1
+                                       :pointer/leader-term 1
+                                       :pointer/target merkle-root
+                                       :pointer/proof {:proof/type :self}})
         ptr-ctx {:subnet HIVE-SCENARIOS-SUBNET
                  :path-acl [{:pattern "runs/*" :principal {:type :allowlist :signers #{auth-pub}}}]
                  :trust-anchors #{auth-pub}}
@@ -96,8 +97,8 @@
         _ (when-not (:applied? app-res)
             (throw (ex-info "Failed to apply episode trace Pointer" {:result app-res})))
         data-state' (:state app-res)
-        subnet-merkle-root (data/compute-merkle-root data-state' HIVE-SCENARIOS-SUBNET)
-        merkle-proof (data/generate-merkle-proof data-state' HIVE-SCENARIOS-SUBNET pointer-path)]
+        subnet-merkle-root (pointer/compute-merkle-root data-state' HIVE-SCENARIOS-SUBNET)
+        merkle-proof (pointer/generate-merkle-proof data-state' HIVE-SCENARIOS-SUBNET pointer-path)]
     {:trace/version 1
      :scenario-id scen-id
      :run-id r-id
@@ -140,10 +141,10 @@
           ptr-ctx {:subnet HIVE-SCENARIOS-SUBNET
                    :path-acl [{:pattern "runs/*" :principal {:type :allowlist :signers #{auth-pub}}}]
                    :trust-anchors #{auth-pub}}
-          ptr-ver (data/verify-pointer ptr ptr-ctx)
-          computed-root (data/compute-rfc6962-merkle-root turn-cids)
-          proof-ver (data/verify-merkle-proof (:merkle-proof episode-trace)
-                                              (:subnet-merkle-root episode-trace))]
+          ptr-ver (pointer/verify-pointer ptr ptr-ctx)
+          computed-root (pointer/compute-rfc6962-merkle-root turn-cids)
+          proof-ver (pointer/verify-merkle-proof (:merkle-proof episode-trace)
+                                                 (:subnet-merkle-root episode-trace))]
       (cond
         (not (:ok? ptr-ver))
         {:ok? false :error :invalid-trace-pointer :details ptr-ver}

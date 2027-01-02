@@ -9,7 +9,7 @@
       online -> real BIP-029 quorum-ledger catch-up self-heal -> 6/6 unanimous balances +
       `light-node/verify-chain-state-quorum`).
    2. **Layer 2 — Circles, Unified Subnets, Evolution & 42B Genesis Vaults (`bitecho.core.circle`,
-      `bitecho.core.subnet`, `bitecho.circles.vault`, `bitecho.economy.spend-dac` `BIP-031`):**
+      `bitecho.core.subnet`, `bitecho.circles.vault`, `bitecho.primitive.grant` `BIP-031`):**
       42B Genesis split (`nested-4-circle-pooled` / `pooled-viral-optimal`), selectable
       `:demand-regime` (`:steady-state` or `:viral-wave`), 3 unified `bitecho.core.subnet`
       instances with real `:allowlist` admission + outsider `:not-in-allowlist` rejection,
@@ -29,7 +29,6 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.defense.core :as defense]
             [bitecho.fressian :as fressian]
             [bitecho.hive.burn-catchup-sim :as bcs]
@@ -38,6 +37,7 @@
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.messaging :as hub-messaging]
             [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.primitive.principal :as principal]
             [clojure.string :as str]))
 
 (def ^:private deterministic-mldsa65-provider

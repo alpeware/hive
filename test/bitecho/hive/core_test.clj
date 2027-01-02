@@ -3,13 +3,13 @@
    1. Seeded Sans-IO inference determinism & MUT-01 non-vacuity.
    2. Immutable append-only KV cache log isolation & single-VRAM weight multiplexing.
    3. Rule 4/5 shell lifecycle boundaries + full in-memory clj-datachannel/bitecho/mealy/clj-einsum stack roundtrip."
-  (:require [bitecho.core.data :as data]
-            [bitecho.hive.kv :as kv]
+  (:require [bitecho.hive.kv :as kv]
             [bitecho.hive.main :as main]
             [bitecho.hive.scenarios.cluster :as cluster]
             [bitecho.hive.scenarios.hello :as hello]
             [bitecho.hive.stack :as stack]
             [bitecho.hive.trace :as trace]
+            [bitecho.primitive.blob :as data]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]

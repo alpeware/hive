@@ -18,7 +18,6 @@
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.fressian :as fressian]
             [bitecho.hub.common :as hub-common]
@@ -27,6 +26,7 @@
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.hub.sync :as hub-sync]
             [bitecho.light-node.cli :as cli]
+            [bitecho.primitive.principal :as principal]
             [clojure.string :as str]))
 
 ;; =============================================================================

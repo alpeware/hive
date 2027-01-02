@@ -8,10 +8,8 @@
       `:compute/agy`, `:eval/sci`, and `:net/bitecho` capabilities)
    4. `clj-einsum` (`bitecho.hive.kv` shared-VRAM Gemma 4 E2B weights multiplexer with isolated per-agent KV caches)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.core.data :as data]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
-            [bitecho.crypto.principal :as principal]
             [bitecho.crypto.sealed :as sealed]
             [bitecho.fressian :as fressian]
             [bitecho.hive.kv :as kv]
@@ -19,6 +17,8 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.dispatch :as hub-dispatch]
             [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.shell.browser :as browser]
             [clojure.string :as str]
             [datachannel.buffer :as dc-buf]

@@ -23,7 +23,6 @@
             [bitecho.core.circle :as circle]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
@@ -34,6 +33,7 @@
             [bitecho.hive.sim.utility :as utility]
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.primitive.principal :as principal]
             [bitecho.state-machine :as state-machine]
             [clojure.string :as str]))
 

@@ -19,8 +19,8 @@
             [bitecho.crypto.key-provider :as kp]
             [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell]
-            [bitecho.economy.spend-dac :as spend-dac]
             [bitecho.hive.deletion-gates :as dg]
+            [bitecho.primitive.grant :as spend-dac]
             [bitecho.state-machine :as sm]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -824,15 +824,15 @@
               parse-flags-fn (@parse-flags-fn [])
               :else {:ok? true :envelope-v2-emit? true})
         zero-flag-v2? (boolean (and (:ok? pol) (true? (:envelope-v2-emit? pol))))
-        dec-fn (or (req-var 'bitecho.rpc.envelope-v2 'decode-inbound-wire-v1-or-v2)
-                   (req-var 'bitecho.rpc.envelope-v2 'decode-envelope-v2-wire)
-                   (req-var 'bitecho.rpc.envelope-v2 'decode-inbound-wire))
+        dec-fn (or (req-var 'bitecho.primitive.envelope 'decode-inbound-wire-v1-or-v2)
+                   (req-var 'bitecho.primitive.envelope 'decode-envelope-v2-wire)
+                   (req-var 'bitecho.primitive.envelope 'decode-inbound-wire))
         fress-enc (req-var 'bitecho.fressian 'encode-wire)
         v1-rej? (boolean (and dec-fn fress-enc
                               (false? (:ok? (@dec-fn (@fress-enc {:type :rpc-req :req-id "ga-v1"})
                                                      {:envelope-v2-read? true :net-uri "devnet.bitecho.org"})))))
-        _ (req-var 'bitecho.rpc.envelope-v2 'default-net-uri)
-        shadow-deleted? (nil? (ns-resolve 'bitecho.rpc.envelope-v2 'record-shadow-pin-observation))
+        _ (req-var 'bitecho.primitive.envelope 'default-net-uri)
+        shadow-deleted? (nil? (ns-resolve 'bitecho.primitive.envelope 'record-shadow-pin-observation))
         relay-statuses (mapv #(fetch-url-str (str % "/statusz") 10000) relays)
         bft-ok? (every? (fn [r]
                           (and (:ok? r)

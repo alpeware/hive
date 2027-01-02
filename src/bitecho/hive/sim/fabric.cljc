@@ -13,15 +13,15 @@
             [bitecho.circles.vault :as vault]
             [bitecho.config :as config]
             [bitecho.core.circle :as circle]
-            [bitecho.core.data :as data]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
-            [bitecho.crypto.principal :as principal]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
             [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.persistence :as hub-persistence]
+            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.principal :as principal]
             [bitecho.state-machine :as state-machine]
             [clojure.string :as str]))
 
