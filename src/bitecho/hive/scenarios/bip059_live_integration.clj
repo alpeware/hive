@@ -13,7 +13,7 @@
             [bitecho.hive.live-integration :as li]
             [bitecho.hive.scenarios.soak-suite-v1 :as soak]
             [bitecho.hive.soak-gate :as sg]
-            [bitecho.index.tracker :as tracker]
+            [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.principal :as principal]
             [bitecho.storage.app-release :as app-release]

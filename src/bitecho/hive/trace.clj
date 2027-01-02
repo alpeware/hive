@@ -288,15 +288,15 @@
                  :prev-cid nil}
                 (:turns env-state))
         leaf-cids (into [header-cid] turn-cids)
-        merkle-root (data/compute-rfc6962-merkle-root leaf-cids)
-        pointer (data/sign-pointer auth-priv
-                                   {:pointer/authority auth-pub
-                                    :pointer/subnet HIVE-SCENARIOS-SUBNET
-                                    :pointer/path pointer-path
-                                    :pointer/seq 1
-                                    :pointer/leader-term 1
-                                    :pointer/target merkle-root
-                                    :pointer/proof {:proof/type :self}})
+        merkle-root (pointer/compute-rfc6962-merkle-root leaf-cids)
+        pointer (pointer/sign-pointer auth-priv
+                                      {:pointer/authority auth-pub
+                                       :pointer/subnet HIVE-SCENARIOS-SUBNET
+                                       :pointer/path pointer-path
+                                       :pointer/seq 1
+                                       :pointer/leader-term 1
+                                       :pointer/target merkle-root
+                                       :pointer/proof {:proof/type :self}})
         ptr-ctx {:subnet HIVE-SCENARIOS-SUBNET
                  :path-acl [{:pattern "runs/*" :principal {:type :allowlist :signers #{auth-pub}}}]
                  :trust-anchors #{auth-pub}}
@@ -304,8 +304,8 @@
         _ (when-not (:applied? app-res)
             (throw (ex-info "Failed to apply v2 episode trace Pointer" {:result app-res})))
         ds-final (:state app-res)
-        subnet-merkle-root (data/compute-merkle-root ds-final HIVE-SCENARIOS-SUBNET)
-        merkle-proof (data/generate-merkle-proof ds-final HIVE-SCENARIOS-SUBNET pointer-path)]
+        subnet-merkle-root (pointer/compute-merkle-root ds-final HIVE-SCENARIOS-SUBNET)
+        merkle-proof (pointer/generate-merkle-proof ds-final HIVE-SCENARIOS-SUBNET pointer-path)]
     {:trace/version 2
      :scenario-id scen-id
      :run-id r-id
@@ -345,15 +345,15 @@
           turns (:turns ep-trace)
           turn-cids (:turn-cids ep-trace)
           leaf-cids (into [hdr-cid] turn-cids)
-          computed-root (data/compute-rfc6962-merkle-root leaf-cids)
+          computed-root (pointer/compute-rfc6962-merkle-root leaf-cids)
           ptr (:pointer ep-trace)
           auth-pub (:authority-pubkey ep-trace)
           ptr-ctx {:subnet HIVE-SCENARIOS-SUBNET
                    :path-acl [{:pattern "runs/*" :principal {:type :allowlist :signers #{auth-pub}}}]
                    :trust-anchors #{auth-pub}}
-          ptr-ver (data/verify-pointer ptr ptr-ctx)
-          proof-ver (data/verify-merkle-proof (:merkle-proof ep-trace)
-                                              (:subnet-merkle-root ep-trace))]
+          ptr-ver (pointer/verify-pointer ptr ptr-ctx)
+          proof-ver (pointer/verify-merkle-proof (:merkle-proof ep-trace)
+                                                 (:subnet-merkle-root ep-trace))]
       (cond
         (not (:hit? hdr-res))
         {:ok? false :error :missing-header-blob :cid hdr-cid}

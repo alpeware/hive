@@ -16,7 +16,7 @@
      advisory-only flags (`:advisory-only? true`, `:real-consent-required? true`,
      `:simulated-consent-counts-as-real? false`)."
   (:require [bitecho.hive.env :as env]
-            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as data]
             [clojure.string :as str]))
 
 ;; ---------------------------------------------------------------------------

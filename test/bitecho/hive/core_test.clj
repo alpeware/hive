@@ -9,7 +9,7 @@
             [bitecho.hive.scenarios.hello :as hello]
             [bitecho.hive.stack :as stack]
             [bitecho.hive.trace :as trace]
-            [bitecho.primitive.blob :as data]
+            [bitecho.primitive.pointer :as data]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]

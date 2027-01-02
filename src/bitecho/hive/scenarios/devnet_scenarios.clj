@@ -5,6 +5,7 @@
    `core.subnet`) across multiple in-memory light nodes + validator state so any divergence
    between in-memory execution and live devnet Mealy-agent runs is immediately visible."
   (:require [bitecho.basalt.core :as basalt]
+            [bitecho.cap.datalog :as ridx]
             [bitecho.core.infra :as infra]
             [bitecho.core.storage :as storage]
             [bitecho.core.subnet :as subnet]
@@ -18,11 +19,11 @@
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.index.artifact-browser :as ab]
-            [bitecho.index.datalog :as ridx]
             [bitecho.light-node.cli :as cli]
+            [bitecho.plugin.artifact-browser :as ab]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.envelope :as admit]
+            [bitecho.primitive.grant :as grant]
             [bitecho.primitive.pointer :as record]
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.pipeline :as pipeline]
@@ -556,13 +557,13 @@
         pa-acl (apply-anchor-against-infra-policy pa-anchor parent-sub infra-policy (:pubkey parent-auth) (:pubkey parent-auth))
         auth-allowed? (true? (:ok? pa-acl))
         ;; 3. Parent-issued DAC with `anchor` scope attempts anchor publish -> Lock 1 PASS via inline proof DAC
-        anchor-dac (hub-economy/create-dac (:privkey parent-auth)
-                                           {:anchor-pubkey (:pubkey parent-auth)
-                                            :agent-pubkey (:pubkey dac-holder)
-                                            :issued-epoch 1
-                                            :expires-epoch 500
-                                            :max-spend-per-epoch 1000
-                                            :scopes ["anchor"]})
+        anchor-dac (grant/create-dac (:privkey parent-auth)
+                                     {:anchor-pubkey (:pubkey parent-auth)
+                                      :agent-pubkey (:pubkey dac-holder)
+                                      :issued-epoch 1
+                                      :expires-epoch 500
+                                      :max-spend-per-epoch 1000
+                                      :scopes ["anchor"]})
         [dh1 _] (exec-cmd dac-holder {"cmd" "dac-attach" "dac" anchor-dac})
         [_ dh-anchor] (exec-cmd dh1 {"cmd" "anchor-subnet"
                                      "subnet_id" child-sub
@@ -886,13 +887,13 @@
   []
   (let [anchor (make-in-memory-node :anchor {:seed "s11-anchor"})
         agent (make-in-memory-node :agent {:seed "s11-agent"})
-        valid-dac (hub-economy/create-dac (:privkey anchor)
-                                          {:anchor-pubkey (:pubkey anchor)
-                                           :agent-pubkey (:pubkey agent)
-                                           :issued-epoch 1
-                                           :expires-epoch 500
-                                           :max-spend-per-epoch 1000
-                                           :scopes ["anchor" "broadcast"]})
+        valid-dac (grant/create-dac (:privkey anchor)
+                                    {:anchor-pubkey (:pubkey anchor)
+                                     :agent-pubkey (:pubkey agent)
+                                     :issued-epoch 1
+                                     :expires-epoch 500
+                                     :max-spend-per-epoch 1000
+                                     :scopes ["anchor" "broadcast"]})
         revocation (hub-economy/create-dac-revocation (:privkey anchor)
                                                       {:anchor-pubkey (:pubkey anchor)
                                                        :agent-pubkey (:pubkey agent)
