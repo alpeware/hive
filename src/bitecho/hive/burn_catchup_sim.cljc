@@ -18,10 +18,10 @@
 
    Strictly adheres to `AGENTS.md` Rules 2 & 5 (Pure Sans-IO `.cljc`, zero silent failures)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.hub.sync :as hub-sync]
+            [bitecho.schema :as config]
             [bitecho.state-machine :as sm]))
 
 (def ^:const VALIDATOR-ROLES

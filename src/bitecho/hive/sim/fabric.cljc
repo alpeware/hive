@@ -11,7 +11,6 @@
    Strictly adheres to AGENTS.md Rules 2 & 5 (Pure Sans-IO `.cljc`, zero silent failures)."
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.circle :as circle]
             [bitecho.core.subnet :as subnet]
             [bitecho.crypto :as crypto]
@@ -473,7 +472,7 @@
           (map (fn [[nid info]]
                  (let [sub-res (subnet/init-subnet-instance policy {:node-id (:pubkey-hex info)
                                                                     :all-nodes anchors})
-                       sm-cfg (merge config/default-config
+                       sm-cfg (merge puzzle/default-config
                                      {:network-uri network-uri
                                       :network-genesis-cid network-genesis-cid
                                       :subnet-id network-uri
@@ -778,7 +777,7 @@
                               (vault/create-vault st (assoc spec
                                                             :funding-source :root-unallocated
                                                             :root-signatures sigs))))
-        sm-cfg (merge config/default-config
+        sm-cfg (merge puzzle/default-config
                       {:network-uri network-uri
                        :network-genesis-cid network-genesis-cid
                        :subnet-id network-uri

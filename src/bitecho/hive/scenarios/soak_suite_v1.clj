@@ -6,14 +6,13 @@
      live `ns1..ns3 /statusz` §7.2 telemetry ceilings) using isolated throwaway `--state-dir`
      and explicit `:soak-probe` labeling (never touches `devnet.bitecho.org`)."
   (:require [bitecho.basalt.core :as basalt]
-            [bitecho.config :as config]
+            [bitecho.cap.updater :as deploy]
             [bitecho.core.infra :as core-infra]
             [bitecho.core.protocol.faucet :as faucet]
             [bitecho.core.protocol.relay :as relay]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.defense.core :as defense]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.fressian :as fressian]
             [bitecho.hive.rolling-upgrade-sim :as ru-sim]
@@ -24,7 +23,7 @@
             [bitecho.primitive.pointer :as rc]
             [bitecho.primitive.principal :as principal]
             [bitecho.rpc.registry :as rpc-registry]
-            [bitecho.storage.app-release :as app-release]
+            [bitecho.schema :as config]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
@@ -1160,9 +1159,9 @@
           ms-pid (:principal-id (principal/derive-principal-id :multisig-mldsa65 ms-desc))
           sign-pqc-ptr (fn [ptr]
                          (let [full-ptr (assoc ptr :author-pubkey ms-pid)
-                               canon (app-release/canonical-config-pointer-map full-ptr)
+                               canon (deploy/canonical-config-pointer-map full-ptr)
                                cfg-hash (deploy/sha256-hex (crypto/canonical-signing-bytes canon))
-                               pbytes (crypto/canonical-signing-bytes (app-release/canonical-config-pointer-signing-payload canon))
+                               pbytes (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload canon))
                                sign-m (fn [s]
                                         (:proof (principal/sign-principal-proof
                                                  {:signer-alg :mldsa65
@@ -1215,9 +1214,9 @@
           signed-ptr (sign-pqc-ptr raw-ptr)
           past-ptr (sign-pqc-ptr (assoc raw-ptr :seq (inc (:seq raw-ptr)) :activate-at-epoch base-ep))
           legacy-ed-ptr (let [p (assoc raw-ptr :author-pubkey ed-pk :seq (+ 2 (:seq raw-ptr)))
-                              c (app-release/canonical-config-pointer-map p)
+                              c (deploy/canonical-config-pointer-map p)
                               ch (deploy/sha256-hex (crypto/canonical-signing-bytes c))
-                              sig (basalt/bytes->hex (crypto/sign (:private ed-kp) (crypto/canonical-signing-bytes (app-release/canonical-config-pointer-signing-payload c))))]
+                              sig (basalt/bytes->hex (crypto/sign (:private ed-kp) (crypto/canonical-signing-bytes (deploy/canonical-config-pointer-signing-payload c))))]
                           (merge p c {:config-hash ch :sig sig}))
           nodes0 (mapv mk-node ["ns1" "ns2" "ns3"])
           legacy-ed-res (deploy/stage-config-pointer (first nodes0) legacy-ed-ptr)

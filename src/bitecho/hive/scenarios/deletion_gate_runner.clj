@@ -13,14 +13,13 @@
   (:require [bitecho.basalt.core :as basalt]
             [bitecho.bridge.htlc :as bridge-htlc]
             [bitecho.circles.vault :as vault]
-            [bitecho.config :as config]
             [bitecho.core.mesh :as core-mesh]
             [bitecho.crypto :as crypto]
             [bitecho.crypto.key-provider :as kp]
-            [bitecho.deploy.core :as deploy]
             [bitecho.economy.cell-shadow :as cell]
             [bitecho.hive.deletion-gates :as dg]
             [bitecho.primitive.grant :as spend-dac]
+            [bitecho.schema :as config]
             [bitecho.state-machine :as sm]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
@@ -1239,7 +1238,7 @@
                  :cells {"c1" {:cell-id "c1" :origin :transfer :amount 500}}}
         htlc-mut (assoc-in base-v2 [:durable :bridge/htlc :balances ["alice" :btc]] 200)
         cell-mut (assoc-in base-v2 [:cells "c1" :amount] 900)
-        digest-of (fn [s] (deploy/compute-checkpoint-state-digest s))
+        digest-of (fn [s] (cell/compute-checkpoint-state-digest s))
         base-dig (digest-of base-v2)
         schema-v2-bound? (and (not= base-dig (digest-of htlc-mut))
                               (not= base-dig (digest-of cell-mut)))
@@ -1362,9 +1361,9 @@
                            :durable {:bridge/htlc {:balances {} :used-hashlocks #{} :used-hashlock-expiries {}
                                                    :htlcs {"junk" {:amount 999}}}})
         cell-tampered (assoc-in base-v3 [:cells "c1" :amount] 900)
-        d-v3 (deploy/compute-checkpoint-state-digest base-v3)
-        d-leg (deploy/compute-checkpoint-state-digest with-legacy)
-        d-tamp (deploy/compute-checkpoint-state-digest cell-tampered)
+        d-v3 (cell/compute-checkpoint-state-digest base-v3)
+        d-leg (cell/compute-checkpoint-state-digest with-legacy)
+        d-tamp (cell/compute-checkpoint-state-digest cell-tampered)
         schema-v3-ok? (and (= d-v3 d-leg) (not= d-v3 d-tamp))
         defs-deleted? (and (every? #(nil? (ns-resolve 'bitecho.economy.cell-shadow %))
                                    gc2b2-deleted-shadow-mirror-defs)

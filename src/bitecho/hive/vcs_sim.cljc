@@ -4,8 +4,8 @@
 
    Transforms `base-tree-cid (RED) + patch -> candidate-tree-cid (GREEN)` purely
    in memory via `bitecho.vcs.patch` with `0` `/usr/bin/git` subprocesses and `0` atoms."
-  (:require [bitecho.fressian :as fressian]
-            [bitecho.vcs.patch :as vcs-patch]))
+  (:require [bitecho.cap.vcs :as vcs-patch]
+            [bitecho.fressian :as fressian]))
 
 (defn init-vcs-sim-store
   "Builds an in-memory `:vcs/tree` and content-addressed blob map from `{path content}`

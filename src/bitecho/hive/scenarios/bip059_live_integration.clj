@@ -7,7 +7,8 @@
    - NEVER mutates `devnet.bitecho.org` consensus or flips any overnight hard hold.
    - Delegates all scoring, parity checks, SRI verification, adversarial assertions,
      and Markdown rendering to pure Sans-IO `bitecho.hive.live-integration`."
-  (:require [bitecho.crypto :as crypto]
+  (:require [bitecho.cap.updater :as app-release]
+            [bitecho.crypto :as crypto]
             [bitecho.crypto.pqc :as pqc]
             [bitecho.fressian :as fressian]
             [bitecho.hive.live-integration :as li]
@@ -16,7 +17,6 @@
             [bitecho.plugin.tracker :as tracker]
             [bitecho.primitive.envelope :as env2]
             [bitecho.primitive.principal :as principal]
-            [bitecho.storage.app-release :as app-release]
             [clojure.data.json :as json]
             [clojure.edn :as edn]
             [clojure.java.io :as io]
