@@ -19,7 +19,6 @@
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.hub.storage :as hub-storage]
-            [bitecho.light-node.cli :as cli]
             [bitecho.plugin.artifact-browser :as ab]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.envelope :as admit]
@@ -29,6 +28,7 @@
             [bitecho.rpc.pipeline :as pipeline]
             [bitecho.rpc.registry :as rpc-registry]
             [bitecho.rpc.service-gateway :as gw]
+            [bitecho.schema :as cli]
             [clojure.string :as str]))
 
 ;; =============================================================================

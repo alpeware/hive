@@ -7,7 +7,7 @@
    a 0-dependency pure harness."
   (:require [bitecho.hive.caretaker :as caretaker]
             [bitecho.hive.devnet-storage :as devnet]
-            [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as cli]
             [clojure.data.json :as json]
             [clojure.string :as str]
             [mealy.intelligence.adapters.agy :as agy]

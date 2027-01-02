@@ -25,8 +25,8 @@
             [bitecho.hub.identity :as hub-identity]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.cli :as cli]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as cli]
             [clojure.string :as str]))
 
 ;; =============================================================================

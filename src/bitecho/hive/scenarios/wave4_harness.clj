@@ -15,7 +15,6 @@
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.hub.storage :as hub-storage]
             [bitecho.hub.sync :as hub-sync]
-            [bitecho.light-node.cli :as cli]
             [bitecho.schema :as schema]
             [clojure.string :as str]))
 
@@ -32,7 +31,7 @@
 (defn probe-c7-rule6-command-specs-completeness
   "§C Item 7: Every verb in `cli/supported-cli-verbs` must be declared in `cli/command-specs`."
   []
-  (let [all-verbs (set cli/supported-cli-verbs)
+  (let [all-verbs (set schema/supported-cli-verbs)
         spec-verbs (set (keys schema/command-specs))
         missing (sort (remove spec-verbs all-verbs))]
     {:item :C7
@@ -108,12 +107,12 @@
    to canonical keys (`cap`, `expiry_epoch`) without emitting duplicate parallel spellings
    (`max_amount`, `expires_epoch`)."
   []
-  (let [m (cli/build-cmd-map "spend-dac-issue"
-                             ["--dac-id" "dac-c10"
-                              "--holder" "aabbcc"
-                              "--max-amount" "5000"
-                              "--expires-epoch" "999"
-                              "--allowed-ops" "transfer"])]
+  (let [m (schema/build-cmd-map "spend-dac-issue"
+                                ["--dac-id" "dac-c10"
+                                 "--holder" "aabbcc"
+                                 "--max-amount" "5000"
+                                 "--expires-epoch" "999"
+                                 "--allowed-ops" "transfer"])]
     {:item :C10
      :ok? (and (= 5000 (get m "cap"))
                (= 999 (get m "expiry_epoch"))

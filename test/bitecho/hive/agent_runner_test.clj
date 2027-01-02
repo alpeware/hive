@@ -4,7 +4,7 @@
             [bitecho.hive.bindings :as bindings]
             [bitecho.hive.ingress :as ingress]
             [bitecho.hive.transport :as transport]
-            [bitecho.light-node.cli :as cli]
+            [bitecho.schema :as cli]
             [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]

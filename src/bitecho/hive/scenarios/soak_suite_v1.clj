@@ -427,7 +427,7 @@
                      (= :v2 (@sel-wire-fn st-ns2 {:family :gossip/msg}))
                      true))
         ;; S5-MIX-6: Wave-2 S5-1b dual-read / post-Wave-49b unconditional :v2 + strict CLI flags + L1 overflow prescan + S5b-2 record_codec
-        parse-env2-flags-fn (try (requiring-resolve 'bitecho.config.flags/parse-envelope-v2-flags) (catch Exception _ nil))
+        parse-env2-flags-fn (try (requiring-resolve 'bitecho.schema/parse-envelope-v2-flags) (catch Exception _ nil))
         f-ok (if parse-env2-flags-fn
                (let [r (@parse-env2-flags-fn ["--envelope-v2-emit=true"])]
                  (if (:ok? r) r (@parse-env2-flags-fn [])))
@@ -1381,8 +1381,8 @@
                :payload {:subnet "bitecho.org/dev" :path "patches/probe.txt"}
                :ts-ms 1797986000000}
           ;; 1. Pre-Wave-49b default-OFF hold (:v 1) OR post-Wave-49b unconditional default-ON (:v 2)
-          pol-fn (try (requiring-resolve 'bitecho.config.flags/resolve-effective-envelope-v2-policy) (catch Exception _ nil))
-          parse-flags-fn (try (requiring-resolve 'bitecho.config.flags/parse-envelope-v2-flags) (catch Exception _ nil))
+          pol-fn (try (requiring-resolve 'bitecho.schema/resolve-effective-envelope-v2-policy) (catch Exception _ nil))
+          parse-flags-fn (try (requiring-resolve 'bitecho.schema/parse-envelope-v2-flags) (catch Exception _ nil))
           off-pol (cond
                     pol-fn (@pol-fn {} {})
                     parse-flags-fn (@parse-flags-fn [])

@@ -817,8 +817,8 @@
   [{:keys [relays rollback-verified?]
     :or {relays default-relays rollback-verified? true}}]
   (let [t0 (System/nanoTime)
-        pol-fn (req-var 'bitecho.config.flags 'resolve-effective-envelope-v2-policy)
-        parse-flags-fn (req-var 'bitecho.config.flags 'parse-envelope-v2-flags)
+        pol-fn (req-var 'bitecho.schema 'resolve-effective-envelope-v2-policy)
+        parse-flags-fn (req-var 'bitecho.schema 'parse-envelope-v2-flags)
         pol (cond
               pol-fn (@pol-fn {} {})
               parse-flags-fn (@parse-flags-fn [])
