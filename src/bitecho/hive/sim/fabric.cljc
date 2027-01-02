@@ -17,11 +17,11 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.primitive.blob :as data]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as puzzle]
             [bitecho.state-machine :as state-machine]
             [clojure.string :as str]))
 

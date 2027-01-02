@@ -2,9 +2,8 @@
   "Unification IV Wave 5 §C #6 & §D #9 — Strict TDD generative & unit tests for
    isolated fuel-bounded executor boundary, code-as-CID verification, zero store-write
    authority, `:fuel-exhausted` fail-closed semantics, and deterministic tx trace replay."
-  (:require [bitecho.core.executor :as core-exec]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
-            [bitecho.hive.executor :as exec]
+  (:require [bitecho.hive.executor :as exec]
+            [bitecho.schema :as schema]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -33,7 +32,7 @@
                   (and (string? c1)
                        (= 64 (count c1))
                        (= c1 c2)
-                       (= c1 (core-exec/compute-behavior-cid p1))
+                       (= c1 (schema/compute-behavior-cid p1))
                        (not= c1 c-other)
                        (:ok? v-ok)
                        (false? (:ok? v-bad))
@@ -135,7 +134,7 @@
                                           :state {:counter 0}
                                           :message {:id "m-df" :text "ok"}})
           committed (exec/commit-executor-outcome-map {:counter 0} res)]
-      (is (= puzzle-ops/default-max-steps (+ (:fuel-used res) (:fuel-remaining res))))
+      (is (= schema/default-max-steps (+ (:fuel-used res) (:fuel-remaining res))))
       (is (true? (:committed? committed)))
       (is (= 1 (get-in committed [:state :counter])))
       (is (= 1 (get-in committed [:state :diagnostics :executor-ok])))))

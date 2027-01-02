@@ -25,7 +25,6 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.puzzle :as puzzle]
             [bitecho.fressian :as fressian]
             [bitecho.hive.rolling-upgrade-sim :as rolling-upgrade]
             [bitecho.hive.sim.fabric :as fabric]
@@ -34,6 +33,7 @@
             [bitecho.hub.common :as hub-common]
             [bitecho.hub.persistence :as hub-persistence]
             [bitecho.primitive.principal :as principal]
+            [bitecho.schema :as puzzle]
             [bitecho.state-machine :as state-machine]
             [clojure.string :as str]))
 

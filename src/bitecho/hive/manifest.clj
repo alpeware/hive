@@ -8,11 +8,11 @@
    - Compiles deterministically to dormant `#3` actor lifecycles + `#7` caretaker states
      (zero ambient capabilities: grants not in the manifest do not exist at runtime).
    - `diff-running-vs-manifest` reads back a running swarm graph and flags any drift."
-  (:require [bitecho.core.executor :as core-exec]
-            [bitecho.crypto :as crypto]
+  (:require [bitecho.crypto :as crypto]
             [bitecho.fressian :as fressian]
             [bitecho.hive.caretaker :as caretaker]
             [bitecho.hive.passivation :as passivation]
+            [bitecho.schema :as core-exec]
             [clojure.string :as str]))
 
 (def ^:const MANIFEST-SCHEMA-VERSION

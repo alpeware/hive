@@ -19,8 +19,8 @@
             [bitecho.crypto :as crypto]
             [bitecho.economy.account :as account]
             [bitecho.economy.cell-shadow :as cell-shadow]
-            [bitecho.economy.puzzle :as puzzle]
-            [bitecho.primitive.grant :as spend-dac]))
+            [bitecho.primitive.grant :as spend-dac]
+            [bitecho.schema :as puzzle]))
 
 (def ^:const GENESIS-SUPPLY-ECH "Total ratified genesis supply (42B ECH)." 42000000000)
 (def ^:const BOOTSTRAP-GENESIS-ECH "Ratified 10% Bootstrap genesis allocation (4.2B ECH)." 4200000000)

@@ -6,26 +6,25 @@
    `.cljc` contract `bitecho.core.executor` (`compute-behavior-cid`, `verify-behavior-cid`),
    ensuring 100% identical canonical Fressian CIDs and `:behavior-cid-mismatch`
    failure-type vocabulary across `bitecho` and `hive`."
-  (:require [bitecho.core.executor :as core-exec]
-            [bitecho.economy.puzzle-ops :as puzzle-ops]
-            [bitecho.schema :as schema]))
+  (:require [bitecho.schema :as schema]
+            [bitecho.sci.sandbox :as sci-sandbox]))
 
 ;; =============================================================================
 ;; 1. §C #6 — Canonical Code-as-CID per Agent (Shared `.cljc` Contract)
 ;; =============================================================================
 
 (defn compute-behavior-cid
-  "Pure `#6` function delegating directly to `bitecho.core.executor/compute-behavior-cid`
+  "Pure `#6` function delegating directly to `bitecho.schema/compute-behavior-cid`
    (canonical Fressian SHA-256 for structured programs, AST-canonical SHA-256 for source)."
   [program]
-  (core-exec/compute-behavior-cid program))
+  (schema/compute-behavior-cid program))
 
 (defn verify-behavior-cid
   "Pure `#6` fail-closed verifier delegating directly to
-   `bitecho.core.executor/verify-behavior-cid` (`:behavior-cid-mismatch`) and
+   `bitecho.sci.sandbox/verify-behavior-cid` (`:behavior-cid-mismatch`) and
    attaching a structured Rule-5 `:diagnose` record on mismatch."
   [expected-cid program]
-  (let [res (core-exec/verify-behavior-cid expected-cid program)]
+  (let [res (sci-sandbox/verify-behavior-cid expected-cid program)]
     (if (:ok? res)
       res
       (assoc res :diagnose {:effect :diagnose
@@ -64,7 +63,7 @@
    - Fails closed on unknown step ops (`:unknown-step-op`, `:proposal nil`).
    - Records a deterministic small-step `:tx-trace` reproducible via `replay-tx-trace`."
   [{:keys [behavior-cid program state message fuel-budget]
-    :or {fuel-budget puzzle-ops/default-max-steps}}]
+    :or {fuel-budget schema/default-max-steps}}]
   (let [cid-check (verify-behavior-cid behavior-cid program)]
     (if-not (:ok? cid-check)
       (assoc cid-check :proposal nil :fuel-used 0 :tx-trace [])
@@ -77,7 +76,7 @@
                fuel-used 0
                trace []]
           (if (empty? rem-steps)
-            (let [outcome-cid (core-exec/compute-behavior-cid
+            (let [outcome-cid (schema/compute-behavior-cid
                                {:behavior-cid (:behavior-cid cid-check)
                                 :state cur-st
                                 :effects effects
@@ -171,7 +170,7 @@
               cur-st (or initial-state {})
               effects []]
          (if (empty? rem-tx)
-           (let [actual-cid (core-exec/compute-behavior-cid
+           (let [actual-cid (schema/compute-behavior-cid
                              {:behavior-cid bcid
                               :state cur-st
                               :effects effects
